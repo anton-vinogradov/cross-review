@@ -36,7 +36,7 @@ if [ "$skip_ci" = true ]; then
     ssh "$SSH_HOST" "sudo /usr/bin/python3 /opt/cross-review/bin/github_auto_deploy.py --skip-ci-check"
 else
     if command -v gh >/dev/null 2>&1; then
-        repo_slug="$(gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null || true)"
+        repo_slug="$(cd "$HERE" && gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null || true)"
         if [ -n "$repo_slug" ]; then
             echo ">> waiting for GitHub Actions CI check on $HEAD_SHA ($repo_slug) ..."
             for _ in $(seq 1 40); do
