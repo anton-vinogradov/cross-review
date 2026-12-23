@@ -24,6 +24,7 @@ from .adapters import (
     build_task_markdown,
     sanitized_subprocess_env,
 )
+from .cli import default_config_dir, resolve_role_token_file, resolve_server_url
 from .client import NetworkTransportError, RemoteAPIError, ReviewClient
 from .git_ops import (
     DirtyWorktreeError,
@@ -744,12 +745,12 @@ def _parse_check_spec(raw: str) -> LocalCheckSpec:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run external cross-review role launcher")
-    parser.add_argument("--server", default="http://127.0.0.1:8765", help="Server base URL")
+    parser.add_argument("--server", default=None, help="Server base URL (or saved ~/.config/xreview/config.json)")
     parser.add_argument("--session", required=True, help="Session ID")
     parser.add_argument("--role", required=True, choices=sorted(ROLES))
-    parser.add_argument("--token-file", required=True, help="File containing role bearer token")
+    parser.add_argument("--token-file", help="Defaults to ~/.config/xreview/sessions/<session>/<role>.token")
     parser.add_argument("--worktree", required=True, help="Path to role git worktree")
-    parser.add_argument("--state-dir", required=True, help="Local directory outside repo for run logs/state")
+    parser.add_argument("--state-dir", help="Defaults to ~/.config/xreview/state/<session>-<role>-<instance>")
     parser.add_argument("--instance-id", default="default", help="Client instance identifier")
     parser.add_argument("--adapter", choices=["codex", "script"], default="codex")
     parser.add_argument("--codex-bin", default="codex", help="Codex CLI binary name or path")
@@ -766,9 +767,16 @@ def main(argv: list[str] | None = None) -> int:
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
-    token = Path(args.token_file).read_text(encoding="utf-8").strip()
-    client = ReviewClient(base_url=args.server, token=token)
-    state_dir = Path(args.state_dir).resolve()
+    cfg_dir = default_config_dir()
+    server_url = resolve_server_url(args.server, cfg_dir)
+    tok_path = resolve_role_token_file(args.token_file, args.session, args.role, cfg_dir)
+    token = tok_path.read_text(encoding="utf-8").strip()
+    client = ReviewClient(base_url=server_url, token=token)
+    state_dir = (
+        Path(args.state_dir).expanduser().resolve()
+        if args.state_dir
+        else (cfg_dir / "state" / f"{args.session}-{args.role}-{args.instance_id}").resolve()
+    )
 
     adapter: TurnAdapter
     if args.adapter == "codex":

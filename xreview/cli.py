@@ -9,6 +9,7 @@ from pathlib import Path
 import sys
 import time
 from typing import Any
+from urllib.parse import urlparse
 import uuid
 
 from .adapters import build_task_markdown
@@ -20,6 +21,47 @@ from .git_ops import (
     verify_is_ancestor,
 )
 from .validation import ROLES, validate_developer_result, validate_reviewer_result
+
+
+def default_config_dir() -> Path:
+    raw = os.environ.get("XREVIEW_CONFIG_DIR", "~/.config/xreview")
+    return Path(raw).expanduser().resolve()
+
+
+def load_saved_server_url(config_dir: Path | None = None) -> str | None:
+    cfg_file = (config_dir or default_config_dir()) / "config.json"
+    if not cfg_file.exists():
+        return None
+    try:
+        data = json.loads(cfg_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    server = data.get("server") if isinstance(data, dict) else None
+    return server.strip() if isinstance(server, str) and server.strip() else None
+
+
+def resolve_server_url(explicit_server: str | None, config_dir: Path | None = None) -> str:
+    if explicit_server and explicit_server.strip():
+        return explicit_server.strip().rstrip("/")
+    env_server = os.environ.get("XREVIEW_SERVER", "").strip()
+    if env_server:
+        return env_server.rstrip("/")
+    saved = load_saved_server_url(config_dir)
+    if saved:
+        return saved.rstrip("/")
+    return "http://127.0.0.1:8765"
+
+
+def resolve_role_token_file(
+    explicit_token_file: str | None,
+    session_id: str,
+    role: str,
+    config_dir: Path | None = None,
+) -> Path:
+    if explicit_token_file:
+        return Path(explicit_token_file).expanduser().resolve()
+    base = config_dir or default_config_dir()
+    return base / "sessions" / session_id / f"{role}.token"
 
 
 def _write_private_json(path: Path, payload: dict[str, Any]) -> None:
@@ -36,14 +78,76 @@ def _write_secret_file(path: Path, secret: str) -> None:
     os.chmod(path, 0o600)
 
 
+def cmd_configure(args: argparse.Namespace) -> int:
+    parsed = urlparse(args.server.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"server URL must include http:// or https:// and host: {args.server!r}")
+    cfg_dir = default_config_dir()
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(cfg_dir, 0o700)
+    cfg_path = cfg_dir / "config.json"
+    clean_url = args.server.strip().rstrip("/")
+    _write_private_json(cfg_path, {"server": clean_url})
+    return cmd_show_config(args)
+
+
+def cmd_show_config(args: argparse.Namespace) -> int:
+    cfg_dir = default_config_dir()
+    admin_tok = Path(args.admin_token_file).expanduser().resolve() if getattr(args, "admin_token_file", None) else (cfg_dir / "admin.token")
+    info = {
+        "server": resolve_server_url(getattr(args, "server", None), cfg_dir),
+        "config_dir": str(cfg_dir),
+        "config_file": str(cfg_dir / "config.json"),
+        "admin_token_file": str(admin_tok),
+        "admin_token_present": admin_tok.is_file(),
+        "secrets_dir": str(cfg_dir / "sessions"),
+    }
+    print(json.dumps(info, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    cfg_dir = default_config_dir()
+    server_url = resolve_server_url(args.server, cfg_dir)
+    token: str | None = None
+    if args.token_file:
+        token = Path(args.token_file).expanduser().read_text(encoding="utf-8").strip()
+    else:
+        for candidate in (
+            cfg_dir / "sessions" / args.session / "human.token",
+            cfg_dir / "sessions" / args.session / "developer.token",
+            cfg_dir / "sessions" / args.session / "reviewer.token",
+            cfg_dir / "admin.token",
+        ):
+            if candidate.is_file():
+                token = candidate.read_text(encoding="utf-8").strip()
+                break
+    client = ReviewClient(base_url=server_url, token=token)
+    session = client.get_session(args.session)
+    print(json.dumps(session, ensure_ascii=False, indent=2))
+    return 0
+
+
 def cmd_create_session(args: argparse.Namespace) -> int:
-    admin_token = Path(args.admin_token_file).read_text(encoding="utf-8").strip()
+    cfg_dir = default_config_dir()
+    server_url = resolve_server_url(args.server, cfg_dir)
+    admin_tok_path = (
+        Path(args.admin_token_file).expanduser().resolve()
+        if args.admin_token_file
+        else (cfg_dir / "admin.token")
+    )
+    secrets_root = (
+        Path(args.secrets_dir).expanduser().resolve()
+        if args.secrets_dir
+        else (cfg_dir / "sessions")
+    )
+    admin_token = admin_tok_path.read_text(encoding="utf-8").strip()
     repo_path = Path(args.repo).resolve()
     base_sha = git_rev_parse(repo_path, args.base_rev)
     initial_head_sha = git_rev_parse(repo_path, args.head_rev)
     verify_is_ancestor(repo_path, base_sha, initial_head_sha)
 
-    client = ReviewClient(base_url=args.server)
+    client = ReviewClient(base_url=server_url)
     created = client.create_session(
         payload={
             "session_id": args.session_id,
@@ -61,7 +165,7 @@ def cmd_create_session(args: argparse.Namespace) -> int:
     )
     session = created["session"]
     tokens = created["tokens"]
-    out_dir = Path(args.secrets_dir).resolve() / session["session_id"]
+    out_dir = secrets_root / session["session_id"]
     out_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(out_dir, 0o700)
 
@@ -77,7 +181,7 @@ def cmd_create_session(args: argparse.Namespace) -> int:
         "status": session["status"],
         "base_sha": base_sha,
         "initial_head_sha": initial_head_sha,
-        "dashboard_url": f"{args.server.rstrip('/')}/#session={session['session_id']}",
+        "dashboard_url": f"{server_url}/#session={session['session_id']}",
         "token_files": {
             "developer": str(dev_tok_file),
             "reviewer": str(rev_tok_file),
@@ -113,8 +217,11 @@ def wait_for_role_or_terminal(
 
 
 def cmd_wait(args: argparse.Namespace) -> int:
-    token = Path(args.token_file).read_text(encoding="utf-8").strip()
-    client = ReviewClient(base_url=args.server, token=token)
+    cfg_dir = default_config_dir()
+    server_url = resolve_server_url(args.server, cfg_dir)
+    tok_path = resolve_role_token_file(args.token_file, args.session, args.role, cfg_dir)
+    token = tok_path.read_text(encoding="utf-8").strip()
+    client = ReviewClient(base_url=server_url, token=token)
     session = wait_for_role_or_terminal(client, args.session, args.role)
     if args.claim and session["status"] == f"{args.role}_turn":
         claim = client.claim(args.session, turn_number=int(session["turn_number"]))
@@ -128,8 +235,11 @@ def cmd_wait(args: argparse.Namespace) -> int:
 
 def cmd_submit(args: argparse.Namespace) -> int:
     """Submit a turn from an open chat, durably confirming submit BEFORE optional waiting."""
-    token = Path(args.token_file).read_text(encoding="utf-8").strip()
-    client = ReviewClient(base_url=args.server, token=token)
+    cfg_dir = default_config_dir()
+    server_url = resolve_server_url(args.server, cfg_dir)
+    tok_path = resolve_role_token_file(args.token_file, args.session, args.role, cfg_dir)
+    token = tok_path.read_text(encoding="utf-8").strip()
+    client = ReviewClient(base_url=server_url, token=token)
     worktree = Path(args.worktree).resolve()
 
     raw_input = (
@@ -207,13 +317,31 @@ def cmd_submit(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "--server",
+        dest="sub_server",
+        default=None,
+        help="Review server base URL",
+    )
+
     parser = argparse.ArgumentParser(description="Cross-review CLI helper")
-    parser.add_argument("--server", default="http://127.0.0.1:8765")
+    parser.add_argument("--server", default=None, help="Review server base URL")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_create = sub.add_parser("create-session")
-    p_create.add_argument("--admin-token-file", required=True)
-    p_create.add_argument("--secrets-dir", required=True)
+    p_cfg = sub.add_parser("configure")
+    p_cfg.add_argument("--server", dest="cfg_server", required=True, help="Save default server URL to ~/.config/xreview/config.json")
+
+    p_show = sub.add_parser("show-config", parents=[common])
+    p_show.add_argument("--admin-token-file")
+
+    p_stat = sub.add_parser("status", parents=[common])
+    p_stat.add_argument("--session", required=True)
+    p_stat.add_argument("--token-file")
+
+    p_create = sub.add_parser("create-session", parents=[common])
+    p_create.add_argument("--admin-token-file", help="Defaults to ~/.config/xreview/admin.token")
+    p_create.add_argument("--secrets-dir", help="Defaults to ~/.config/xreview/sessions")
     p_create.add_argument("--session-id")
     p_create.add_argument("--title", required=True)
     p_create.add_argument("--goal", required=True)
@@ -225,17 +353,17 @@ def main(argv: list[str] | None = None) -> int:
     p_create.add_argument("--max-rounds", type=int, default=3)
     p_create.add_argument("--required-check", action="append")
 
-    p_wait = sub.add_parser("wait")
+    p_wait = sub.add_parser("wait", parents=[common])
     p_wait.add_argument("--session", required=True)
     p_wait.add_argument("--role", required=True, choices=sorted(ROLES))
-    p_wait.add_argument("--token-file", required=True)
+    p_wait.add_argument("--token-file", help="Defaults to ~/.config/xreview/sessions/<session>/<role>.token")
     p_wait.add_argument("--claim", action="store_true")
     p_wait.add_argument("--receipt-file")
 
-    p_sub = sub.add_parser("submit")
+    p_sub = sub.add_parser("submit", parents=[common])
     p_sub.add_argument("--session", required=True)
     p_sub.add_argument("--role", required=True, choices=sorted(ROLES))
-    p_sub.add_argument("--token-file", required=True)
+    p_sub.add_argument("--token-file", help="Defaults to ~/.config/xreview/sessions/<session>/<role>.token")
     p_sub.add_argument("--worktree", required=True)
     p_sub.add_argument("--result-file", help="Read JSON result from file instead of stdin")
     p_sub.add_argument("--claim-file", help="Existing claim receipt JSON")
@@ -246,6 +374,15 @@ def main(argv: list[str] | None = None) -> int:
     p_sub.add_argument("--wait", action="store_true", help="Wait for next turn after confirming submit")
 
     args = parser.parse_args(argv)
+    if args.cmd == "configure":
+        args.server = args.cfg_server
+        return cmd_configure(args)
+    if getattr(args, "sub_server", None):
+        args.server = args.sub_server
+    if args.cmd == "show-config":
+        return cmd_show_config(args)
+    if args.cmd == "status":
+        return cmd_status(args)
     if args.cmd == "create-session":
         return cmd_create_session(args)
     if args.cmd == "wait":
