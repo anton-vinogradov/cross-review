@@ -1078,6 +1078,348 @@ class SseAndCliTest(unittest.TestCase):
                 except OSError:
                     pass
 
+    def test_listen_recovers_turn_without_new_events_when_get_or_claim_drops_after_sse_frame(self) -> None:
+        """Turn 6 P1 #1: transient failure of GET /rooms/<id> or POST /progress after SSE event must not skip the turn."""
+        for fail_mode in ("get", "progress"):
+            with self.subTest(fail_mode=fail_mode), tempfile.TemporaryDirectory() as tmp_str:
+                harness = SwappableServerHarness(Path(tmp_str) / "xreview.db")
+                self.addCleanup(harness.close)
+                writer = harness.client(harness.admin_token)
+                listener_client = harness.client(harness.admin_token)
+
+                writer.create_room(title="Drop between SSE and GET/POST", developer_client="Antigravity", room_id="drop-1")
+                writer.join_room("drop-1", client_name="Codex")
+
+                fail_once = {"armed": True}
+                orig_get = listener_client.get_room
+                orig_prog = listener_client.update_progress
+
+                def _flaky_get(room_id: str, timeout: float = 30.0) -> dict[str, Any]:
+                    if fail_mode == "get" and fail_once["armed"]:
+                        fail_once["armed"] = False
+                        raise NetworkTransportError("simulated GET drop right after SSE frame")
+                    return orig_get(room_id, timeout=timeout)
+
+                def _flaky_prog(*args: Any, **kwargs: Any) -> dict[str, Any]:
+                    if fail_mode == "progress" and fail_once["armed"]:
+                        fail_once["armed"] = False
+                        raise NetworkTransportError("simulated POST /progress drop before write")
+                    return orig_prog(*args, **kwargs)
+
+                got: dict[str, Any] = {}
+                started = threading.Event()
+
+                def _run_listener() -> None:
+                    started.set()
+                    with patch.object(listener_client, "get_room", side_effect=_flaky_get), patch.object(
+                        listener_client, "update_progress", side_effect=_flaky_prog
+                    ):
+                        got["room"] = listener_client.listen_for_ball(
+                            "drop-1",
+                            role="reviewer",
+                            overall_timeout_sec=2.0,
+                            reconnect_delay_sec=0.04,
+                        )
+
+                th = threading.Thread(target=_run_listener, daemon=True)
+                th.start()
+                self.assertTrue(started.wait(timeout=1.0))
+                time.sleep(0.05)
+
+                # Send Turn A once — NO further events are ever emitted!
+                writer.send_turn(
+                    room_id="drop-1",
+                    actor="author",
+                    expected_turn_seq=0,
+                    summary_primary="Turn A",
+                    summary_next="Review A",
+                )
+
+                th.join(timeout=2.5)
+                self.assertFalse(th.is_alive(), f"listener hung after {fail_mode} failure")
+                self.assertFalse(fail_once["armed"])
+                self.assertEqual(got["room"]["turn_count"], 1)
+                self.assertEqual(got["room"]["work_state"], "in_progress")
+
+    def test_replayed_send_receipt_never_marks_unread_newer_turn_in_session_cursor(self) -> None:
+        """Turn 6 P1 #2: replaying turn_sent #2 when room is already at Turn B #3 must not write 3 into session cursor."""
+        class _BrokenOnSecondWrite:
+            def __init__(self) -> None:
+                self.lines = 0
+
+            def write(self, s: str) -> int:
+                if "\n" in s:
+                    self.lines += 1
+                if self.lines > 1 or "ball_ready" in s:
+                    raise BrokenPipeError("broken stdout before ball_ready")
+                return len(s)
+
+            def flush(self) -> None:
+                pass
+
+        for with_listen in (False, True):
+            with self.subTest(with_listen=with_listen), tempfile.TemporaryDirectory() as tmp_str:
+                tmp = Path(tmp_str)
+                cfg_dir = tmp / "cfg"
+                state_dir = tmp / "state"
+                cfg_dir.mkdir()
+                state_dir.mkdir()
+                harness = SwappableServerHarness(tmp / "xreview.db")
+                self.addCleanup(harness.close)
+                real_client = harness.client()
+
+                real_client.create_room(title="Replay cursor guard", developer_client="Antigravity", room_id="rcg")
+                real_client.send_turn(
+                    room_id="rcg",
+                    actor="author",
+                    expected_turn_seq=0,
+                    summary_primary="Version A",
+                    summary_next="Review A",
+                )
+                room_url = "http://192.0.2.96:8765/r/rcg"
+                drop_first = {"send": True}
+
+                class _DropOnceProxy:
+                    def __init__(self, base_url: str = "", token: str | None = None) -> None:
+                        self._inner = real_client
+
+                    def send_turn(self, **kwargs: Any) -> dict[str, Any]:
+                        res = self._inner.send_turn(**kwargs)
+                        if drop_first["send"]:
+                            drop_first["send"] = False
+                            raise NetworkTransportError("lost response after commit of turn 2")
+                        return res
+
+                    def __getattr__(self, name: str) -> Any:
+                        return getattr(self._inner, name)
+
+                env = {
+                    "XREVIEW_CONFIG_DIR": str(cfg_dir),
+                    "XREVIEW_STATE_DIR": str(state_dir),
+                    "XREVIEW_SERVER": "http://192.0.2.96:8765",
+                }
+                with patch.dict(os.environ, env, clear=False), patch(
+                    "xreview.cli.ReviewClient", _DropOnceProxy
+                ), patch("sys.stdin", io.StringIO("")):
+                    with patch("sys.stdout", io.StringIO()):
+                        cli.main(["join", room_url, "--client", "Codex", "--session", "r1"])
+
+                    return_cmd = [
+                        "send",
+                        "--room",
+                        room_url,
+                        "--role",
+                        "reviewer",
+                        "--session",
+                        "r1",
+                        "--action",
+                        "return",
+                        "--summary",
+                        "Remarks on A",
+                        "--next",
+                        "Send B",
+                    ]
+                    if with_listen:
+                        return_cmd += ["--listen", "--no-claim"]
+
+                    with self.assertRaises(NetworkTransportError):
+                        cli.main(return_cmd)
+
+                    # Author immediately sends Turn B (seq=3, ball=reviewer) before Reviewer retries!
+                    real_client.send_turn(
+                        room_id="rcg",
+                        actor="author",
+                        expected_turn_seq=2,
+                        summary_primary="Version B",
+                        summary_next="Review B",
+                    )
+
+                    if not with_listen:
+                        with patch("sys.stdout", io.StringIO()):
+                            self.assertEqual(cli.main(return_cmd), 0)
+                    else:
+                        with patch("sys.stdout", _BrokenOnSecondWrite()):
+                            with self.assertRaises(BrokenPipeError):
+                                cli.main(return_cmd)
+
+                    self.assertEqual(
+                        cli.load_observed_turn_seq(
+                            "http://192.0.2.96:8765", "rcg", "reviewer", cfg_dir, session_id="r1"
+                        ),
+                        1,
+                    )
+
+                    # Attempting `done` in session r1 without reading B MUST fail with 409 turn_seq_mismatch!
+                    with self.assertRaises(RemoteAPIError) as premature_done:
+                        cli.main(
+                            [
+                                "send",
+                                "--room",
+                                room_url,
+                                "--role",
+                                "reviewer",
+                                "--session",
+                                "r1",
+                                "--action",
+                                "done",
+                                "--summary",
+                                "Checked A",
+                                "--next",
+                                "Done",
+                            ]
+                        )
+                    self.assertEqual(premature_done.exception.status, 409)
+                    self.assertEqual(premature_done.exception.code, "turn_seq_mismatch")
+                    self.assertEqual(real_client.get_room("rcg")["ball"], "reviewer")
+
+    def test_send_listen_no_claim_and_auto_claim_409_retry_and_overall_timeout_on_verify(self) -> None:
+        """Turn 6 P2 #3 & #4: --no-claim keeps handed_off, 409 during auto-claim claims B #3, and overall_timeout bounds GET/POST."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            harness = SwappableServerHarness(tmp / "xreview.db")
+            self.addCleanup(harness.close)
+            client = harness.client()
+
+            client.create_room(title="Claim & timeout", developer_client="Antigravity", room_id="ct")
+            client.join_room("ct", client_name="Codex", claim=False)
+            client.send_turn(
+                room_id="ct",
+                actor="author",
+                expected_turn_seq=0,
+                summary_primary="Turn A",
+                summary_next="Check A",
+            )
+
+            # 1. `claim_on_ready=False` delivers Turn A while leaving work_state == 'handed_off'.
+            delivered_unclaimed = client.listen_for_ball(
+                "ct", role="reviewer", overall_timeout_sec=1.0, claim_on_ready=False
+            )
+            self.assertEqual(delivered_unclaimed["work_state"], "handed_off")
+
+            # 2. Race during auto-claim: between GET (seeing seq=1) and POST /progress(seq=1), remarks (#2) + B (#3) happen!
+            orig_prog = client.update_progress
+            raced_once = {"armed": True}
+
+            def _racing_progress(*args: Any, **kwargs: Any) -> dict[str, Any]:
+                if raced_once["armed"] and kwargs.get("expected_turn_seq") == 1:
+                    raced_once["armed"] = False
+                    client.send_turn(
+                        room_id="ct",
+                        actor="reviewer",
+                        expected_turn_seq=1,
+                        action="return",
+                        summary_primary="Concurrent remarks",
+                        summary_next="Send B",
+                    )
+                    client.send_turn(
+                        room_id="ct",
+                        actor="author",
+                        expected_turn_seq=2,
+                        summary_primary="Turn B",
+                        summary_next="Check B",
+                    )
+                return orig_prog(*args, **kwargs)
+
+            with patch.object(client, "update_progress", side_effect=_racing_progress):
+                claimed_b = client.listen_for_ball(
+                    "ct", role="reviewer", overall_timeout_sec=2.0, claim_on_ready=True
+                )
+            self.assertEqual(claimed_b["turn_count"], 3)
+            self.assertEqual(claimed_b["work_state"], "in_progress")
+
+            # 3. Slow GET / POST during verification must respect overall_timeout_sec=0.15!
+            orig_get = client.get_room
+
+            def _slow_get(room_id: str, timeout: float = 30.0) -> dict[str, Any]:
+                time.sleep(min(timeout, 0.45))
+                return orig_get(room_id, timeout=timeout)
+
+            t0 = time.monotonic()
+            with patch.object(client, "get_room", side_effect=_slow_get):
+                with self.assertRaises(ListenTimeoutError):
+                    client.listen_for_ball("ct", role="reviewer", overall_timeout_sec=0.15)
+            self.assertLess(time.monotonic() - t0, 0.30)
+
+    def test_pending_start_journal_is_isolated_per_session_and_reads_legacy_2f650c5_slot_file(self) -> None:
+        """Turn 6 P2 #5 & #6b: --session s1 and --session s2 never share pending start keys, and 2f650c5 slot journals still load."""
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            cfg_dir = tmp / "cfg"
+            state_dir = tmp / "state"
+            cfg_dir.mkdir()
+            state_dir.mkdir()
+            harness = SwappableServerHarness(tmp / "xreview.db")
+            self.addCleanup(harness.close)
+            real_client = harness.client()
+
+            class _BrokenStdout:
+                def write(self, _s: str) -> int:
+                    raise BrokenPipeError("broken stdout")
+
+                def flush(self) -> None:
+                    raise BrokenPipeError("broken stdout")
+
+            server_url = "http://192.0.2.98:8765"
+            env = {
+                "XREVIEW_CONFIG_DIR": str(cfg_dir),
+                "XREVIEW_STATE_DIR": str(state_dir),
+                "XREVIEW_SERVER": server_url,
+            }
+            with patch.dict(os.environ, env, clear=False), patch(
+                "xreview.cli.ReviewClient", side_effect=lambda base_url="", token=None: real_client
+            ), patch("sys.stdin", io.StringIO("")):
+                # 1. s1 loses stdout confirmation on start; s2 runs identical start under --session s2 -> gets its OWN room!
+                with patch("sys.stdout", _BrokenStdout()):
+                    with self.assertRaises(BrokenPipeError):
+                        cli.main(["start", "--session", "s1", "--title", "Identical"])
+
+                out_s2 = io.StringIO()
+                with patch("sys.stdout", out_s2):
+                    cli.main(["start", "--session", "s2", "--title", "Identical"])
+                room_s2 = json.loads(out_s2.getvalue())["room_id"]
+
+                out_s1 = io.StringIO()
+                with patch("sys.stdout", out_s1):
+                    cli.main(["start", "--session", "s1", "--title", "Identical"])
+                room_s1 = json.loads(out_s1.getvalue())["room_id"]
+
+                self.assertNotEqual(room_s1, room_s2)
+                self.assertEqual(len(real_client.list_rooms()), 2)
+
+                # 2. Pre-existing 2f650c5 pending-<slot_hash>.json file is still recognized and replayed without duplicate!
+                legacy_room = real_client.create_room(
+                    title="From 2f650c5",
+                    developer_client="Antigravity",
+                    request_id="start-legacy-req-1",
+                )
+                legacy_intent = {
+                    "op": "start",
+                    "server": server_url,
+                    "title": "From 2f650c5",
+                    "client": "Antigravity",
+                    "reviewer": "",
+                    "room_id": None,
+                    "initial_turn": None,
+                }
+                slot_hash = hashlib.sha256(f"start|{server_url}|From 2f650c5|".encode("utf-8")).hexdigest()[:24]
+                (state_dir / f"pending-{slot_hash}.json").write_text(
+                    json.dumps(
+                        {
+                            "intent_digest": cli._intent_digest(legacy_intent),
+                            "request_id": "start-legacy-req-1",
+                            "intent": legacy_intent,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                out_leg = io.StringIO()
+                with patch("sys.stdout", out_leg):
+                    cli.main(["start", "--title", "From 2f650c5", "--client", "Antigravity"])
+                self.assertEqual(json.loads(out_leg.getvalue())["room_id"], legacy_room["room_id"])
+                self.assertEqual(len(real_client.list_rooms()), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -879,12 +879,29 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       return cleaned || fallback;
     }
 
+    const RESERVED_DEV_HANDLES = new Set(["reviewer", "ревьюер", "ревьюеру", "all", "both", "все", "оба", "обеим", "всем"]);
+    const RESERVED_REV_HANDLES = new Set(["author", "developer", "автор", "автору", "all", "both", "все", "оба", "обеим", "всем"]);
+
+    function hasCollidingClientNames(dev, rev) {
+      if (!dev || !rev) return false;
+      if (dev.toLowerCase() === rev.toLowerCase()) return true;
+      const dSlug = slugifyHandle(dev, "").toLowerCase();
+      const rSlug = slugifyHandle(rev, "").toLowerCase();
+      return Boolean(dSlug && rSlug && dSlug === rSlug);
+    }
+
     function getMentionOptions(room) {
       const dev = String((room && room.developer_client) || "").trim();
       const rev = String((room && room.reviewer_client) || "").trim();
-      const same = Boolean(dev && rev && dev.toLowerCase() === rev.toLowerCase());
-      const devHandle = same ? "author" : slugifyHandle(dev, "author");
-      const revHandle = (same || !rev) ? "reviewer" : slugifyHandle(rev, "reviewer");
+      const colliding = hasCollidingClientNames(dev, rev);
+      const rawDevSlug = slugifyHandle(dev, "");
+      const rawRevSlug = slugifyHandle(rev, "");
+      const devHandle = (colliding || !rawDevSlug || RESERVED_DEV_HANDLES.has(rawDevSlug.toLowerCase()))
+        ? "author"
+        : rawDevSlug;
+      const revHandle = (colliding || !rev || !rawRevSlug || RESERVED_REV_HANDLES.has(rawRevSlug.toLowerCase()))
+        ? "reviewer"
+        : rawRevSlug;
       return [
         {
           handle: devHandle,
@@ -926,18 +943,18 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
       const dev = String((room && room.developer_client) || "").trim();
       const rev = String((room && room.reviewer_client) || "").trim();
-      const same = Boolean(dev && rev && dev.toLowerCase() === rev.toLowerCase());
+      const colliding = hasCollidingClientNames(dev, rev);
       const authorSet = new Set(["author", "developer", "автор", "автору"]);
       const reviewerSet = new Set(["reviewer", "ревьюер", "ревьюеру"]);
-      if (!same) {
-        if (dev) {
-          authorSet.add(dev.toLowerCase());
-          authorSet.add(slugifyHandle(dev, "author").toLowerCase());
-        }
-        if (rev) {
-          reviewerSet.add(rev.toLowerCase());
-          reviewerSet.add(slugifyHandle(rev, "reviewer").toLowerCase());
-        }
+      if (!colliding) {
+        const dLow = dev.toLowerCase();
+        const dSlug = slugifyHandle(dev, "").toLowerCase();
+        if (dLow && !RESERVED_DEV_HANDLES.has(dLow)) authorSet.add(dLow);
+        if (dSlug && !RESERVED_DEV_HANDLES.has(dSlug)) authorSet.add(dSlug);
+        const rLow = rev.toLowerCase();
+        const rSlug = slugifyHandle(rev, "").toLowerCase();
+        if (rLow && !RESERVED_REV_HANDLES.has(rLow)) reviewerSet.add(rLow);
+        if (rSlug && !RESERVED_REV_HANDLES.has(rSlug)) reviewerSet.add(rSlug);
       }
       const hitAuthor = tokens.some((t) => authorSet.has(t));
       const hitRev = tokens.some((t) => reviewerSet.has(t));

@@ -788,6 +788,86 @@ class RoomsAndTurnsTest(unittest.TestCase):
             m_all = client.send_operator_message("ment", text="@all держите фокус на простоте")
             self.assertEqual(m_all["message"]["target_role"], "both")
 
+    def test_idempotent_replay_across_2f650c5_upgrade_and_pre_join_at_mention_preserves_receipts(self) -> None:
+        """Turn 6 P2 #6: 2f650c5 hashes and @Codex message retried after Codex joins must replay cleanly without 409."""
+        from xreview.store import _payload_digest
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            db_path = Path(tmp_str) / "upgrade-idem.db"
+            harness = SwappableServerHarness(db_path)
+            self.addCleanup(harness.close)
+            client = harness.client(harness.admin_token)
+
+            # 1. Pre-join @Codex message retried AFTER Codex joins must replay with original target_role ('both')!
+            client.create_room(title="Pre-join mention", developer_client="Antigravity", room_id="pj")
+            first_msg = client.send_operator_message(
+                "pj",
+                text="@Codex check edge cases",
+                request_id="msg-before-join",
+            )
+            self.assertFalse(first_msg["replayed"])
+            self.assertEqual(first_msg["message"]["target_role"], "both")
+
+            client.join_room("pj", client_name="Codex")
+
+            retried_msg = client.send_operator_message(
+                "pj",
+                text="@Codex check edge cases",
+                request_id="msg-before-join",
+            )
+            self.assertTrue(retried_msg["replayed"])
+            self.assertEqual(retried_msg["message"]["id"], first_msg["message"]["id"])
+            self.assertEqual(retried_msg["message"]["target_role"], "both")
+            self.assertEqual(len(client.get_room("pj")["operator_messages"]), 1)
+
+            # 2. Legacy 2f650c5 create_payload_hash (without subtask) and operator_messages payload_hash (without target_role).
+            legacy_create_hash = _payload_digest(
+                {
+                    "room_id": "leg-r",
+                    "title": "Legacy room",
+                    "developer_client": "Antigravity",
+                    "reviewer_client": "",
+                    "initial_turn": None,
+                }
+            )
+            legacy_op_hash = _payload_digest({"author_name": "Оператор", "text": "Legacy note"})
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                """
+                INSERT INTO rooms (
+                    room_id, title, subtask, developer_client, reviewer_client,
+                    ball, turn_count, event_seq, create_request_id, create_payload_hash,
+                    created_at, updated_at, ball_updated_at
+                ) VALUES ('leg-r', 'Legacy room', '', 'Antigravity', '', 'developer', 0, 1, 'leg-create-1', ?, 10.0, 10.0, 10.0)
+                """,
+                (legacy_create_hash,),
+            )
+            conn.execute(
+                """
+                INSERT INTO operator_messages (
+                    room_id, after_turn_seq, author_name, target_role, text, request_id, payload_hash, created_at
+                ) VALUES ('leg-r', 0, 'Оператор', 'both', 'Legacy note', 'leg-op-1', ?, 11.0)
+                """,
+                (legacy_op_hash,),
+            )
+            conn.commit()
+            conn.close()
+
+            replayed_room = client.create_room(
+                title="Legacy room",
+                developer_client="Antigravity",
+                room_id="leg-r",
+                request_id="leg-create-1",
+            )
+            self.assertEqual(replayed_room["room_id"], "leg-r")
+
+            replayed_legacy_op = client.send_operator_message(
+                "leg-r",
+                text="Legacy note",
+                request_id="leg-op-1",
+            )
+            self.assertTrue(replayed_legacy_op["replayed"])
+
 
 if __name__ == "__main__":
     unittest.main()

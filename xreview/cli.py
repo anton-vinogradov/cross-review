@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import sys
 import tempfile
+import time
 from typing import Any
 from urllib.parse import urlparse
 import uuid
@@ -37,6 +38,7 @@ START_PAYLOAD_KEYS = frozenset(
         "details",
         "details_file",
         "request_id",
+        "claim",
         "listen",
         "timeout",
     }
@@ -90,6 +92,7 @@ SEND_PAYLOAD_KEYS = frozenset(
         "details",
         "details_file",
         "request_id",
+        "claim",
         "listen",
         "timeout",
     }
@@ -312,8 +315,9 @@ def acquire_durable_request_id(
     explicit_request_id: str | None,
     prefix: str,
     config_dir: Path | None = None,
+    legacy_slot_name: str | None = None,
 ) -> tuple[str, Path | None]:
-    """Persist content-addressed request_id BEFORE network I/O so independent interrupted commands never collide."""
+    """Persist content-addressed request_id BEFORE network I/O, checking 2f650c5 slot journals on upgrade."""
     if explicit_request_id:
         return explicit_request_id, None
 
@@ -324,6 +328,15 @@ def acquire_durable_request_id(
     existing = _read_private_json(journal_path)
     if existing.get("intent_digest") == digest and isinstance(existing.get("request_id"), str):
         return existing["request_id"], journal_path
+
+    if legacy_slot_name:
+        slot_hash = hashlib.sha256(legacy_slot_name.encode("utf-8")).hexdigest()[:24]
+        legacy_path = state_dir / f"pending-{slot_hash}.json"
+        legacy_existing = _read_private_json(legacy_path)
+        if legacy_existing.get("intent_digest") == digest and isinstance(
+            legacy_existing.get("request_id"), str
+        ):
+            return legacy_existing["request_id"], legacy_path
 
     req_id = f"{prefix}-{uuid.uuid4().hex}"
     _write_private_json(
@@ -520,6 +533,7 @@ def cmd_start(args: argparse.Namespace) -> int:
     if action is not None and action not in ("review", "ask_operator", "done"):
         raise ValueError(f"invalid start action: {action!r}")
     explicit_req_id = _pick_opt_str(args.request_id, payload, ("request_id",))
+    claim = _pick_bool(args.claim, payload, "claim", default=True)
     listen = _pick_bool(args.listen, payload, "listen", default=False)
     timeout = _pick_opt_float(args.timeout, payload, "timeout")
 
@@ -539,21 +553,27 @@ def cmd_start(args: argparse.Namespace) -> int:
             "details": details_text,
         }
 
-    intent = {
+    intent: dict[str, Any] = {
         "op": "start",
         "server": server_url,
         "title": title,
-        "subtask": subtask or "",
         "client": client_name,
         "reviewer": reviewer_name,
         "room_id": room_id,
         "initial_turn": initial_turn,
     }
+    if subtask:
+        intent["subtask"] = subtask
+    if session_id:
+        intent["session"] = session_id
     req_id, journal_path = acquire_durable_request_id(
         intent=intent,
         explicit_request_id=explicit_req_id,
         prefix="start",
         config_dir=cfg_dir,
+        legacy_slot_name=(
+            None if session_id else f"start|{server_url}|{title}|{room_id or ''}"
+        ),
     )
     if initial_turn is not None:
         initial_turn["request_id"] = req_id
@@ -609,7 +629,7 @@ def cmd_start(args: argparse.Namespace) -> int:
             room["room_id"],
             role="developer",
             overall_timeout_sec=timeout,
-            claim_on_ready=True,
+            claim_on_ready=claim,
         )
     except ListenTimeoutError as exc:
         return _print_listen_timeout(room_url, "author", exc)
@@ -825,6 +845,7 @@ def cmd_send(args: argparse.Namespace) -> int:
         raise ValueError(f"invalid send action: {action!r}")
     client_name = _pick_opt_str(args.client, payload, ("client",))
     explicit_req_id = _pick_opt_str(args.request_id, payload, ("request_id",))
+    claim = _pick_bool(args.claim, payload, "claim", default=True)
     listen = _pick_bool(args.listen, payload, "listen", default=False)
     timeout = _pick_opt_float(args.timeout, payload, "timeout")
 
@@ -868,11 +889,16 @@ def cmd_send(args: argparse.Namespace) -> int:
     }
     if subtask is not None:
         intent["subtask"] = subtask
+    if session_id:
+        intent["session"] = session_id
     req_id, journal_path = acquire_durable_request_id(
         intent=intent,
         explicit_request_id=explicit_req_id,
         prefix="cli",
         config_dir=cfg_dir,
+        legacy_slot_name=(
+            None if session_id else f"send|{server_url}|{room_id}|{canonical_role}"
+        ),
     )
 
     try:
@@ -920,12 +946,13 @@ def cmd_send(args: argparse.Namespace) -> int:
         ]
 
     print(json.dumps(sent_receipt, ensure_ascii=False), flush=True)
-    if room["ball"] in actionable:
+    # Receipt confirms at most `turn["seq"]` (never an unread newer `room["turn_count"]` on replay).
+    if room["ball"] in actionable and int(room["turn_count"]) == int(turn["seq"]):
         record_observed_turn_seq(
             server_url,
             room_id,
             canonical_role,
-            room["turn_count"],
+            int(turn["seq"]),
             cfg_dir,
             last_operator_msg_id=None,
             session_id=session_id,
@@ -941,23 +968,21 @@ def cmd_send(args: argparse.Namespace) -> int:
 
     # On an idempotent replay where the partner already replied (or closed), verify/claim and emit ball_ready!
     if room["ball"] in actionable:
-        if room["ball"] == canonical_role and room.get("work_state") != "in_progress":
-            try:
-                claimed_res = client.update_progress(
-                    room_id=room_id,
-                    actor=canonical_role,
-                    expected_turn_seq=int(room["turn_count"]),
-                    claim=True,
-                )
-                room = claimed_res["room"]
-            except RemoteAPIError as exc:
-                if exc.status != 409:
-                    raise
-                room = client.get_room(room_id)
-        if room["ball"] in actionable:
+        ready_deadline = (time.monotonic() + timeout) if timeout is not None else None
+        try:
+            ok, verified_room = client.verify_and_claim_ready_room(
+                room_id=room_id,
+                canonical_role=canonical_role,
+                claim_on_ready=claim,
+                deadline=ready_deadline,
+                last_seen_room=room,
+            )
+        except ListenTimeoutError as exc:
+            return _print_listen_timeout(room_url, role_raw, exc)
+        if ok:
             print(
                 json.dumps(
-                    {"event": "ball_ready", "room_url": room_url, "room": room},
+                    {"event": "ball_ready", "room_url": room_url, "room": verified_room},
                     ensure_ascii=False,
                     indent=2,
                 ),
@@ -967,9 +992,9 @@ def cmd_send(args: argparse.Namespace) -> int:
                 server_url,
                 room_id,
                 canonical_role,
-                room["turn_count"],
+                verified_room["turn_count"],
                 cfg_dir,
-                last_operator_msg_id=int(room.get("last_operator_msg_id", 0)),
+                last_operator_msg_id=int(verified_room.get("last_operator_msg_id", 0)),
                 session_id=session_id,
             )
             return 0
@@ -979,7 +1004,7 @@ def cmd_send(args: argparse.Namespace) -> int:
             room_id,
             role=canonical_role,
             overall_timeout_sec=timeout,
-            claim_on_ready=True,
+            claim_on_ready=claim,
         )
     except ListenTimeoutError as exc:
         return _print_listen_timeout(room_url, role_raw, exc)
@@ -1111,19 +1136,21 @@ def cmd_message(args: argparse.Namespace) -> int:
     token = load_auth_token(token_file, cfg_dir)
     client = ReviewClient(base_url=server_url, token=token)
 
-    intent = {
+    intent: dict[str, Any] = {
         "op": "message",
         "server": server_url,
         "room_id": room_id,
         "author_name": author_name,
-        "target_role": target_role or "",
         "text": text,
     }
+    if target_role:
+        intent["target_role"] = target_role
     req_id, journal_path = acquire_durable_request_id(
         intent=intent,
         explicit_request_id=explicit_req_id,
         prefix="op",
         config_dir=cfg_dir,
+        legacy_slot_name=f"message|{server_url}|{room_id}",
     )
     try:
         res = client.send_operator_message(
@@ -1185,6 +1212,7 @@ def main(argv: list[str] | None = None) -> int:
     p_start.add_argument("--details-file", default=None, help="Read technical message from file")
     p_start.add_argument("--stdin", dest="read_stdin", action="store_true", default=None)
     p_start.add_argument("--request-id", default=None)
+    p_start.add_argument("--no-claim", dest="claim", action="store_false", default=None)
     p_start.add_argument("--listen", action="store_true", default=None, help="Listen on SSE stream after sending first step")
     p_start.add_argument("--timeout", type=float, default=None)
 
@@ -1223,6 +1251,7 @@ def main(argv: list[str] | None = None) -> int:
     p_send.add_argument("--details-file", default=None, help="Read technical details from file")
     p_send.add_argument("--stdin", dest="read_stdin", action="store_true", default=None)
     p_send.add_argument("--request-id", default=None)
+    p_send.add_argument("--no-claim", dest="claim", action="store_false", default=None)
     p_send.add_argument("--listen", action="store_true", default=None, help="Listen via SSE push for the partner's reply")
     p_send.add_argument("--timeout", type=float, default=None)
 

@@ -427,18 +427,23 @@ def run_deploy_cycle(
             )
 
         prior_target: Path | None = None
+        prior_target_was_answering = False
         if current_link.is_symlink():
             resolved_curr = current_link.resolve()
             if resolved_curr.exists():
                 prior_target = resolved_curr
-                if answering_before is not None and resolved_curr != release_dir.resolve():
+                curr_sha = _read_release_commit(resolved_curr)
+                prior_target_was_answering = bool(
+                    answering_before is not None and curr_sha == answering_before
+                )
+                if prior_target_was_answering and resolved_curr != release_dir.resolve():
                     atomic_symlink_switch(previous_link, resolved_curr)
 
         rollback_target = _select_rollback_target(
             previous_link=previous_link,
             prior_target=prior_target,
             failed_release=release_dir,
-            prior_was_healthy=(answering_before is not None),
+            prior_was_healthy=prior_target_was_answering,
         )
 
         atomic_symlink_switch(current_link, release_dir)

@@ -121,18 +121,24 @@ def resolve_operator_message_target(
     rev_low = (reviewer_client or "").strip().lower()
     dev_slug = _handle_slug(developer_client)
     rev_slug = _handle_slug(reviewer_client)
-    same_client_name = bool(dev_low and rev_low and (dev_low == rev_low or dev_slug == rev_slug))
+    reserved_for_dev = {"reviewer", "ревьюер", "ревьюеру", "all", "both", "все", "оба", "обеим", "всем"}
+    reserved_for_rev = {"author", "developer", "автор", "автору", "all", "both", "все", "оба", "обеим", "всем"}
+    colliding_names = bool(
+        dev_low
+        and rev_low
+        and (dev_low == rev_low or (dev_slug and rev_slug and dev_slug == rev_slug))
+    )
 
     author_aliases = {"author", "developer", "автор", "автору"}
     reviewer_aliases = {"reviewer", "ревьюер", "ревьюеру"}
-    if not same_client_name:
-        if dev_low:
+    if not colliding_names:
+        if dev_low and dev_low not in reserved_for_dev:
             author_aliases.add(dev_low)
-        if dev_slug:
+        if dev_slug and dev_slug not in reserved_for_dev:
             author_aliases.add(dev_slug)
-        if rev_low:
+        if rev_low and rev_low not in reserved_for_rev:
             reviewer_aliases.add(rev_low)
-        if rev_slug:
+        if rev_slug and rev_slug not in reserved_for_rev:
             reviewer_aliases.add(rev_slug)
 
     hit_author = any(tok in author_aliases for tok in tokens)
@@ -681,25 +687,34 @@ class ReviewStore:
                 init_req_id or create_req_id or f"init-{uuid.uuid4().hex}",
             )
 
-        create_hash = _payload_digest(
-            {
-                "room_id": explicit_id,
-                "title": title,
-                "subtask": subtask,
-                "developer_client": developer_client,
-                "reviewer_client": reviewer_client,
-                "initial_turn": (
-                    {
-                        "action": parsed_initial[0],
-                        "summary_primary": parsed_initial[1],
-                        "summary_next": parsed_initial[2],
-                        "details": parsed_initial[3],
-                    }
-                    if parsed_initial is not None
-                    else None
-                ),
-            }
-        )
+        base_create_fields: dict[str, Any] = {
+            "room_id": explicit_id,
+            "title": title,
+            "developer_client": developer_client,
+            "reviewer_client": reviewer_client,
+            "initial_turn": (
+                {
+                    "action": parsed_initial[0],
+                    "summary_primary": parsed_initial[1],
+                    "summary_next": parsed_initial[2],
+                    "details": parsed_initial[3],
+                }
+                if parsed_initial is not None
+                else None
+            ),
+        }
+        legacy_create_hash = _payload_digest(base_create_fields)
+        if subtask:
+            with_subtask = dict(base_create_fields)
+            with_subtask["subtask"] = subtask
+            create_hash = _payload_digest(with_subtask)
+            accepted_create_hashes = {create_hash}
+        else:
+            # Keep empty-subtask digest identical to pre-subtask releases while accepting explicit "" hashes too.
+            create_hash = legacy_create_hash
+            with_empty_subtask = dict(base_create_fields)
+            with_empty_subtask["subtask"] = ""
+            accepted_create_hashes = {legacy_create_hash, _payload_digest(with_empty_subtask)}
 
         now = self._clock()
         replayed = False
@@ -713,7 +728,7 @@ class ReviewStore:
                         (create_req_id,),
                     ).fetchone()
                     if prior_room is not None:
-                        if prior_room["create_payload_hash"] != create_hash:
+                        if prior_room["create_payload_hash"] not in accepted_create_hashes:
                             raise ConflictError(
                                 "idempotency_key_mismatch",
                                 "request_id was already used with different room creation parameters",
@@ -1328,7 +1343,32 @@ class ReviewStore:
             MAX_CLIENT_CHARS,
         )
         raw_target = payload.get("target_role")
+        explicit_target_norm: str | None = None
+        if raw_target is not None:
+            explicit_target_norm = resolve_operator_message_target(
+                text="",
+                explicit_target=raw_target,
+                developer_client="",
+                reviewer_client="",
+            )
         request_id = _clean_request_id(payload.get("request_id"))
+        legacy_p_hash = _payload_digest({"author_name": author_name, "text": text})
+        if explicit_target_norm is not None:
+            p_hash = _payload_digest(
+                {"author_name": author_name, "target_role": explicit_target_norm, "text": text}
+            )
+            accepted_hashes = {p_hash}
+            if explicit_target_norm == "both":
+                accepted_hashes.add(legacy_p_hash)
+        else:
+            # Hash strictly the caller's request inputs so participant joins between retries never alter the digest.
+            p_hash = legacy_p_hash
+            accepted_hashes = {
+                legacy_p_hash,
+                _payload_digest({"author_name": author_name, "target_role": "both", "text": text}),
+                _payload_digest({"author_name": author_name, "target_role": "author", "text": text}),
+                _payload_digest({"author_name": author_name, "target_role": "reviewer", "text": text}),
+            }
 
         now = self._clock()
         with self._cond:
@@ -1341,22 +1381,12 @@ class ReviewStore:
                 if room_row is None:
                     raise NotFoundError(f"room not found: {room_id}")
 
-                target_role = resolve_operator_message_target(
-                    text=text,
-                    explicit_target=raw_target,
-                    developer_client=room_row["developer_client"],
-                    reviewer_client=room_row["reviewer_client"],
-                )
-                p_hash = _payload_digest(
-                    {"author_name": author_name, "target_role": target_role, "text": text}
-                )
-
                 existing = conn.execute(
                     "SELECT * FROM operator_messages WHERE room_id = ? AND request_id = ?",
                     (room_id, request_id),
                 ).fetchone()
                 if existing is not None:
-                    if existing["payload_hash"] != p_hash:
+                    if existing["payload_hash"] not in accepted_hashes:
                         raise ConflictError(
                             "idempotency_key_mismatch",
                             "request_id was already used with a different operator message",
@@ -1368,6 +1398,13 @@ class ReviewStore:
 
                 if room_row["ball"] == "done":
                     raise ConflictError("room_closed", "review room is already completed")
+
+                target_role = resolve_operator_message_target(
+                    text=text,
+                    explicit_target=explicit_target_norm,
+                    developer_client=room_row["developer_client"],
+                    reviewer_client=room_row["reviewer_client"],
+                )
 
                 after_seq = int(room_row["turn_count"])
                 cur = conn.execute(

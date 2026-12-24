@@ -697,6 +697,16 @@ vm.runInContext(uiCode, sandbox);
   assert.strictEqual(mentionInput.value, "@Codex ", "Tab must complete @co into '@Codex '");
   assert(mentionMenu.className.includes("hidden"), "autocomplete menu must close after completion");
   assert(documentObj.getElementById("composerTargetTag").textContent.includes("Адресат: Ревьюер (Codex)"), "target indicator must switch to Reviewer");
+
+  // 7. Turn 6 P2 #7: colliding normalized names ('Codex 1' vs 'Codex-1' and 'Codex' vs 'Codex+') must disambiguate as @author / @reviewer!
+  for (const [devC, revC] of [["Codex 1", "Codex-1"], ["Codex", "Codex+"]]) {
+    const fakeRoom = { developer_client: devC, reviewer_client: revC };
+    const opts = sandbox.getMentionOptions(fakeRoom);
+    assert.strictEqual(opts[0].handle, "author", "colliding dev handle must fall back to @author for " + devC + " / " + revC);
+    assert.strictEqual(opts[1].handle, "reviewer", "colliding rev handle must fall back to @reviewer for " + devC + " / " + revC);
+    assert.strictEqual(sandbox.inferDraftTargetRole(fakeRoom, "@author проверь"), "author");
+    assert.strictEqual(sandbox.inferDraftTargetRole(fakeRoom, "@reviewer проверь"), "reviewer");
+  }
 })().catch(err => {
   console.error(err);
   process.exit(1);
@@ -1020,6 +1030,79 @@ vm.runInContext(uiCode, sandbox);
 
         installer_text = (REPO_ROOT / "ops" / "install-server.sh").read_text(encoding="utf-8")
         self.assertIn('. "$ETC_DIR/env"', installer_text)
+
+    def test_interrupted_switch_to_unstarted_b_preserves_healthy_a_in_previous_on_failed_c(self) -> None:
+        """Turn 6 deploy recovery: if current->B was never restarted and health still answers A, failed C must roll back to A, not B."""
+        from ops.github_auto_deploy import atomic_symlink_switch
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            upstream = tmp / "upstream"
+            upstream.mkdir()
+            run_git(upstream, "init", "-b", "main")
+            run_git(upstream, "config", "user.name", "Builder")
+            run_git(upstream, "config", "user.email", "builder@example.local")
+
+            base_files = {
+                "tests/__init__.py": "",
+                "tests/test_ok.py": (
+                    "import unittest\n"
+                    "class T(unittest.TestCase):\n"
+                    "    def test_ok(self):\n"
+                    "        self.assertTrue(True)\n"
+                ),
+            }
+            sha_a = commit_files(upstream, dict(base_files, **{"ver.txt": "A\n"}), "Release A")
+            app_root = tmp / "srv-abc"
+            live_version: dict[str, str | None] = {"v": None}
+
+            def _green_ci(url: str, token: str | None) -> dict[str, Any]:
+                return {"check_runs": [{"name": "tests", "status": "completed", "conclusion": "success"}]}
+
+            def _restart_only_a_works(service_name: str) -> None:
+                curr_sha = (app_root / "current" / "BUILD_COMMIT").read_text(encoding="utf-8").strip()
+                if curr_sha != sha_a:
+                    raise RuntimeError(f"release {curr_sha[:8]} failed to start")
+                live_version["v"] = curr_sha
+
+            res_a = run_deploy_cycle(
+                app_root=app_root,
+                github_repo="owner/cross-review",
+                clone_url=str(upstream),
+                github_fetcher=_green_ci,
+                health_fetcher=lambda _: live_version["v"],
+                service_restarter=_restart_only_a_works,
+            )
+            self.assertEqual(res_a.outcome, "deployed")
+            self.assertEqual(live_version["v"], sha_a)
+
+            # Simulate interrupted A -> B switch before restart: previous -> A, current -> unverified B, health still answers A!
+            sha_b = "b" * 40
+            rel_b = app_root / "releases" / sha_b
+            rel_b.mkdir(parents=True)
+            (rel_b / "BUILD_COMMIT").write_text(sha_b + "\n", encoding="utf-8")
+            atomic_symlink_switch(app_root / "previous", (app_root / "releases" / sha_a).resolve())
+            atomic_symlink_switch(app_root / "current", rel_b.resolve())
+
+            # Now push broken C: C fails to start -> MUST roll back to healthy A (NOT unverified broken B)!
+            commit_files(upstream, {"ver.txt": "C\n"}, "Release C")
+            with self.assertRaises(DeployError) as err:
+                run_deploy_cycle(
+                    app_root=app_root,
+                    github_repo="owner/cross-review",
+                    clone_url=str(upstream),
+                    health_timeout_sec=0.3,
+                    health_poll_interval_sec=0.05,
+                    github_fetcher=_green_ci,
+                    health_fetcher=lambda _: live_version["v"],
+                    service_restarter=_restart_only_a_works,
+                )
+            self.assertIn(f"rolled back and verified {sha_a[:12]}", str(err.exception))
+            self.assertEqual(
+                (app_root / "current" / "BUILD_COMMIT").read_text(encoding="utf-8").strip(),
+                sha_a,
+            )
+            self.assertEqual(live_version["v"], sha_a)
 
 
 if __name__ == "__main__":

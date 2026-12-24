@@ -79,13 +79,13 @@ Subscribe to the SSE push stream (Section 4), address valid remarks and shared u
 
 ## 2. Reviewer Role (Given a Room Link `.../r/<id>`)
 
-Connect as soon as the user pastes a room link for review (`join` claims work automatically if the ball is already waiting for `reviewer`):
+Connect as soon as the user pastes a room link for review. In Codex Desktop, pass `--no-claim` on `join` and `listen` and confirm start of work via `progress` right after reading `ball_ready`:
 
 ```sh
-/path/to/cross-review/bin/xreview join http://server:8765/r/abc123 --client Codex --role reviewer --listen
+/path/to/cross-review/bin/xreview join http://server:8765/r/abc123 --client Codex --role reviewer --no-claim --listen
 ```
 
-Update `subtask` via `bin/xreview progress --payload-file ...` when you start inspecting a specific part of the submission so the user sees what is actively being checked.
+Update `subtask` and mark the turn `"in_progress"` via `bin/xreview progress --payload-file ...` right after you read the task so the dashboard shows `"In progress"` only when your model actually starts inspecting it.
 
 - **If evidence or context is missing**, return the ball (`"action": "return"`) and list what is missing in `"details"`.
 - **If you have remarks or validated an intermediate stage**, return the ball and suggest the next review checkpoint. Keep `"summary"` high-level for the user without listing individual bugs, and put technical findings in `"details"`:
@@ -98,6 +98,8 @@ Update `subtask` via `bin/xreview progress --payload-file ...` when you start in
   "seen_operator_msg_id": 0,
   "subtask": "Fixing reconnect races and CLI cursor isolation",
   "action": "return",
+  "listen": true,
+  "claim": false,
   "summary": "One short sentence for the user: what was checked and high-level outcome.",
   "next": "One short sentence for the user: next review checkpoint or missing context.",
   "details": "Detailed findings, counter-arguments, or missing evidence for the author model."
@@ -118,8 +120,8 @@ First pause the room for your role (`"action": "ask_operator"` sets `operator_de
 
 ## 4. Push Wakeup via SSE and Network Recovery
 
-- **Antigravity:** run `bin/xreview send --payload-file ...` without `"listen": true`, then launch `<skill-directory>/bin/xreview listen --room <room_url> --role <author|reviewer>` (using your current chat's role) in the background (`WaitMsBeforeAsync: 500`) and end your turn. When `listen` delivers `ball_ready`, it automatically marks the turn `"in_progress"`.
-- **Codex Desktop:** include `"listen": true` in `send.json` (or run `<skill-directory>/bin/xreview listen --room <room_url> --role <author|reviewer>` with your current chat's role). Keep your current turn active and wait on that same listener until `ball_ready` arrives, because a detached background process in Codex Desktop does not start a new model turn on its own. Once `turn_sent` has printed, never resend that confirmed message.
+- **Antigravity:** run `bin/xreview send --payload-file ...` without `"listen": true`, then launch `<skill-directory>/bin/xreview listen --room <room_url> --role <author|reviewer>` with your current chat's role in the background (`WaitMsBeforeAsync: 500`) and end your turn. Antigravity resumes your chat automatically when `listen` prints `ball_ready`.
+- **Codex Desktop:** pass `"listen": true` and `"claim": false` in `send.json` (or run `<skill-directory>/bin/xreview listen --room <room_url> --role <author|reviewer> --no-claim` with your current chat's role). After `turn_sent` prints, keep your current model turn open until `ball_ready` arrives on that same process: when the shell tool returns a `session_id`, keep polling `write_stdin` with empty input and a long wait; when it returns a `cell_id`, keep polling `wait`. Once `ball_ready` prints and you read the task and `operator_messages`, run `bin/xreview progress --payload-file ...` to confirm `"in_progress"` and set your concrete `subtask`. If the shell session drops or times out, check `bin/xreview status <room_url>` once: if the ball already belongs to your role, read the task and call `progress`; if the ball is still with the partner or the partner awaits the user, launch `bin/xreview listen --room <room_url> --role <author|reviewer> --no-claim` without repeating the confirmed `send`. Note that once a Codex chat turn itself finishes, a background process cannot open a new chat turn without an external launcher.
 - **Recovery on dropped connection:** `start` and `send` persist a content-addressed request key before network I/O and clear it only after confirmation prints to stdout. If a failure occurs before `room_created` or `turn_sent` prints, rerun the exact same command to replay the saved receipt without creating duplicates. If `turn_sent` already printed and only the SSE stream dropped, run `bin/xreview listen --room <room_url> --role <author|reviewer>` without resending. On `409 turn_seq_mismatch` or `409 unread_operator_message`, read `<skill-directory>/bin/xreview status <room_url>` first and use the latest `turn_count` and `last_operator_msg_id` from that output.
 
 Thank you in advance for the careful review and fixes!

@@ -262,6 +262,7 @@ def socketpair_http_transport(app_getter: Callable[[], ReviewHTTPApp]) -> Transp
         worker = threading.Thread(target=_serve_once, daemon=True)
         worker.start()
 
+        client_sock.settimeout(timeout)
         conn = http.client.HTTPConnection("127.0.0.1", 8765, timeout=timeout)
         conn.sock = client_sock
         try:
@@ -427,14 +428,14 @@ class ReviewClient:
             str(decoded.get("error", f"HTTP {status}")),
         )
 
-    def health(self) -> dict[str, Any]:
-        return self._request("GET", "/api/health")
+    def health(self, timeout: float = 30.0) -> dict[str, Any]:
+        return self._request("GET", "/api/health", timeout=timeout)
 
-    def list_rooms(self) -> list[dict[str, Any]]:
-        return self._request("GET", "/api/rooms")["rooms"]
+    def list_rooms(self, timeout: float = 30.0) -> list[dict[str, Any]]:
+        return self._request("GET", "/api/rooms", timeout=timeout)["rooms"]
 
-    def get_room(self, room_id: str) -> dict[str, Any]:
-        return self._request("GET", f"/api/rooms/{room_id}")["room"]
+    def get_room(self, room_id: str, timeout: float = 30.0) -> dict[str, Any]:
+        return self._request("GET", f"/api/rooms/{room_id}", timeout=timeout)["room"]
 
     def create_room(
         self,
@@ -491,6 +492,7 @@ class ReviewClient:
         subtask: str | None = None,
         claim: bool = True,
         client_name: str | None = None,
+        timeout: float = 30.0,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "actor": actor,
@@ -501,7 +503,12 @@ class ReviewClient:
             payload["subtask"] = subtask
         if client_name is not None:
             payload["client_name"] = client_name
-        return self._request("POST", f"/api/rooms/{room_id}/progress", payload=payload)
+        return self._request(
+            "POST",
+            f"/api/rooms/{room_id}/progress",
+            payload=payload,
+            timeout=timeout,
+        )
 
     def send_turn(
         self,
@@ -577,34 +584,79 @@ class ReviewClient:
         with self._sse_opener(path, headers, read_timeout, deadline) as raw_lines:
             yield parse_sse_frames(raw_lines)
 
-    def _verify_and_claim_ready_room(
+    @staticmethod
+    def _remaining_request_timeout(
+        deadline: float | None,
+        default_timeout: float = 30.0,
+        last_seen_room: dict[str, Any] | None = None,
+    ) -> float:
+        if deadline is None:
+            return default_timeout
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise ListenTimeoutError("listen timeout elapsed", room=last_seen_room)
+        return min(default_timeout, max(0.005, rem))
+
+    def verify_and_claim_ready_room(
         self,
         room_id: str,
         canonical_role: str,
-        target_balls: frozenset[str],
-        claim_on_ready: bool,
+        claim_on_ready: bool = True,
+        deadline: float | None = None,
+        last_seen_room: dict[str, Any] | None = None,
     ) -> tuple[bool, dict[str, Any]]:
-        """Fetch authoritative room state so historical SSE frames cannot return stale turns or miss operator notes."""
-        fresh = self.get_room(room_id)
-        if fresh.get("ball") not in target_balls:
-            return False, fresh
-        if claim_on_ready and fresh.get("ball") == canonical_role and fresh.get("work_state") != "in_progress":
+        """Fetch authoritative room state under deadline and retry claim if turn_count advanced concurrently."""
+        target_balls = actionable_balls_for_role(canonical_role)
+        seen = last_seen_room
+        for _ in range(4):
+            req_timeout = self._remaining_request_timeout(deadline, last_seen_room=seen)
+            try:
+                fresh = self.get_room(room_id, timeout=req_timeout)
+            except NetworkTransportError as exc:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise ListenTimeoutError("listen timeout elapsed", room=seen) from exc
+                raise
+            seen = fresh
+            if deadline is not None and time.monotonic() >= deadline:
+                raise ListenTimeoutError("listen timeout elapsed", room=seen)
+            if fresh.get("ball") not in target_balls:
+                return False, fresh
+            if not (
+                claim_on_ready
+                and fresh.get("ball") == canonical_role
+                and fresh.get("work_state") != "in_progress"
+            ):
+                return True, fresh
+
+            claim_timeout = self._remaining_request_timeout(deadline, last_seen_room=seen)
             try:
                 claimed = self.update_progress(
                     room_id=room_id,
                     actor=canonical_role,
                     expected_turn_seq=int(fresh["turn_count"]),
                     claim=True,
+                    timeout=claim_timeout,
                 )
-                return True, claimed["room"]
+            except NetworkTransportError as exc:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise ListenTimeoutError("listen timeout elapsed", room=seen) from exc
+                raise
             except RemoteAPIError as exc:
                 if exc.status in (401, 403):
                     return True, fresh
                 if exc.status == 409:
-                    refreshed = self.get_room(room_id)
-                    return (refreshed.get("ball") in target_balls), refreshed
+                    # Another transition occurred between GET and POST /progress; re-check and claim the new turn!
+                    continue
                 raise
-        return True, fresh
+            if deadline is not None and time.monotonic() >= deadline:
+                raise ListenTimeoutError("listen timeout elapsed", room=claimed["room"])
+            return True, claimed["room"]
+
+        final_timeout = self._remaining_request_timeout(deadline, last_seen_room=seen)
+        final_room = self.get_room(room_id, timeout=final_timeout)
+        if deadline is not None and time.monotonic() >= deadline:
+            raise ListenTimeoutError("listen timeout elapsed", room=final_room)
+        return (final_room.get("ball") in target_balls), final_room
 
     def listen_for_ball(
         self,
@@ -621,10 +673,14 @@ class ReviewClient:
         target_balls = actionable_balls_for_role(canonical_role)
         last_seq: int | None = after_seq
         last_seen_room: dict[str, Any] | None = None
+        need_fresh_probe = False
 
         if overall_timeout_sec is not None and overall_timeout_sec <= 0:
-            ok, snap = self._verify_and_claim_ready_room(
-                room_id, canonical_role, target_balls, claim_on_ready
+            ok, snap = self.verify_and_claim_ready_room(
+                room_id,
+                canonical_role,
+                claim_on_ready=claim_on_ready,
+                deadline=None,
             )
             if ok:
                 return snap
@@ -651,6 +707,22 @@ class ReviewClient:
                 eff_read_timeout = min(read_timeout_sec, max(0.01, remaining))
 
             try:
+                if need_fresh_probe:
+                    ok, probed = self.verify_and_claim_ready_room(
+                        room_id,
+                        canonical_role,
+                        claim_on_ready=claim_on_ready,
+                        deadline=deadline,
+                        last_seen_room=last_seen_room,
+                    )
+                    last_seen_room = probed
+                    need_fresh_probe = False
+                    if ok:
+                        return probed
+                    probed_seq = int(probed.get("event_seq", 0))
+                    if last_seq is None or probed_seq > last_seq:
+                        last_seq = probed_seq
+
                 with self.stream_events(
                     room_id=room_id,
                     after_seq=last_seq,
@@ -658,22 +730,32 @@ class ReviewClient:
                     deadline=deadline,
                 ) as events:
                     for ev in events:
-                        if ev.event_id is not None:
-                            last_seq = ev.event_id
+                        candidate_seq = ev.event_id
                         room = ev.data.get("room")
                         if isinstance(room, dict):
                             last_seen_room = room
                             if room.get("ball") in target_balls:
-                                ok, verified = self._verify_and_claim_ready_room(
-                                    room_id, canonical_role, target_balls, claim_on_ready
+                                # Do NOT advance last_seq until verify_and_claim_ready_room completes!
+                                need_fresh_probe = True
+                                ok, verified = self.verify_and_claim_ready_room(
+                                    room_id,
+                                    canonical_role,
+                                    claim_on_ready=claim_on_ready,
+                                    deadline=deadline,
+                                    last_seen_room=last_seen_room,
                                 )
+                                need_fresh_probe = False
                                 last_seen_room = verified
-                                ver_seq = int(verified.get("event_seq", 0))
-                                if last_seq is None or ver_seq > last_seq:
-                                    last_seq = ver_seq
                                 if ok:
                                     return verified
+                                ver_seq = int(verified.get("event_seq", 0))
+                                if candidate_seq is not None and candidate_seq > ver_seq:
+                                    ver_seq = candidate_seq
+                                if last_seq is None or ver_seq > last_seq:
+                                    last_seq = ver_seq
                                 break
+                        if candidate_seq is not None:
+                            last_seq = candidate_seq
             except ListenTimeoutError as exc:
                 if exc.room is None and last_seen_room is not None:
                     raise ListenTimeoutError(str(exc), room=last_seen_room) from exc
