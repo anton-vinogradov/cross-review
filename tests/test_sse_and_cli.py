@@ -1420,6 +1420,620 @@ class SseAndCliTest(unittest.TestCase):
                 self.assertEqual(json.loads(out_leg.getvalue())["room_id"], legacy_room["room_id"])
                 self.assertEqual(len(real_client.list_rooms()), 3)
 
+    def test_cli_replays_interrupted_f83eb51_and_2f650c5_journals_unambiguously(self) -> None:
+        """Turn 8 P2 #1a: interrupted start (no subtask), message (no --to), and send (--session r1) from f83eb51 and 2f650c5 replay cleanly."""
+        import hashlib
+        from xreview.store import _payload_digest
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            cfg_dir = tmp / "cfg"
+            state_dir = tmp / "state"
+            cfg_dir.mkdir()
+            state_dir.mkdir()
+            db_path = tmp / "upgrade-cli.db"
+            harness = SwappableServerHarness(db_path)
+            self.addCleanup(harness.close)
+            real_client = harness.client()
+            server_url = "http://192.0.2.101:8765"
+
+            # --- Part A: Authentic f83eb51 server records + f83eb51 state_dir pending/cursor files ---
+            # 1. f83eb51 `start --title "F83 Start"` (without subtask) committed on server before receipt loss.
+            f83_start_req = "start-f83-saved-1"
+            f83_room = real_client.create_room(
+                title="F83 Start",
+                developer_client="Antigravity",
+                request_id=f83_start_req,
+            )
+            f83_room_id = f83_room["room_id"]
+            f83_room_url = f"{server_url}/r/{f83_room_id}"
+            f83_start_intent = {
+                "op": "start",
+                "server": server_url,
+                "title": "F83 Start",
+                "subtask": "",
+                "client": "Antigravity",
+                "reviewer": "",
+                "room_id": None,
+                "initial_turn": None,
+            }
+            f83_start_digest = cli._intent_digest(f83_start_intent)
+            (state_dir / f"pending-{f83_start_digest[:32]}.json").write_text(
+                json.dumps(
+                    {
+                        "intent_digest": f83_start_digest,
+                        "request_id": f83_start_req,
+                        "intent": f83_start_intent,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # 2. f83eb51 `message --room <url> --text "F83 msg"` (without --to) committed with f83 payload_hash.
+            f83_msg_req = "op-f83-saved-1"
+            f83_msg_hash = _payload_digest(
+                {"author_name": "Оператор", "target_role": "both", "text": "F83 msg"}
+            )
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                """
+                INSERT INTO operator_messages (
+                    room_id, after_turn_seq, author_name, target_role, text, request_id, payload_hash, created_at
+                ) VALUES (?, 0, 'Оператор', 'both', 'F83 msg', ?, ?, 15.0)
+                """,
+                (f83_room_id, f83_msg_req, f83_msg_hash),
+            )
+            conn.commit()
+            conn.close()
+            f83_msg_intent = {
+                "op": "message",
+                "server": server_url,
+                "room_id": f83_room_id,
+                "author_name": "Оператор",
+                "target_role": "",
+                "text": "F83 msg",
+            }
+            f83_msg_digest = cli._intent_digest(f83_msg_intent)
+            (state_dir / f"pending-{f83_msg_digest[:32]}.json").write_text(
+                json.dumps(
+                    {
+                        "intent_digest": f83_msg_digest,
+                        "request_id": f83_msg_req,
+                        "intent": f83_msg_intent,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # 3. Author sends Turn 1; Reviewer joins with `--session r1` on f83eb51, sends Turn 2 (`--session r1`), loses receipt!
+            real_client.send_turn(
+                room_id=f83_room_id,
+                actor="author",
+                expected_turn_seq=0,
+                summary_primary="Initial A",
+                summary_next="Check A",
+            )
+            env = {
+                "XREVIEW_CONFIG_DIR": str(cfg_dir),
+                "XREVIEW_STATE_DIR": str(state_dir),
+                "XREVIEW_SERVER": server_url,
+            }
+            with patch.dict(os.environ, env, clear=False), patch(
+                "xreview.cli.ReviewClient", side_effect=lambda base_url="", token=None: real_client
+            ), patch("sys.stdin", io.StringIO("")):
+                with patch("sys.stdout", io.StringIO()):
+                    cli.main(["join", f83_room_url, "--client", "Codex", "--session", "r1"])
+
+                f83_send_req = "cli-f83-saved-turn2"
+                real_client.send_turn(
+                    room_id=f83_room_id,
+                    actor="reviewer",
+                    expected_turn_seq=1,
+                    action="return",
+                    summary_primary="Remarks from f83",
+                    summary_next="Fix A",
+                    seen_operator_msg_id=1,
+                    request_id=f83_send_req,
+                )
+                f83_send_intent = {
+                    "op": "send",
+                    "server": server_url,
+                    "room_id": f83_room_id,
+                    "role": "reviewer",
+                    "expected_turn_seq": 1,
+                    "action": "return",
+                    "summary": "Remarks from f83",
+                    "next": "Fix A",
+                    "details": "",
+                }
+                f83_send_digest = cli._intent_digest(f83_send_intent)
+                f83_send_journal = state_dir / f"pending-{f83_send_digest[:32]}.json"
+                f83_send_journal.write_text(
+                    json.dumps(
+                        {
+                            "intent_digest": f83_send_digest,
+                            "request_id": f83_send_req,
+                            "intent": f83_send_intent,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+                # Retry all 3 commands on current CLI without --request-id -> zero duplicates, zero 409!
+                out_start = io.StringIO()
+                with patch("sys.stdout", out_start):
+                    self.assertEqual(cli.main(["start", "--title", "F83 Start"]), 0)
+                self.assertEqual(json.loads(out_start.getvalue())["room_id"], f83_room_id)
+                self.assertEqual(len(real_client.list_rooms()), 1)
+
+                out_msg = io.StringIO()
+                with patch("sys.stdout", out_msg):
+                    self.assertEqual(
+                        cli.main(["message", "--room", f83_room_url, "--text", "F83 msg"]),
+                        0,
+                    )
+                msg_res = json.loads(out_msg.getvalue())
+                self.assertTrue(msg_res["replayed"])
+                self.assertEqual(len(real_client.get_room(f83_room_id)["operator_messages"]), 1)
+
+                out_send = io.StringIO()
+                with patch("sys.stdout", out_send):
+                    self.assertEqual(
+                        cli.main(
+                            [
+                                "send",
+                                "--room",
+                                f83_room_url,
+                                "--role",
+                                "reviewer",
+                                "--session",
+                                "r1",
+                                "--action",
+                                "return",
+                                "--summary",
+                                "Remarks from f83",
+                                "--next",
+                                "Fix A",
+                            ]
+                        ),
+                        0,
+                    )
+                send_res = json.loads(out_send.getvalue())
+                self.assertTrue(send_res["replayed"])
+                self.assertEqual(send_res["seq"], 2)
+                self.assertFalse(f83_send_journal.exists())
+                self.assertEqual(real_client.get_room(f83_room_id)["turn_count"], 2)
+
+                # --- Part B: Authentic 2f650c5 slot journals for message & send ---
+                real_client.create_room(title="2f6 Room", developer_client="Antigravity", room_id="r2f6")
+                r2f6_url = f"{server_url}/r/r2f6"
+                msg_2f6_req = "op-2f6-saved"
+                conn = sqlite3.connect(str(db_path))
+                conn.execute(
+                    """
+                    INSERT INTO operator_messages (
+                        room_id, after_turn_seq, author_name, target_role, text, request_id, payload_hash, created_at
+                    ) VALUES ('r2f6', 0, 'Оператор', 'both', '2f6 msg', ?, ?, 16.0)
+                    """,
+                    (msg_2f6_req, _payload_digest({"author_name": "Оператор", "text": "2f6 msg"})),
+                )
+                conn.commit()
+                conn.close()
+                msg_2f6_intent = {
+                    "op": "message",
+                    "server": server_url,
+                    "room_id": "r2f6",
+                    "author_name": "Оператор",
+                    "text": "2f6 msg",
+                }
+                msg_2f6_slot = hashlib.sha256(f"message|{server_url}|r2f6".encode("utf-8")).hexdigest()[:24]
+                (state_dir / f"pending-{msg_2f6_slot}.json").write_text(
+                    json.dumps(
+                        {
+                            "intent_digest": cli._intent_digest(msg_2f6_intent),
+                            "request_id": msg_2f6_req,
+                            "intent": msg_2f6_intent,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+                send_2f6_req = "cli-2f6-saved"
+                real_client.send_turn(
+                    room_id="r2f6",
+                    actor="author",
+                    expected_turn_seq=0,
+                    summary_primary="2f6 Turn 1",
+                    summary_next="Check 2f6",
+                    seen_operator_msg_id=2,
+                    request_id=send_2f6_req,
+                )
+                send_2f6_intent = {
+                    "op": "send",
+                    "server": server_url,
+                    "room_id": "r2f6",
+                    "role": "developer",
+                    "expected_turn_seq": 0,
+                    "action": "review",
+                    "summary": "2f6 Turn 1",
+                    "next": "Check 2f6",
+                    "details": "",
+                }
+                send_2f6_slot = hashlib.sha256(
+                    f"send|{server_url}|r2f6|developer".encode("utf-8")
+                ).hexdigest()[:24]
+                (state_dir / f"pending-{send_2f6_slot}.json").write_text(
+                    json.dumps(
+                        {
+                            "intent_digest": cli._intent_digest(send_2f6_intent),
+                            "request_id": send_2f6_req,
+                            "intent": send_2f6_intent,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+                out_m2 = io.StringIO()
+                with patch("sys.stdout", out_m2):
+                    cli.main(["message", "--room", r2f6_url, "--text", "2f6 msg"])
+                self.assertTrue(json.loads(out_m2.getvalue())["replayed"])
+
+                out_s2 = io.StringIO()
+                with patch("sys.stdout", out_s2):
+                    cli.main(
+                        [
+                            "send",
+                            "--room",
+                            r2f6_url,
+                            "--role",
+                            "author",
+                            "--expected-seq",
+                            "0",
+                            "--seen-operator-msg",
+                            "2",
+                            "--summary",
+                            "2f6 Turn 1",
+                            "--next",
+                            "Check 2f6",
+                        ]
+                    )
+                self.assertTrue(json.loads(out_s2.getvalue())["replayed"])
+
+    def test_cli_refuses_ambiguous_legacy_sessionless_journal_with_recovery_instructions(self) -> None:
+        """Turn 8 P2 #1b: ambiguous f83eb51 pending files never attribute replies to another chat and guide recovery."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            cfg_dir = tmp / "cfg"
+            state_dir = tmp / "state"
+            cfg_dir.mkdir()
+            state_dir.mkdir()
+            harness = SwappableServerHarness(tmp / "ambig.db")
+            self.addCleanup(harness.close)
+            real_client = harness.client()
+            server_url = "http://192.0.2.102:8765"
+
+            # 1. Ambiguous f83eb51 `start`: sessionless pending file + retry with `--session s2`!
+            saved_start_req = "start-f83-s1"
+            s1_room = real_client.create_room(
+                title="Shared Start",
+                developer_client="Antigravity",
+                request_id=saved_start_req,
+            )
+            f83_start_intent = {
+                "op": "start",
+                "server": server_url,
+                "title": "Shared Start",
+                "subtask": "",
+                "client": "Antigravity",
+                "reviewer": "",
+                "room_id": None,
+                "initial_turn": None,
+            }
+            d_start = cli._intent_digest(f83_start_intent)
+            p_start = state_dir / f"pending-{d_start[:32]}.json"
+            p_start.write_text(
+                json.dumps(
+                    {
+                        "intent_digest": d_start,
+                        "request_id": saved_start_req,
+                        "intent": f83_start_intent,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # 2. Ambiguous f83eb51 `send`: TWO reviewer sessions r1 & r2 both joined room 'amb-r'!
+            real_client.create_room(title="Ambig Send", developer_client="Antigravity", room_id="amb-r")
+            real_client.send_turn(
+                room_id="amb-r",
+                actor="author",
+                expected_turn_seq=0,
+                summary_primary="Turn 1",
+                summary_next="Review",
+            )
+            amb_url = f"{server_url}/r/amb-r"
+            saved_send_req = "cli-f83-r1"
+            real_client.send_turn(
+                room_id="amb-r",
+                actor="reviewer",
+                expected_turn_seq=1,
+                action="return",
+                summary_primary="Same remarks",
+                summary_next="Fix",
+                request_id=saved_send_req,
+            )
+            f83_send_intent = {
+                "op": "send",
+                "server": server_url,
+                "room_id": "amb-r",
+                "role": "reviewer",
+                "expected_turn_seq": 1,
+                "action": "return",
+                "summary": "Same remarks",
+                "next": "Fix",
+                "details": "",
+            }
+            d_send = cli._intent_digest(f83_send_intent)
+            p_send = state_dir / f"pending-{d_send[:32]}.json"
+            p_send.write_text(
+                json.dumps(
+                    {
+                        "intent_digest": d_send,
+                        "request_id": saved_send_req,
+                        "intent": f83_send_intent,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            env = {
+                "XREVIEW_CONFIG_DIR": str(cfg_dir),
+                "XREVIEW_STATE_DIR": str(state_dir),
+                "XREVIEW_SERVER": server_url,
+            }
+            with patch.dict(os.environ, env, clear=False), patch(
+                "xreview.cli.ReviewClient", side_effect=lambda base_url="", token=None: real_client
+            ), patch("sys.stdin", io.StringIO("")):
+                # Chat s2 attempting `start --session s2` is NOT attributed s1's room and gets recovery instructions!
+                out_s2_attempt = io.StringIO()
+                with patch("sys.stdout", out_s2_attempt):
+                    with self.assertRaises(cli.AmbiguousPendingRequestError) as start_amb_err:
+                        cli.main(["start", "--session", "s2", "--title", "Shared Start"])
+                self.assertEqual(out_s2_attempt.getvalue(), "")
+                self.assertIn(saved_start_req, str(start_amb_err.exception))
+                self.assertIn("--request-id", str(start_amb_err.exception))
+                self.assertTrue(p_start.exists())
+
+                # Following recovery instructions: s2 passes a fresh --request-id (creates separate room), then s1 replays saved_start_req!
+                out_s2_fresh = io.StringIO()
+                with patch("sys.stdout", out_s2_fresh):
+                    cli.main(
+                        [
+                            "start",
+                            "--session",
+                            "s2",
+                            "--title",
+                            "Shared Start",
+                            "--request-id",
+                            "start-fresh-s2",
+                        ]
+                    )
+                self.assertNotEqual(json.loads(out_s2_fresh.getvalue())["room_id"], s1_room["room_id"])
+                self.assertTrue(p_start.exists())
+
+                out_s1_recover = io.StringIO()
+                with patch("sys.stdout", out_s1_recover):
+                    cli.main(
+                        [
+                            "start",
+                            "--session",
+                            "s1",
+                            "--title",
+                            "Shared Start",
+                            "--request-id",
+                            saved_start_req,
+                        ]
+                    )
+                self.assertEqual(json.loads(out_s1_recover.getvalue())["room_id"], s1_room["room_id"])
+                self.assertFalse(p_start.exists())
+
+                # Two reviewer sessions r1 and r2 on 'amb-r' make sessionless f83eb51 pending send ambiguous!
+                with patch("sys.stdout", io.StringIO()):
+                    cli.main(["join", amb_url, "--client", "Codex-1", "--session", "r1"])
+                    cli.main(["join", amb_url, "--client", "Codex-2", "--session", "r2"])
+                # Reset cursors back to turn 1 as they were before turn 2 committed
+                cli.record_observed_turn_seq(server_url, "amb-r", "reviewer", 1, cfg_dir, session_id="r1")
+                cli.record_observed_turn_seq(server_url, "amb-r", "reviewer", 1, cfg_dir, session_id="r2")
+
+                out_r2_attempt = io.StringIO()
+                with patch("sys.stdout", out_r2_attempt):
+                    with self.assertRaises(cli.AmbiguousPendingRequestError) as send_amb_err:
+                        cli.main(
+                            [
+                                "send",
+                                "--room",
+                                amb_url,
+                                "--role",
+                                "reviewer",
+                                "--session",
+                                "r2",
+                                "--action",
+                                "return",
+                                "--summary",
+                                "Same remarks",
+                                "--next",
+                                "Fix",
+                            ]
+                        )
+                self.assertEqual(out_r2_attempt.getvalue(), "")
+                self.assertIn(saved_send_req, str(send_amb_err.exception))
+                self.assertTrue(p_send.exists())
+
+                # r1 recovers cleanly using explicit --request-id from the instruction and clears p_send!
+                out_r1_recover = io.StringIO()
+                with patch("sys.stdout", out_r1_recover):
+                    self.assertEqual(
+                        cli.main(
+                            [
+                                "send",
+                                "--room",
+                                amb_url,
+                                "--role",
+                                "reviewer",
+                                "--session",
+                                "r1",
+                                "--action",
+                                "return",
+                                "--summary",
+                                "Same remarks",
+                                "--next",
+                                "Fix",
+                                "--request-id",
+                                saved_send_req,
+                            ]
+                        ),
+                        0,
+                    )
+                self.assertTrue(json.loads(out_r1_recover.getvalue())["replayed"])
+                self.assertFalse(p_send.exists())
+
+    def test_slow_drip_verification_body_on_get_and_progress_respects_overall_timeout_over_urllib(self) -> None:
+        """Turn 8 P2 #3: 20 KiB JSON dripped at 1 KiB / 25 ms on GET room or POST /progress over urllib must time out at 0.10 s."""
+        import http.client as hc
+        from xreview.client import ReviewClient, http_sse_opener, urllib_transport
+
+        fast_room = {
+            "room_id": "drip-r",
+            "title": "Drip test",
+            "subtask": "Checking body deadline",
+            "developer_client": "Antigravity",
+            "reviewer_client": "Codex",
+            "ball": "reviewer",
+            "work_state": "handed_off",
+            "turn_count": 1,
+            "event_seq": 2,
+            "last_operator_msg_id": 0,
+            "latest_operator_message": None,
+            "created_at": 1.0,
+            "updated_at": 2.0,
+            "ball_updated_at": 2.0,
+            "ball_claimed_at": None,
+            "latest_turn": None,
+            "turns": [],
+            "operator_messages": [],
+        }
+        padded_room = dict(fast_room, pad="x" * 20_480)
+        large_get_bytes = json.dumps({"room": padded_room}).encode("utf-8")
+        large_prog_bytes = json.dumps(
+            {"room": dict(padded_room, work_state="in_progress"), "changed": True}
+        ).encode("utf-8")
+        fast_get_bytes = json.dumps({"room": fast_room}).encode("utf-8")
+        sse_frame = (
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: text/event-stream; charset=utf-8\r\n"
+            b"Connection: close\r\n\r\n"
+            b"id: 2\n"
+            b"event: snapshot\n"
+            + b"data: "
+            + json.dumps({"room": fast_room}).encode("utf-8")
+            + b"\n\n"
+        )
+
+        for slow_target in ("get", "progress"):
+            with self.subTest(slow_target=slow_target):
+                stop_ev = threading.Event()
+                sockets_to_close: list[socket.socket] = []
+                workers: list[threading.Thread] = []
+
+                def _spawn_server_conn() -> socket.socket:
+                    c_sock, s_sock = socket.socketpair()
+                    sockets_to_close.extend([c_sock, s_sock])
+
+                    def _serve() -> None:
+                        try:
+                            req = b""
+                            while b"\r\n\r\n" not in req:
+                                chunk = s_sock.recv(4096)
+                                if not chunk:
+                                    return
+                                req += chunk
+                            header_head = req.split(b"\r\n", 1)[0].decode("latin1")
+                            method, path, _ = header_head.split(" ", 2)
+                            if path.endswith("/events"):
+                                s_sock.sendall(sse_frame)
+                                return
+                            if method == "GET" and slow_target == "progress":
+                                s_sock.sendall(
+                                    b"HTTP/1.1 200 OK\r\n"
+                                    b"Content-Type: application/json\r\n"
+                                    + f"Content-Length: {len(fast_get_bytes)}\r\n".encode("ascii")
+                                    + b"Connection: close\r\n\r\n"
+                                    + fast_get_bytes
+                                )
+                                return
+
+                            payload = large_get_bytes if method == "GET" else large_prog_bytes
+                            s_sock.sendall(
+                                b"HTTP/1.1 200 OK\r\n"
+                                b"Content-Type: application/json\r\n"
+                                + f"Content-Length: {len(payload)}\r\n".encode("ascii")
+                                + b"Connection: close\r\n\r\n"
+                            )
+                            for offset in range(0, len(payload), 1024):
+                                if stop_ev.wait(timeout=0.025):
+                                    return
+                                s_sock.sendall(payload[offset : offset + 1024])
+                        except OSError:
+                            pass
+                        finally:
+                            try:
+                                s_sock.close()
+                            except OSError:
+                                pass
+
+                    th = threading.Thread(target=_serve, daemon=True)
+                    th.start()
+                    workers.append(th)
+                    return c_sock
+
+                class _SocketpairHTTPConnection(hc.HTTPConnection):
+                    def connect(self) -> None:
+                        sock = _spawn_server_conn()
+                        if self.timeout is not None and self.timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:  # type: ignore[attr-defined]
+                            sock.settimeout(float(self.timeout))
+                        self.sock = sock
+
+                try:
+                    with patch("http.client.HTTPConnection", _SocketpairHTTPConnection):
+                        rc = ReviewClient(
+                            base_url="http://127.0.0.1:8765",
+                            transport=urllib_transport("http://127.0.0.1:8765"),
+                            sse_opener=http_sse_opener("http://127.0.0.1:8765"),
+                        )
+                        t0 = time.monotonic()
+                        with self.assertRaises(ListenTimeoutError):
+                            rc.listen_for_ball(
+                                "drip-r",
+                                role="reviewer",
+                                overall_timeout_sec=0.10,
+                                claim_on_ready=True,
+                            )
+                        elapsed = time.monotonic() - t0
+                    self.assertLess(
+                        elapsed,
+                        0.26,
+                        f"slow body read on {slow_target} took {elapsed:.3f}s (expected ~0.10s)",
+                    )
+                finally:
+                    stop_ev.set()
+                    for s in sockets_to_close:
+                        try:
+                            s.close()
+                        except OSError:
+                            pass
+                    for th in workers:
+                        th.join(timeout=1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

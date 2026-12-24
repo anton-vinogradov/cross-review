@@ -868,6 +868,98 @@ class RoomsAndTurnsTest(unittest.TestCase):
             )
             self.assertTrue(replayed_legacy_op["replayed"])
 
+    def test_operator_message_rejects_target_role_change_under_same_request_id(self) -> None:
+        """Turn 8 P2 #2: reusing request_id K with altered explicit target_role (or implicit vs explicit) must return 409."""
+        from xreview.store import _payload_digest
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            db_path = Path(tmp_str) / "op-target-idem.db"
+            harness = SwappableServerHarness(db_path)
+            self.addCleanup(harness.close)
+            client = harness.client(harness.admin_token)
+
+            client.create_room(title="Target idempotency", developer_client="Antigravity", room_id="tgt")
+            client.join_room("tgt", client_name="Codex")
+
+            # 1. Implicit "@Codex check" with key K resolves to reviewer; exact retry replays, but explicit target_role='both' fails 409!
+            first = client.send_operator_message("tgt", text="@Codex check", request_id="K")
+            self.assertFalse(first["replayed"])
+            self.assertEqual(first["message"]["target_role"], "reviewer")
+
+            exact = client.send_operator_message("tgt", text="@Codex check", request_id="K")
+            self.assertTrue(exact["replayed"])
+            self.assertEqual(exact["message"]["target_role"], "reviewer")
+
+            for changed_target in ("both", "author", "reviewer"):
+                with self.assertRaises(RemoteAPIError) as err_ctx:
+                    client.send_operator_message(
+                        "tgt",
+                        text="@Codex check",
+                        target_role=changed_target,
+                        request_id="K",
+                    )
+                self.assertEqual(err_ctx.exception.status, 409)
+                self.assertEqual(err_ctx.exception.code, "idempotency_key_mismatch")
+
+            # 2. Reverse: explicit target_role='both' with key K2 rejects implicit retry or target_role='reviewer' with 409!
+            second = client.send_operator_message(
+                "tgt",
+                text="@Codex check",
+                target_role="both",
+                request_id="K2",
+            )
+            self.assertFalse(second["replayed"])
+            self.assertEqual(second["message"]["target_role"], "both")
+
+            exact_k2 = client.send_operator_message(
+                "tgt",
+                text="@Codex check",
+                target_role="all",
+                request_id="K2",
+            )
+            self.assertTrue(exact_k2["replayed"])
+
+            for bad_target in (None, "reviewer", "author"):
+                with self.assertRaises(RemoteAPIError) as err2:
+                    client.send_operator_message(
+                        "tgt",
+                        text="@Codex check",
+                        target_role=bad_target,
+                        request_id="K2",
+                    )
+                self.assertEqual(err2.exception.status, 409)
+                self.assertEqual(err2.exception.code, "idempotency_key_mismatch")
+
+            # 3. Pre-existing f83eb51 row (hashed with resolved target_role='reviewer') replays without --to, rejects target_role='both'!
+            f83_hash = _payload_digest(
+                {"author_name": "Оператор", "target_role": "reviewer", "text": "@Codex f83"}
+            )
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                """
+                INSERT INTO operator_messages (
+                    room_id, after_turn_seq, author_name, target_role, text, request_id, payload_hash, created_at
+                ) VALUES ('tgt', 0, 'Оператор', 'reviewer', '@Codex f83', 'K-f83', ?, 20.0)
+                """,
+                (f83_hash,),
+            )
+            conn.commit()
+            conn.close()
+
+            rep_f83 = client.send_operator_message("tgt", text="@Codex f83", request_id="K-f83")
+            self.assertTrue(rep_f83["replayed"])
+            self.assertEqual(rep_f83["message"]["target_role"], "reviewer")
+
+            with self.assertRaises(RemoteAPIError) as f83_mismatch:
+                client.send_operator_message(
+                    "tgt",
+                    text="@Codex f83",
+                    target_role="both",
+                    request_id="K-f83",
+                )
+            self.assertEqual(f83_mismatch.exception.status, 409)
+            self.assertEqual(f83_mismatch.exception.code, "idempotency_key_mismatch")
+
 
 if __name__ == "__main__":
     unittest.main()

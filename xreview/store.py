@@ -1352,23 +1352,15 @@ class ReviewStore:
                 reviewer_client="",
             )
         request_id = _clean_request_id(payload.get("request_id"))
-        legacy_p_hash = _payload_digest({"author_name": author_name, "text": text})
-        if explicit_target_norm is not None:
-            p_hash = _payload_digest(
-                {"author_name": author_name, "target_role": explicit_target_norm, "text": text}
-            )
-            accepted_hashes = {p_hash}
-            if explicit_target_norm == "both":
-                accepted_hashes.add(legacy_p_hash)
-        else:
-            # Hash strictly the caller's request inputs so participant joins between retries never alter the digest.
-            p_hash = legacy_p_hash
-            accepted_hashes = {
-                legacy_p_hash,
-                _payload_digest({"author_name": author_name, "target_role": "both", "text": text}),
-                _payload_digest({"author_name": author_name, "target_role": "author", "text": text}),
-                _payload_digest({"author_name": author_name, "target_role": "reviewer", "text": text}),
+        p_hash = _payload_digest(
+            {
+                "v": 2,
+                "author_name": author_name,
+                "explicit_target": explicit_target_norm,
+                "text": text,
             }
+        )
+        legacy_2f6_hash = _payload_digest({"author_name": author_name, "text": text})
 
         now = self._clock()
         with self._cond:
@@ -1386,7 +1378,23 @@ class ReviewStore:
                     (room_id, request_id),
                 ).fetchone()
                 if existing is not None:
-                    if existing["payload_hash"] not in accepted_hashes:
+                    stored_hash = existing["payload_hash"]
+                    stored_target = existing["target_role"]
+                    legacy_f83_hash = _payload_digest(
+                        {
+                            "author_name": author_name,
+                            "target_role": stored_target,
+                            "text": text,
+                        }
+                    )
+                    accepted_hashes = {p_hash}
+                    if explicit_target_norm is None:
+                        accepted_hashes.add(legacy_2f6_hash)
+                        accepted_hashes.add(legacy_f83_hash)
+                    elif explicit_target_norm == stored_target:
+                        accepted_hashes.add(legacy_f83_hash)
+
+                    if stored_hash not in accepted_hashes:
                         raise ConflictError(
                             "idempotency_key_mismatch",
                             "request_id was already used with a different operator message",

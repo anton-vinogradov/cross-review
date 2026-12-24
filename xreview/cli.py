@@ -305,9 +305,83 @@ def load_observed_operator_msg_id(
     return int(op_id) if isinstance(op_id, int) and not isinstance(op_id, bool) and op_id >= 0 else 0
 
 
+class AmbiguousPendingRequestError(ValueError):
+    """Raised when a pre-upgrade sessionless pending journal cannot be safely tied to one chat session."""
+
+
 def _intent_digest(intent: dict[str, Any]) -> str:
     canonical = json.dumps(intent, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _list_room_role_cursor_sessions(
+    state_dir: Path,
+    server_url: str,
+    room_id: str,
+    canonical_role: str,
+) -> set[str]:
+    norm_server = server_url.rstrip("/")
+    sessions: set[str] = set()
+    try:
+        paths = sorted(state_dir.glob("cursor-*.json"))
+    except OSError:
+        return sessions
+    for cursor_path in paths:
+        data = _read_private_json(cursor_path)
+        if (
+            data.get("server") == norm_server
+            and data.get("room_id") == room_id
+            and data.get("role") == canonical_role
+        ):
+            sess = data.get("session")
+            if isinstance(sess, str) and sess.strip():
+                sessions.add(sess.strip())
+    return sessions
+
+
+def _is_legacy_pending_unambiguous(
+    state_dir: Path,
+    op: str,
+    legacy_kind: str,
+    session_id: str | None,
+    server_url: str,
+    room_id: str | None,
+    canonical_role: str | None,
+) -> bool:
+    if op == "message":
+        return True
+    if op == "start":
+        return session_id is None
+    if op == "send":
+        assert room_id is not None and canonical_role is not None
+        cursor_sessions = _list_room_role_cursor_sessions(
+            state_dir, server_url, room_id, canonical_role
+        )
+        if legacy_kind == "2f650c5":
+            return session_id is None and len(cursor_sessions) == 0
+        if session_id is not None:
+            return cursor_sessions == {session_id}
+        return len(cursor_sessions) == 0
+    return False
+
+
+def _raise_ambiguous_legacy_pending(
+    op: str,
+    legacy_path: Path,
+    saved_request_id: str,
+    server_url: str,
+    room_id: str | None,
+) -> None:
+    status_target = f"{server_url.rstrip('/')}/r/{room_id}" if room_id else ""
+    status_cmd = f"bin/xreview status {status_target}".strip()
+    raise AmbiguousPendingRequestError(
+        f"ambiguous pre-upgrade pending '{op}' journal at {legacy_path} has no session binding "
+        f"(saved request_id={saved_request_id!r}). To avoid attributing another chat's response or "
+        f"creating a duplicate: (1) check server state with `{status_cmd}`; (2) if this chat sent "
+        f"that interrupted request, rerun with `--request-id {saved_request_id}` to replay its receipt "
+        f"and clear the legacy journal; (3) if this is a different chat, rerun with a fresh "
+        f"`--request-id <new-id>` or delete {legacy_path} if obsolete."
+    )
 
 
 def acquire_durable_request_id(
@@ -315,28 +389,84 @@ def acquire_durable_request_id(
     explicit_request_id: str | None,
     prefix: str,
     config_dir: Path | None = None,
-    legacy_slot_name: str | None = None,
+    legacy_f83_intent: dict[str, Any] | None = None,
+    legacy_1cf_intent: dict[str, Any] | None = None,
+    legacy_2f6_slot_and_intent: tuple[str, dict[str, Any]] | None = None,
+    session_id: str | None = None,
+    server_url: str = "",
+    room_id: str | None = None,
+    canonical_role: str | None = None,
 ) -> tuple[str, Path | None]:
-    """Persist content-addressed request_id BEFORE network I/O, checking 2f650c5 slot journals on upgrade."""
-    if explicit_request_id:
-        return explicit_request_id, None
-
+    """Persist content-addressed request_id BEFORE network I/O, preserving 2f650c5/f83eb51 upgrades."""
     state_dir = _resolve_state_dir(config_dir)
     digest = _intent_digest(intent)
     journal_path = state_dir / f"pending-{digest[:32]}.json"
 
+    candidate_records: list[tuple[str, Path, str]] = []
     existing = _read_private_json(journal_path)
     if existing.get("intent_digest") == digest and isinstance(existing.get("request_id"), str):
-        return existing["request_id"], journal_path
+        candidate_records.append(("current", journal_path, existing["request_id"]))
 
-    if legacy_slot_name:
-        slot_hash = hashlib.sha256(legacy_slot_name.encode("utf-8")).hexdigest()[:24]
-        legacy_path = state_dir / f"pending-{slot_hash}.json"
-        legacy_existing = _read_private_json(legacy_path)
-        if legacy_existing.get("intent_digest") == digest and isinstance(
-            legacy_existing.get("request_id"), str
+    if legacy_1cf_intent is not None:
+        d_1cf = _intent_digest(legacy_1cf_intent)
+        p_1cf = state_dir / f"pending-{d_1cf[:32]}.json"
+        if p_1cf != journal_path:
+            ex_1cf = _read_private_json(p_1cf)
+            if (
+                ex_1cf.get("intent_digest") == d_1cf
+                and isinstance(ex_1cf.get("request_id"), str)
+                and "session" not in (ex_1cf.get("intent") or {})
+            ):
+                candidate_records.append(("1cf5cb1", p_1cf, ex_1cf["request_id"]))
+
+    if legacy_f83_intent is not None:
+        d_f83 = _intent_digest(legacy_f83_intent)
+        p_f83 = state_dir / f"pending-{d_f83[:32]}.json"
+        if all(p_f83 != prev_p for _, prev_p, _ in candidate_records) and p_f83 != journal_path:
+            ex_f83 = _read_private_json(p_f83)
+            if (
+                ex_f83.get("intent_digest") == d_f83
+                and isinstance(ex_f83.get("request_id"), str)
+                and "session" not in (ex_f83.get("intent") or {})
+            ):
+                candidate_records.append(("f83eb51", p_f83, ex_f83["request_id"]))
+
+    if legacy_2f6_slot_and_intent is not None:
+        slot_name, intent_2f6 = legacy_2f6_slot_and_intent
+        d_2f6 = _intent_digest(intent_2f6)
+        slot_hash = hashlib.sha256(slot_name.encode("utf-8")).hexdigest()[:24]
+        p_2f6 = state_dir / f"pending-{slot_hash}.json"
+        ex_2f6 = _read_private_json(p_2f6)
+        if ex_2f6.get("intent_digest") == d_2f6 and isinstance(ex_2f6.get("request_id"), str):
+            candidate_records.append(("2f650c5", p_2f6, ex_2f6["request_id"]))
+
+    if explicit_request_id:
+        for _, cand_path, cand_req_id in candidate_records:
+            if cand_req_id == explicit_request_id:
+                return explicit_request_id, cand_path
+        return explicit_request_id, None
+
+    op = str(intent.get("op", ""))
+    for kind, cand_path, cand_req_id in candidate_records:
+        if kind == "current":
+            return cand_req_id, cand_path
+        if _is_legacy_pending_unambiguous(
+            state_dir=state_dir,
+            op=op,
+            legacy_kind=kind,
+            session_id=session_id,
+            server_url=server_url,
+            room_id=room_id,
+            canonical_role=canonical_role,
         ):
-            return legacy_existing["request_id"], legacy_path
+            return cand_req_id, cand_path
+        _raise_ambiguous_legacy_pending(
+            op=op,
+            legacy_path=cand_path,
+            saved_request_id=cand_req_id,
+            server_url=server_url,
+            room_id=room_id,
+        )
 
     req_id = f"{prefix}-{uuid.uuid4().hex}"
     _write_private_json(
@@ -553,7 +683,7 @@ def cmd_start(args: argparse.Namespace) -> int:
             "details": details_text,
         }
 
-    intent: dict[str, Any] = {
+    base_start_intent: dict[str, Any] = {
         "op": "start",
         "server": server_url,
         "title": title,
@@ -562,18 +692,37 @@ def cmd_start(args: argparse.Namespace) -> int:
         "room_id": room_id,
         "initial_turn": initial_turn,
     }
+    intent = dict(base_start_intent)
     if subtask:
         intent["subtask"] = subtask
-    if session_id:
-        intent["session"] = session_id
+    intent["session"] = session_id
+
+    legacy_1cf_start = dict(base_start_intent)
+    if subtask:
+        legacy_1cf_start["subtask"] = subtask
+
+    legacy_f83_start = dict(base_start_intent)
+    legacy_f83_start["subtask"] = subtask or ""
+
+    legacy_2f6_start: tuple[str, dict[str, Any]] | None = None
+    if not subtask:
+        legacy_2f6_start = (
+            f"start|{server_url}|{title}|{room_id or ''}",
+            dict(base_start_intent),
+        )
+
     req_id, journal_path = acquire_durable_request_id(
         intent=intent,
         explicit_request_id=explicit_req_id,
         prefix="start",
         config_dir=cfg_dir,
-        legacy_slot_name=(
-            None if session_id else f"start|{server_url}|{title}|{room_id or ''}"
-        ),
+        legacy_f83_intent=legacy_f83_start,
+        legacy_1cf_intent=legacy_1cf_start,
+        legacy_2f6_slot_and_intent=legacy_2f6_start,
+        session_id=session_id,
+        server_url=server_url,
+        room_id=room_id,
+        canonical_role="developer",
     )
     if initial_turn is not None:
         initial_turn["request_id"] = req_id
@@ -876,7 +1025,7 @@ def cmd_send(args: argparse.Namespace) -> int:
             server_url, room_id, canonical_role, cfg_dir, session_id=session_id
         )
 
-    intent: dict[str, Any] = {
+    base_send_intent: dict[str, Any] = {
         "op": "send",
         "server": server_url,
         "room_id": room_id,
@@ -887,18 +1036,31 @@ def cmd_send(args: argparse.Namespace) -> int:
         "next": next_step,
         "details": details,
     }
+    legacy_f83_send = dict(base_send_intent)
     if subtask is not None:
-        intent["subtask"] = subtask
-    if session_id:
-        intent["session"] = session_id
+        legacy_f83_send["subtask"] = subtask
+
+    intent = dict(legacy_f83_send)
+    intent["session"] = session_id
+
+    legacy_2f6_send: tuple[str, dict[str, Any]] | None = None
+    if subtask is None:
+        legacy_2f6_send = (
+            f"send|{server_url}|{room_id}|{canonical_role}",
+            dict(base_send_intent),
+        )
+
     req_id, journal_path = acquire_durable_request_id(
         intent=intent,
         explicit_request_id=explicit_req_id,
         prefix="cli",
         config_dir=cfg_dir,
-        legacy_slot_name=(
-            None if session_id else f"send|{server_url}|{room_id}|{canonical_role}"
-        ),
+        legacy_f83_intent=legacy_f83_send,
+        legacy_2f6_slot_and_intent=legacy_2f6_send,
+        session_id=session_id,
+        server_url=server_url,
+        room_id=room_id,
+        canonical_role=canonical_role,
     )
 
     try:
@@ -1136,21 +1298,36 @@ def cmd_message(args: argparse.Namespace) -> int:
     token = load_auth_token(token_file, cfg_dir)
     client = ReviewClient(base_url=server_url, token=token)
 
-    intent: dict[str, Any] = {
+    base_msg_intent: dict[str, Any] = {
         "op": "message",
         "server": server_url,
         "room_id": room_id,
         "author_name": author_name,
         "text": text,
     }
+    intent = dict(base_msg_intent)
     if target_role:
         intent["target_role"] = target_role
+
+    legacy_f83_msg = dict(base_msg_intent)
+    legacy_f83_msg["target_role"] = target_role or ""
+
+    legacy_2f6_msg: tuple[str, dict[str, Any]] | None = None
+    if not target_role:
+        legacy_2f6_msg = (
+            f"message|{server_url}|{room_id}",
+            dict(base_msg_intent),
+        )
+
     req_id, journal_path = acquire_durable_request_id(
         intent=intent,
         explicit_request_id=explicit_req_id,
         prefix="op",
         config_dir=cfg_dir,
-        legacy_slot_name=f"message|{server_url}|{room_id}",
+        legacy_f83_intent=legacy_f83_msg,
+        legacy_2f6_slot_and_intent=legacy_2f6_msg,
+        server_url=server_url,
+        room_id=room_id,
     )
     try:
         res = client.send_operator_message(

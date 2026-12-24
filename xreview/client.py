@@ -68,6 +68,47 @@ def _unwrap_permission_error(exc: BaseException) -> PermissionError | None:
     return None
 
 
+def _extract_response_socket(resp: Any) -> socket.socket | None:
+    if resp is None:
+        return None
+    for holder in (resp, getattr(resp, "fp", None)):
+        if holder is None:
+            continue
+        fp = getattr(holder, "fp", holder)
+        raw = getattr(fp, "raw", None)
+        sock = getattr(raw, "_sock", None) if raw is not None else None
+        if sock is not None:
+            return sock
+    return None
+
+
+def _read_body_until_deadline(
+    stream: Any,
+    raw_sock: socket.socket | None,
+    deadline: float | None,
+) -> bytes:
+    if deadline is None:
+        return stream.read()
+    chunks: list[bytes] = []
+    read_once = getattr(stream, "read1", None)
+    while True:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError("HTTP response body read timed out")
+        if raw_sock is not None:
+            try:
+                raw_sock.settimeout(max(0.005, rem))
+            except OSError:
+                pass
+        piece = read_once(4096) if callable(read_once) else stream.read(1024)
+        if not piece:
+            break
+        chunks.append(piece)
+        if time.monotonic() >= deadline:
+            raise TimeoutError("HTTP response body read timed out")
+    return b"".join(chunks)
+
+
 def urllib_transport(base_url: str) -> TransportCallable:
     clean_base = base_url.rstrip("/")
 
@@ -78,25 +119,55 @@ def urllib_transport(base_url: str) -> TransportCallable:
         body: bytes | None,
         timeout: float,
     ) -> tuple[int, bytes]:
+        req_deadline = time.monotonic() + timeout
         req = Request(clean_base + path, data=body, headers=headers, method=method)
+        resp: Any = None
         try:
-            with urlopen(req, timeout=timeout) as resp:
-                return resp.status, resp.read()
+            init_rem = req_deadline - time.monotonic()
+            if init_rem <= 0:
+                raise TimeoutError("HTTP request timed out before send")
+            resp = urlopen(req, timeout=max(0.005, init_rem))
+            sock = _extract_response_socket(resp)
+            raw = _read_body_until_deadline(resp, sock, req_deadline)
+            return resp.status, raw
         except HTTPError as exc:
-            return exc.code, exc.read()
-        except (URLError, TimeoutError, OSError) as exc:
+            err_resp = getattr(exc, "fp", None) or exc
+            err_sock = _extract_response_socket(err_resp)
+            try:
+                err_raw = _read_body_until_deadline(err_resp, err_sock, req_deadline)
+            except (TimeoutError, OSError, http.client.HTTPException) as read_exc:
+                raise NetworkTransportError(str(read_exc)) from read_exc
+            finally:
+                _close_http_response_immediately(getattr(exc, "fp", None))
+                try:
+                    exc.close()
+                except OSError:
+                    pass
+            return exc.code, err_raw
+        except (URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
             perm = _unwrap_permission_error(exc)
             if perm is not None:
                 raise PermissionError(
                     "sandbox blocked outbound HTTP connection; run xreview.cli outside the sandbox"
                 ) from perm
             raise NetworkTransportError(str(exc)) from exc
+        finally:
+            _close_http_response_immediately(resp)
 
     return _send
 
 
-def _raise_for_non_200_response(resp: http.client.HTTPResponse) -> None:
-    raw = resp.read()
+def _raise_for_non_200_response(
+    resp: http.client.HTTPResponse,
+    raw_sock: socket.socket | None = None,
+    deadline: float | None = None,
+) -> None:
+    try:
+        raw = _read_body_until_deadline(resp, raw_sock, deadline)
+    except TimeoutError as exc:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise ListenTimeoutError("listen timeout elapsed") from exc
+        raise NetworkTransportError(str(exc)) from exc
     try:
         decoded = json.loads(raw.decode("utf-8")) if raw else {}
     except Exception:
@@ -108,21 +179,21 @@ def _raise_for_non_200_response(resp: http.client.HTTPResponse) -> None:
     )
 
 
-def _close_http_response_immediately(resp: http.client.HTTPResponse | None) -> None:
+def _close_http_response_immediately(resp: Any) -> None:
     if resp is None:
         return
-    fp = getattr(resp, "fp", None)
-    raw = getattr(fp, "raw", None) if fp is not None else None
-    sock = getattr(raw, "_sock", None) if raw is not None else None
+    sock = _extract_response_socket(resp)
     if sock is not None:
         try:
             sock.shutdown(socket.SHUT_RDWR)
         except OSError:
             pass
-    try:
-        resp.close()
-    except OSError:
-        pass
+    close_fn = getattr(resp, "close", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+        except OSError:
+            pass
 
 
 def _iter_response_lines(
@@ -212,7 +283,7 @@ def http_sse_opener(base_url: str) -> SseOpenerCallable:
             raw_sock = conn.sock
             resp = conn.getresponse()
             if resp.status != 200:
-                _raise_for_non_200_response(resp)
+                _raise_for_non_200_response(resp, raw_sock, deadline)
             yield _iter_response_lines(resp, raw_sock, read_timeout, deadline)
         except (RemoteAPIError, ListenTimeoutError):
             raise
@@ -250,6 +321,11 @@ def socketpair_http_transport(app_getter: Callable[[], ReviewHTTPApp]) -> Transp
         body: bytes | None,
         timeout: float,
     ) -> tuple[int, bytes]:
+        req_deadline = time.monotonic() + timeout
+        init_rem = req_deadline - time.monotonic()
+        if init_rem <= 0:
+            raise NetworkTransportError("HTTP request timed out before send")
+
         client_sock, server_sock = socket.socketpair()
         handler_cls = make_handler_class(app_getter())
 
@@ -262,19 +338,26 @@ def socketpair_http_transport(app_getter: Callable[[], ReviewHTTPApp]) -> Transp
         worker = threading.Thread(target=_serve_once, daemon=True)
         worker.start()
 
-        client_sock.settimeout(timeout)
-        conn = http.client.HTTPConnection("127.0.0.1", 8765, timeout=timeout)
+        init_timeout = max(0.005, init_rem)
+        client_sock.settimeout(init_timeout)
+        conn = http.client.HTTPConnection("127.0.0.1", 8765, timeout=init_timeout)
         conn.sock = client_sock
+        resp: http.client.HTTPResponse | None = None
         try:
             req_headers = dict(headers)
             req_headers.setdefault("Host", "127.0.0.1:8765")
             conn.request(method, path, body=body, headers=req_headers)
+            rem_headers = req_deadline - time.monotonic()
+            if rem_headers <= 0:
+                raise TimeoutError("HTTP response header read timed out")
+            client_sock.settimeout(max(0.005, rem_headers))
             resp = conn.getresponse()
-            raw = resp.read()
+            raw = _read_body_until_deadline(resp, client_sock, req_deadline)
             return resp.status, raw
         except (OSError, http.client.HTTPException) as exc:
             raise NetworkTransportError(str(exc)) from exc
         finally:
+            _close_http_response_immediately(resp)
             conn.close()
             worker.join(timeout=2.0)
 
@@ -324,7 +407,7 @@ def socketpair_sse_opener(app_getter: Callable[[], ReviewHTTPApp]) -> SseOpenerC
             conn.request("GET", path, headers=req_headers)
             resp = conn.getresponse()
             if resp.status != 200:
-                _raise_for_non_200_response(resp)
+                _raise_for_non_200_response(resp, client_sock, deadline)
             yield _iter_response_lines(resp, client_sock, read_timeout, deadline)
         except (RemoteAPIError, ListenTimeoutError):
             raise
@@ -595,7 +678,7 @@ class ReviewClient:
         rem = deadline - time.monotonic()
         if rem <= 0:
             raise ListenTimeoutError("listen timeout elapsed", room=last_seen_room)
-        return min(default_timeout, max(0.005, rem))
+        return min(default_timeout, rem)
 
     def verify_and_claim_ready_room(
         self,
@@ -653,7 +736,12 @@ class ReviewClient:
             return True, claimed["room"]
 
         final_timeout = self._remaining_request_timeout(deadline, last_seen_room=seen)
-        final_room = self.get_room(room_id, timeout=final_timeout)
+        try:
+            final_room = self.get_room(room_id, timeout=final_timeout)
+        except NetworkTransportError as exc:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise ListenTimeoutError("listen timeout elapsed", room=seen) from exc
+            raise
         if deadline is not None and time.monotonic() >= deadline:
             raise ListenTimeoutError("listen timeout elapsed", room=final_room)
         return (final_room.get("ball") in target_balls), final_room
