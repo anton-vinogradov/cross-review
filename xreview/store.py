@@ -442,6 +442,51 @@ class ReviewStore:
                 conn.execute(
                     "ALTER TABLE operator_messages ADD COLUMN message_kind TEXT NOT NULL DEFAULT 'operator'"
                 )
+            conn.execute(
+                """
+                UPDATE rooms
+                SET ball_activity_at = MAX(
+                    ball_updated_at,
+                    CASE
+                        WHEN ball_claimed_turn_seq = turn_count AND ball_claimed_at IS NOT NULL
+                        THEN ball_claimed_at
+                        ELSE ball_updated_at
+                    END,
+                    COALESCE(
+                        (
+                            SELECT MAX(e.created_at)
+                            FROM room_events e
+                            WHERE e.room_id = rooms.room_id
+                              AND e.created_at >= rooms.ball_updated_at
+                              AND (
+                                  (
+                                      e.event_type IN ('progress_updated', 'ball_claimed')
+                                      AND e.turn_seq = rooms.turn_count
+                                  )
+                                  OR (rooms.ball = 'reviewer' AND e.event_type = 'reviewer_joined')
+                                  OR (rooms.ball = 'developer' AND e.event_type = 'developer_joined')
+                              )
+                        ),
+                        ball_updated_at
+                    ),
+                    CASE
+                        WHEN turn_count = 0 AND ball = 'developer' AND reviewer_client != ''
+                        THEN COALESCE(
+                            (
+                                SELECT MIN(e2.created_at)
+                                FROM room_events e2
+                                WHERE e2.room_id = rooms.room_id
+                                  AND e2.event_type = 'reviewer_joined'
+                                  AND e2.created_at >= rooms.ball_updated_at
+                            ),
+                            ball_updated_at
+                        )
+                        ELSE ball_updated_at
+                    END
+                )
+                WHERE ball_activity_at IS NULL
+                """
+            )
             self._sync_next_timeout_deadline_from_conn(conn)
         finally:
             conn.close()
@@ -454,7 +499,16 @@ class ReviewStore:
             return
         row = conn.execute(
             """
-            SELECT MIN(COALESCE(ball_activity_at, ball_claimed_at, ball_updated_at)) AS earliest
+            SELECT MIN(
+                COALESCE(
+                    ball_activity_at,
+                    CASE
+                        WHEN ball_claimed_turn_seq = turn_count THEN ball_claimed_at
+                        ELSE NULL
+                    END,
+                    ball_updated_at
+                )
+            ) AS earliest
             FROM rooms
             WHERE ball IN ('developer', 'reviewer')
               AND timeout_notified_activity_at IS NULL
@@ -563,16 +617,11 @@ class ReviewStore:
             if latest_row is not None
             else None
         )
-        latest_op_row = conn.execute(
-            "SELECT * FROM operator_messages WHERE room_id = ? ORDER BY message_id DESC LIMIT 1",
+        max_op_row = conn.execute(
+            "SELECT COALESCE(MAX(message_id), 0) AS m FROM operator_messages WHERE room_id = ?",
             (room_id,),
         ).fetchone()
-        latest_op = (
-            self._operator_msg_row_to_dict(latest_op_row)
-            if latest_op_row is not None
-            else None
-        )
-        last_op_id = int(latest_op["id"]) if latest_op is not None else 0
+        last_op_id = int(max_op_row["m"]) if max_op_row is not None else 0
         raw_claimed_seq = room_row["ball_claimed_turn_seq"]
         claimed_seq = int(raw_claimed_seq) if raw_claimed_seq is not None else None
         raw_claimed_at = room_row["ball_claimed_at"]
@@ -598,6 +647,25 @@ class ReviewStore:
             room_row["ball"] in ("developer", "reviewer")
             and raw_notified_at is not None
             and abs(float(raw_notified_at) - eff_activity_at) < 1e-6
+        )
+        if is_timed_out:
+            latest_op_row = conn.execute(
+                "SELECT * FROM operator_messages WHERE room_id = ? ORDER BY message_id DESC LIMIT 1",
+                (room_id,),
+            ).fetchone()
+        else:
+            latest_op_row = conn.execute(
+                """
+                SELECT * FROM operator_messages
+                WHERE room_id = ? AND COALESCE(message_kind, 'operator') = 'operator'
+                ORDER BY message_id DESC LIMIT 1
+                """,
+                (room_id,),
+            ).fetchone()
+        latest_op = (
+            self._operator_msg_row_to_dict(latest_op_row)
+            if latest_op_row is not None
+            else None
         )
         raw_timeout_msg_id = (
             room_row["timeout_message_id"] if "timeout_message_id" in room_keys else None
@@ -727,7 +795,13 @@ class ReviewStore:
         hydrated["turns"] = turns_full
         hydrated["latest_turn"] = turns_full[-1] if turns_full else None
         hydrated["operator_messages"] = ops_full
-        hydrated["latest_operator_message"] = ops_full[-1] if ops_full else None
+        if hydrated.get("opponent_timed_out"):
+            hydrated["latest_operator_message"] = ops_full[-1] if ops_full else None
+        else:
+            hydrated["latest_operator_message"] = next(
+                (m for m in reversed(ops_full) if m.get("kind") != "opponent_timeout"),
+                None,
+            )
         hydrated["last_operator_msg_id"] = historical_op_id
         return hydrated
 
@@ -1822,7 +1896,14 @@ class ReviewStore:
                 WHERE ball IN ('developer', 'reviewer')
                   AND timeout_notified_activity_at IS NULL
                   AND (ball = 'reviewer' OR turn_count > 0 OR reviewer_client != '')
-                  AND COALESCE(ball_activity_at, ball_claimed_at, ball_updated_at) <= ?
+                  AND COALESCE(
+                      ball_activity_at,
+                      CASE
+                          WHEN ball_claimed_turn_seq = turn_count THEN ball_claimed_at
+                          ELSE NULL
+                      END,
+                      ball_updated_at
+                  ) <= ?
                 """,
                 (cutoff,),
             ).fetchall()

@@ -2222,11 +2222,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
         const latestOp = room.latest_operator_message;
         if (latestOp && Number(latestOp.after_turn_seq || 0) >= Number(room.turn_count || 0)) {
-          const opStrip = document.createElement("div");
           const isTimeoutMsg = latestOp.kind === "opponent_timeout";
-          opStrip.className = "op-note-strip" + (isTimeoutMsg ? " is-timeout-strip" : "");
-          opStrip.textContent = (isTimeoutMsg ? "Автопроверка: " : "Твоё сообщение моделям: ") + String(latestOp.text || "").replace(/\\s+/g, " ");
-          card.appendChild(opStrip);
+          if (!isTimeoutMsg || room.opponent_timed_out) {
+            const opStrip = document.createElement("div");
+            opStrip.className = "op-note-strip" + (isTimeoutMsg ? " is-timeout-strip" : "");
+            opStrip.textContent = (isTimeoutMsg ? "Автопроверка: " : "Твоё сообщение моделям: ") + String(latestOp.text || "").replace(/\\s+/g, " ");
+            card.appendChild(opStrip);
+          }
         }
 
         const foot = document.createElement("div");

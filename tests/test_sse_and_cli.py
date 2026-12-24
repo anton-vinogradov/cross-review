@@ -2311,6 +2311,239 @@ class SseAndCliTest(unittest.TestCase):
             self.assertEqual(done_evt["event"], "ball_ready")
             self.assertEqual(done_evt["room"]["ball"], "done")
 
+            # Verify overview snapshot clears latest_operator_message timeout strip once progress cleared opponent_timed_out
+            # while room history still preserves the opponent_timeout record!
+            rooms_list = client.list_rooms()
+            tmo_summary = next(r for r in rooms_list if r["room_id"] == "tmo4h")
+            self.assertEqual(tmo_summary["latest_operator_message"]["kind"], "operator")
+            full_tmo = client.get_room("tmo4h")
+            self.assertTrue(
+                any(m.get("kind") == "opponent_timeout" for m in full_tmo["operator_messages"])
+            )
+
+    def test_timeout_delivery_on_reconnect_after_historical_turn_and_b04bfc8_db_upgrade(
+        self,
+    ) -> None:
+        """Turn 16 #1 & #2: reconnect across intermediate turns delivers opponent_timeout, and b04bfc8 upgrade honors latest progress_updated."""
+        from xreview.client import OpponentTimeoutError
+        from xreview.store import ReviewStore
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+
+            # --- Part 1: Reconnect across intermediate actionable turn into active opponent_timeout (both roles) ---
+            t_box = [100.0]
+            h1 = SwappableServerHarness(
+                tmp / "reconn-tmo.db",
+                opponent_timeout_sec=14400.0,
+                clock=lambda: t_box[0],
+            )
+            self.addCleanup(h1.close)
+            c1 = h1.client()
+
+            # Author sends A (event_seq=1..2)
+            c1.create_room(
+                title="Reconnect timeout author",
+                developer_client="Antigravity",
+                reviewer_client="Codex",
+                room_id="rec-a",
+                initial_turn={
+                    "action": "review",
+                    "summary_primary": "A",
+                    "summary_next": "Check A",
+                },
+            )
+            author_cursor = h1.store.current_event_seq()
+            # While author listener was offline: reviewer returned remarks (actionable for author!),
+            # another author session sent B, and reviewer went silent for 4 hours.
+            t_box[0] = 110.0
+            c1.send_turn(
+                room_id="rec-a",
+                actor="reviewer",
+                expected_turn_seq=1,
+                action="return",
+                summary_primary="Remarks",
+                summary_next="Send B",
+            )
+            rev_cursor = h1.store.current_event_seq()
+            t_box[0] = 120.0
+            c1.send_turn(
+                room_id="rec-a",
+                actor="author",
+                expected_turn_seq=2,
+                action="review",
+                summary_primary="B",
+                summary_next="Check B",
+            )
+            t_box[0] = 120.0 + 14405.0
+            h1.store.check_expired_opponent_timeouts()
+
+            with self.assertRaises(OpponentTimeoutError) as ctx_a:
+                c1.listen_for_ball(
+                    "rec-a",
+                    role="author",
+                    after_seq=author_cursor,
+                    overall_timeout_sec=0.3,
+                )
+            self.assertEqual(ctx_a.exception.room["timeout_waiting_role"], "author")
+            first_tmo_id = ctx_a.exception.timeout_message_id
+
+            # Respecting ignore_timeout_msg_id skips that already-reported timeout and hits overall_timeout_sec
+            with self.assertRaises(ListenTimeoutError):
+                c1.listen_for_ball(
+                    "rec-a",
+                    role="author",
+                    after_seq=author_cursor,
+                    ignore_timeout_msg_id=first_tmo_id,
+                    overall_timeout_sec=0.15,
+                )
+
+            # Symmetric scenario for reviewer: reviewer disconnected at rev_cursor (before author sent B),
+            # then reviewer session returned C and author went silent for 4 hours!
+            t_box[0] = 120.0 + 14410.0
+            c1.send_turn(
+                room_id="rec-a",
+                actor="reviewer",
+                expected_turn_seq=3,
+                action="return",
+                summary_primary="C",
+                summary_next="Fix C",
+            )
+            t_box[0] = 120.0 + 14410.0 + 14405.0
+            h1.store.check_expired_opponent_timeouts()
+
+            with self.assertRaises(OpponentTimeoutError) as ctx_r:
+                c1.listen_for_ball(
+                    "rec-a",
+                    role="reviewer",
+                    after_seq=rev_cursor,
+                    overall_timeout_sec=0.3,
+                    claim_on_ready=False,
+                )
+            self.assertEqual(ctx_r.exception.room["timeout_waiting_role"], "reviewer")
+
+            # --- Part 2: Upgrade from b04bfc8 schema with second progress_updated at t=24399 vs operator_message at t=24395 ---
+            mig_db = tmp / "b04bfc8.db"
+            conn = sqlite3.connect(str(mig_db))
+            conn.executescript(
+                """
+                CREATE TABLE rooms (
+                    room_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    subtask TEXT NOT NULL DEFAULT '',
+                    developer_client TEXT NOT NULL,
+                    reviewer_client TEXT NOT NULL DEFAULT '',
+                    ball TEXT NOT NULL,
+                    turn_count INTEGER NOT NULL DEFAULT 0,
+                    ball_claimed_turn_seq INTEGER,
+                    ball_claimed_at REAL,
+                    event_seq INTEGER NOT NULL DEFAULT 0,
+                    create_request_id TEXT,
+                    create_payload_hash TEXT,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    ball_updated_at REAL NOT NULL
+                );
+                CREATE TABLE turns (
+                    turn_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    room_id TEXT NOT NULL REFERENCES rooms(room_id),
+                    seq INTEGER NOT NULL,
+                    actor TEXT NOT NULL,
+                    client_name TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    ball_after TEXT NOT NULL,
+                    summary_primary TEXT NOT NULL,
+                    summary_next TEXT NOT NULL,
+                    details TEXT NOT NULL DEFAULT '',
+                    request_id TEXT NOT NULL,
+                    payload_hash TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    UNIQUE (room_id, seq),
+                    UNIQUE (room_id, actor, request_id)
+                );
+                CREATE TABLE operator_messages (
+                    message_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    room_id TEXT NOT NULL REFERENCES rooms(room_id),
+                    after_turn_seq INTEGER NOT NULL,
+                    author_name TEXT NOT NULL DEFAULT 'Оператор',
+                    target_role TEXT NOT NULL DEFAULT 'both',
+                    text TEXT NOT NULL,
+                    request_id TEXT NOT NULL,
+                    payload_hash TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    UNIQUE (room_id, request_id)
+                );
+                CREATE TABLE room_events (
+                    event_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    room_id TEXT NOT NULL REFERENCES rooms(room_id),
+                    event_type TEXT NOT NULL,
+                    turn_seq INTEGER,
+                    snapshot_json TEXT,
+                    created_at REAL NOT NULL
+                );
+
+                -- Room 'prog-fresh': reviewer claimed at t=10001 and updated progress again at t=24399
+                INSERT INTO rooms VALUES (
+                    'prog-fresh', 'Fresh progress', 'Step 2', 'Antigravity', 'Codex',
+                    'reviewer', 1, 1, 10001.0, 3, NULL, NULL, 10000.0, 24399.0, 10000.0
+                );
+                INSERT INTO turns VALUES (
+                    1, 'prog-fresh', 1, 'developer', 'Antigravity', 'review', 'reviewer',
+                    'S1', 'N1', '', 'r1', 'h1', 10000.0
+                );
+                INSERT INTO room_events VALUES (1, 'prog-fresh', 'room_created', 1, '{"room_id":"prog-fresh","ball":"reviewer","turn_count":1,"event_seq":1,"created_at":10000,"updated_at":10000,"ball_updated_at":10000}', 10000.0);
+                INSERT INTO room_events VALUES (2, 'prog-fresh', 'progress_updated', 1, '{"room_id":"prog-fresh","ball":"reviewer","turn_count":1,"event_seq":2,"created_at":10000,"updated_at":10001,"ball_updated_at":10000}', 10001.0);
+                INSERT INTO room_events VALUES (3, 'prog-fresh', 'progress_updated', 1, '{"room_id":"prog-fresh","ball":"reviewer","turn_count":1,"event_seq":3,"created_at":10000,"updated_at":24399,"ball_updated_at":10000}', 24399.0);
+
+                -- Room 'op-only': reviewer claimed at t=10001, then ONLY human posted operator_message at t=24395
+                INSERT INTO rooms VALUES (
+                    'op-only', 'Only human note', 'Step 1', 'Antigravity', 'Codex',
+                    'reviewer', 1, 1, 10001.0, 6, NULL, NULL, 10000.0, 24395.0, 10000.0
+                );
+                INSERT INTO turns VALUES (
+                    2, 'op-only', 1, 'developer', 'Antigravity', 'review', 'reviewer',
+                    'S1', 'N1', '', 'r2', 'h2', 10000.0
+                );
+                INSERT INTO operator_messages VALUES (
+                    1, 'op-only', 1, 'Оператор', 'both', 'Эй?', 'op1', 'oph1', 24395.0
+                );
+                INSERT INTO room_events VALUES (4, 'op-only', 'room_created', 1, '{"room_id":"op-only","ball":"reviewer","turn_count":1,"event_seq":4,"created_at":10000,"updated_at":10000,"ball_updated_at":10000}', 10000.0);
+                INSERT INTO room_events VALUES (5, 'op-only', 'progress_updated', 1, '{"room_id":"op-only","ball":"reviewer","turn_count":1,"event_seq":5,"created_at":10000,"updated_at":10001,"ball_updated_at":10000}', 10001.0);
+                INSERT INTO room_events VALUES (6, 'op-only', 'operator_message', NULL, '{"room_id":"op-only","ball":"reviewer","turn_count":1,"event_seq":6,"created_at":10000,"updated_at":24395,"ball_updated_at":10000}', 24395.0);
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            upg_clock = [24402.0]
+            h_upg = SwappableServerHarness(
+                mig_db,
+                opponent_timeout_sec=14400.0,
+                clock=lambda: upg_clock[0],
+            )
+            self.addCleanup(h_upg.close)
+            c_upg = h_upg.client()
+
+            with c_upg.stream_events(room_id="prog-fresh", max_events=1, read_timeout=1.0) as evs:
+                fresh_snap = list(evs)[0].data["room"]
+            self.assertFalse(
+                fresh_snap["opponent_timed_out"],
+                "recent progress_updated at t=24399 must NOT falsely time out 3s after DB upgrade",
+            )
+            self.assertEqual(fresh_snap["ball_activity_at"], 24399.0)
+
+            with c_upg.stream_events(room_id="op-only", max_events=1, read_timeout=1.0) as evs2:
+                op_only_snap = list(evs2)[0].data["room"]
+            self.assertTrue(
+                op_only_snap["opponent_timed_out"],
+                "human operator_message at t=24395 must NOT extend silent opponent deadline from t=10001",
+            )
+
+            # Once 4 full hours pass after t=24399 (t=38800), prog-fresh finally times out
+            upg_clock[0] = 24399.0 + 14401.0
+            fired = h_upg.store.check_expired_opponent_timeouts()
+            self.assertEqual([r["room_id"] for r in fired], ["prog-fresh"])
+
 
 if __name__ == "__main__":
     unittest.main()

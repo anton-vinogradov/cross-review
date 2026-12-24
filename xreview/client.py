@@ -899,7 +899,14 @@ class ReviewClient:
                         room = ev.data.get("room")
                         if isinstance(room, dict):
                             last_seen_room = room
-                            if room.get("ball") in target_balls:
+                            should_verify_ball = room.get("ball") in target_balls
+                            should_verify_timeout = stop_on_opponent_timeout and (
+                                _extract_opponent_timeout_for_role(
+                                    room, canonical_role, ignore_timeout_msg_id
+                                )
+                                is not None
+                            )
+                            if should_verify_ball or should_verify_timeout:
                                 # Do NOT advance last_seq until verify_and_claim_ready_room completes!
                                 need_fresh_probe = True
                                 ok, verified = self.verify_and_claim_ready_room(
@@ -913,37 +920,14 @@ class ReviewClient:
                                 last_seen_room = verified
                                 if ok:
                                     return verified
-                                ver_seq = int(verified.get("event_seq", 0))
-                                if candidate_seq is not None and candidate_seq > ver_seq:
-                                    ver_seq = candidate_seq
-                                if last_seq is None or ver_seq > last_seq:
-                                    last_seq = ver_seq
-                                break
-                            if stop_on_opponent_timeout and (
-                                _extract_opponent_timeout_for_role(
-                                    room, canonical_role, ignore_timeout_msg_id
-                                )
-                                is not None
-                            ):
-                                need_fresh_probe = True
-                                ok, verified = self.verify_and_claim_ready_room(
-                                    room_id,
-                                    canonical_role,
-                                    claim_on_ready=claim_on_ready,
-                                    deadline=deadline,
-                                    last_seen_room=last_seen_room,
-                                )
-                                need_fresh_probe = False
-                                last_seen_room = verified
-                                if ok:
-                                    return verified
-                                tmo = _extract_opponent_timeout_for_role(
-                                    verified, canonical_role, ignore_timeout_msg_id
-                                )
-                                if tmo is not None:
-                                    raise OpponentTimeoutError(
-                                        tmo[1], room=verified, timeout_message_id=tmo[0]
+                                if stop_on_opponent_timeout:
+                                    tmo = _extract_opponent_timeout_for_role(
+                                        verified, canonical_role, ignore_timeout_msg_id
                                     )
+                                    if tmo is not None:
+                                        raise OpponentTimeoutError(
+                                            tmo[1], room=verified, timeout_message_id=tmo[0]
+                                        )
                                 ver_seq = int(verified.get("event_seq", 0))
                                 if candidate_seq is not None and candidate_seq > ver_seq:
                                     ver_seq = candidate_seq

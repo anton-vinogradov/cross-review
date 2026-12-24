@@ -1140,6 +1140,39 @@ vm.runInContext(uiCode, sandbox);
   assert(byId.appRoot.textContent.includes("Сервер → Автору (Antigravity)"), "timeline must address timeout notice to waiting model");
   assert(byId.appRoot.textContent.includes("Тайм-аут ожидания"), "timeline must show timeout pill");
   assert(!byId.appRoot.textContent.includes("сообщений оператора:"), "automatic server timeout notice must not count as human operator message");
+
+  // Turn 16 #3: once opponent resumes via progress (opponent_timed_out=false), overview must drop the stale timeout strip while room history keeps the record!
+  const resumedAfterTmo = Object.assign({}, tmoRoom, {
+    event_seq: 61,
+    work_state: "in_progress",
+    subtask: "Продолжил работу",
+    ball_claimed_at: 15005,
+    ball_activity_at: 15005,
+    updated_at: 15005,
+    opponent_timed_out: false,
+    timeout_waiting_role: null,
+    timeout_message_id: null,
+    latest_operator_message: null
+  });
+  // Also test when summary still carries an older latest_operator_message with kind=opponent_timeout!
+  const resumedWithCachedTimeoutMsg = Object.assign({}, resumedAfterTmo, {
+    latest_operator_message: tmoMsg
+  });
+  fetchHandler = async (url) => {
+    if (url === "/api/rooms/tmo-ui") {
+      return { ok: true, status: 200, async json() { return { room: resumedAfterTmo }; } };
+    }
+    return { ok: true, status: 200, async json() { return {}; } };
+  };
+  activeES.emit("room_update", { event_seq: 61, event_type: "progress_updated", room: resumedWithCachedTimeoutMsg });
+  sandbox.navigateTo(null);
+  const overviewAfterResume = byId.appRoot.textContent;
+  assert(overviewAfterResume.includes("В работе · Codex"), "overview must switch to В работе after progress");
+  assert(!overviewAfterResume.includes("Автопроверка:"), "overview must NOT render stale timeout strip after opponent resumes");
+  assert(!overviewAfterResume.includes("Тайм-аут ожидания (4 ч)"), "overview must hide resolved timeout text");
+  sandbox.navigateTo("tmo-ui");
+  await new Promise(r => setTimeout(r, 15));
+  assert(byId.appRoot.textContent.includes("Сервер → Автору (Antigravity)"), "room history must preserve historical timeout notice");
 })().catch(err => {
   console.error(err);
   process.exit(1);
