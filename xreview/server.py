@@ -148,6 +148,7 @@ class ReviewHTTPApp:
     def __init__(
         self,
         store: ReviewStore,
+        require_write_auth: bool = False,
         require_read_auth: bool = False,
         allowed_origins: set[str] | None = None,
         version: str | None = None,
@@ -155,6 +156,7 @@ class ReviewHTTPApp:
         stop_event: threading.Event | None = None,
     ) -> None:
         self.store = store
+        self.require_write_auth = require_write_auth
         self.require_read_auth = require_read_auth
         self.allowed_origins = allowed_origins
         self.version = version or resolve_app_version()
@@ -243,7 +245,11 @@ class ReviewHTTPApp:
                     return _json_response(200, {"rooms": rooms})
                 if method == "POST":
                     payload = self._parse_json_body(headers, body)
-                    room = self.store.create_room(payload, token=write_token)
+                    room = self.store.create_room(
+                        payload,
+                        token=write_token,
+                        require_auth=self.require_write_auth,
+                    )
                     return _json_response(201, {"room": room})
                 return _json_response(405, {"code": "method_not_allowed", "error": "Method not allowed"})
 
@@ -277,9 +283,25 @@ class ReviewHTTPApp:
 
             payload = self._parse_json_body(headers, body)
             if action == "join":
-                return _json_response(200, self.store.join_room(room_id, payload, token=write_token))
+                return _json_response(
+                    200,
+                    self.store.join_room(
+                        room_id,
+                        payload,
+                        token=write_token,
+                        require_auth=self.require_write_auth,
+                    ),
+                )
             if action == "turns":
-                return _json_response(200, self.store.add_turn(room_id, payload, token=write_token))
+                return _json_response(
+                    200,
+                    self.store.add_turn(
+                        room_id,
+                        payload,
+                        token=write_token,
+                        require_auth=self.require_write_auth,
+                    ),
+                )
 
             return _json_response(404, {"code": "not_found", "error": "Unknown room action"})
 
@@ -534,6 +556,7 @@ def create_http_server(
     store: ReviewStore,
     host: str = "127.0.0.1",
     port: int = 8765,
+    require_write_auth: bool = False,
     require_read_auth: bool = False,
     allowed_origins: set[str] | None = None,
     version: str | None = None,
@@ -542,6 +565,7 @@ def create_http_server(
     stop_event = threading.Event()
     app = ReviewHTTPApp(
         store,
+        require_write_auth=require_write_auth,
         require_read_auth=require_read_auth,
         allowed_origins=allowed_origins,
         version=version,
@@ -580,7 +604,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--admin-token-file",
         default=os.environ.get("XREVIEW_ADMIN_TOKEN_FILE"),
-        help="File where admin token is read from or written to (0600)",
+        help="Optional file where admin token is read from or written to (0600)",
+    )
+    parser.add_argument(
+        "--require-auth",
+        action="store_true",
+        default=_env_bool("XREVIEW_REQUIRE_AUTH", False),
+        help="Require Bearer token to create rooms or send turns",
     )
     parser.add_argument(
         "--require-read-auth",
@@ -597,24 +627,27 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if not args.db:
         parser.error("--db (or XREVIEW_DB) is required")
-    if not args.admin_token_file:
-        parser.error("--admin-token-file (or XREVIEW_ADMIN_TOKEN_FILE) is required")
+    if (args.require_auth or args.require_read_auth) and not args.admin_token_file:
+        parser.error("--admin-token-file is required when --require-auth or --require-read-auth is enabled")
 
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
-    token_path = Path(args.admin_token_file)
-    if token_path.exists():
-        admin_token = token_path.read_text(encoding="utf-8").strip()
-    else:
-        token_path.parent.mkdir(parents=True, exist_ok=True)
-        admin_token = None
+    admin_token: str | None = None
+    if args.admin_token_file:
+        token_path = Path(args.admin_token_file)
+        if token_path.exists():
+            admin_token = token_path.read_text(encoding="utf-8").strip() or None
+        else:
+            token_path.parent.mkdir(parents=True, exist_ok=True)
 
     store = ReviewStore(args.db, admin_token=admin_token)
-    if not token_path.exists():
-        token_path.write_text(store.admin_token + "\n", encoding="utf-8")
-        token_path.chmod(0o600)
+    if args.admin_token_file:
+        token_path = Path(args.admin_token_file)
+        if not token_path.exists():
+            token_path.write_text(store.admin_token + "\n", encoding="utf-8")
+            token_path.chmod(0o600)
 
     origins: set[str] | None = set(args.allowed_origin) if args.allowed_origin else None
     env_origins = os.environ.get("XREVIEW_ALLOWED_ORIGINS", "").strip()
@@ -627,6 +660,7 @@ def main(argv: list[str] | None = None) -> int:
         store,
         host=args.host,
         port=args.port,
+        require_write_auth=args.require_auth,
         require_read_auth=args.require_read_auth,
         allowed_origins=origins,
     )
@@ -638,10 +672,11 @@ def main(argv: list[str] | None = None) -> int:
 
     actual_host, actual_port = httpd.server_address[:2]
     LOGGER.info(
-        "server_started url=http://%s:%s db=%s require_read_auth=%s version=%s",
+        "server_started url=http://%s:%s db=%s require_auth=%s require_read_auth=%s version=%s",
         actual_host,
         actual_port,
         args.db,
+        args.require_auth,
         args.require_read_auth,
         resolve_app_version(),
     )

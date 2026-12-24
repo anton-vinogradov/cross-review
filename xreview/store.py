@@ -295,8 +295,14 @@ class ReviewStore:
             ]
         return view
 
-    def create_room(self, payload: dict[str, Any], token: str | None) -> dict[str, Any]:
-        self.verify_token(token)
+    def create_room(
+        self,
+        payload: dict[str, Any],
+        token: str | None = None,
+        require_auth: bool = False,
+    ) -> dict[str, Any]:
+        if require_auth:
+            self.verify_token(token)
         title = _clean_required_line(payload.get("title"), "title", MAX_TITLE_CHARS)
         developer_client = _clean_required_line(
             payload.get("developer_client") or "Developer",
@@ -452,9 +458,11 @@ class ReviewStore:
         self,
         room_id: str,
         payload: dict[str, Any],
-        token: str | None,
+        token: str | None = None,
+        require_auth: bool = False,
     ) -> dict[str, Any]:
-        self.verify_token(token)
+        if require_auth:
+            self.verify_token(token)
         client_name = _clean_required_line(
             payload.get("client_name") or "Reviewer",
             "client_name",
@@ -514,9 +522,11 @@ class ReviewStore:
         self,
         room_id: str,
         payload: dict[str, Any],
-        token: str | None,
+        token: str | None = None,
+        require_auth: bool = False,
     ) -> dict[str, Any]:
-        self.verify_token(token)
+        if require_auth:
+            self.verify_token(token)
         actor = normalize_role(payload.get("actor"), "actor")
 
         default_action = "review" if actor == "developer" else "return"

@@ -37,13 +37,13 @@ In Antigravity:
 git clone --branch main https://github.com/anton-vinogradov/cross-review.git "$HOME/.gemini/config/skills/cross-review"
 ```
 
-### Save Your Server URL and Token Once
+### Save Your Server URL Once
 
 ```sh
-mkdir -p "$HOME/.config/xreview" && chmod 700 "$HOME/.config/xreview"
 PYTHONPATH="$HOME/.agents/skills/cross-review" python3 -m xreview.cli configure --server http://<server-host>:8765
-# Copy /etc/cross-review/admin.token from the server into ~/.config/xreview/admin.token (chmod 600)
 ```
+
+No token is required on a private network by default (optional token protection can be enabled on the server via `XREVIEW_REQUIRE_AUTH=true` and `XREVIEW_REQUIRE_READ_AUTH=true`).
 
 ### Optional Skill Auto-Updates
 

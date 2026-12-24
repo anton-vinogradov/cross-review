@@ -37,13 +37,13 @@ git clone --branch main https://github.com/anton-vinogradov/cross-review.git "$H
 git clone --branch main https://github.com/anton-vinogradov/cross-review.git "$HOME/.gemini/config/skills/cross-review"
 ```
 
-### Разовая настройка адреса сервера и токена
+### Разовая привязка адреса сервера
 
 ```sh
-mkdir -p "$HOME/.config/xreview" && chmod 700 "$HOME/.config/xreview"
 PYTHONPATH="$HOME/.agents/skills/cross-review" python3 -m xreview.cli configure --server http://<адрес-сервера>:8765
-# Скопируйте /etc/cross-review/admin.token с сервера в ~/.config/xreview/admin.token (chmod 600)
 ```
+
+В закрытой сети токен по умолчанию не требуется (для публичной сети защиту токеном можно включить на сервере через `XREVIEW_REQUIRE_AUTH=true` и `XREVIEW_REQUIRE_READ_AUTH=true`).
 
 ### Автообновление навыка (по желанию)
 

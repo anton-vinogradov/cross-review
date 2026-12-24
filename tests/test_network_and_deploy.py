@@ -25,11 +25,31 @@ class NetworkAndDeployTest(unittest.TestCase):
             health = client.health()
             self.assertEqual(health, {"status": "ok", "version": "commit-abc123"})
 
+    def test_tokenless_default_allows_creating_joining_and_reading_rooms_without_tokens(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            harness = SwappableServerHarness(Path(tmp_str) / "xreview.db")
+            try:
+                anon = harness.client()
+                room = anon.create_room(title="Zero-token room", developer_client="Antigravity")
+                joined = anon.join_room(room["room_id"], client_name="Codex")
+                self.assertEqual(joined["room"]["reviewer_client"], "Codex")
+                turn = anon.send_turn(
+                    room_id=room["room_id"],
+                    actor="author",
+                    summary_primary="Prepared findings.",
+                    summary_next="Check conclusions.",
+                )
+                self.assertEqual(turn["room"]["ball"], "reviewer")
+                self.assertEqual(len(anon.list_rooms()), 1)
+            finally:
+                harness.close()
+
     def test_require_read_auth_blocks_anonymous_and_accepts_httponly_cookie_for_api_and_sse(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
             harness = SwappableServerHarness(
                 Path(tmp_str) / "xreview.db",
                 admin_token="adm-tok",
+                require_write_auth=True,
                 require_read_auth=True,
             )
             try:

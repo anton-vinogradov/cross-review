@@ -164,6 +164,17 @@ class SkillAndConfigTest(unittest.TestCase):
             self.assertEqual(rc2, 0)
             self.assertEqual(json.loads(buf2.getvalue())["server"], "http://192.0.2.99:8765")
 
+    def test_sandbox_permission_error_on_config_json_is_not_silently_swallowed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            cfg_dir = Path(tmp_str) / "xreview-cfg"
+            cfg_dir.mkdir()
+            with patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir)}, clear=False):
+                os.environ.pop("XREVIEW_SERVER", None)
+                with patch.object(Path, "read_text", side_effect=PermissionError("Operation not permitted")):
+                    with self.assertRaises(PermissionError) as err:
+                        cli.resolve_server_url(None, cfg_dir)
+                self.assertIn("outside the sandbox", str(err.exception))
+
     def test_skill_metadata_and_closing_lines_match_authoring_rules(self) -> None:
         en_lines = (REPO_ROOT / "SKILL.md").read_text(encoding="utf-8").strip().splitlines()
         ru_lines = (REPO_ROOT / "SKILL.ru.md").read_text(encoding="utf-8").strip().splitlines()

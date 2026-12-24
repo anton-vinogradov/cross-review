@@ -19,7 +19,7 @@ Run `python3 "<skill-directory>/scripts/update.py"` once per task (never pass `-
 PYTHONPATH="<skill-directory>" python3 -m xreview.cli <command> ...
 ```
 
-If no room link was provided yet, check `show-config` once (or save the user's server with `configure --server <url>`). Never print token contents. If both chats work on a local Git repository on the same machine, use separate `git worktree` folders and never touch other IDEs' or agents' folders unless given by the user.
+If no room link was provided yet, run `xreview.cli start` directly (it reads the saved server from `~/.config/xreview/config.json`; if no server was saved yet, ask the user for the server URL once and save it with `configure --server <url>`). Run `xreview.cli` outside the sandbox when the sandbox blocks `~/.config/xreview` or outbound HTTP. If both chats work on a local Git repository on the same machine, use separate `git worktree` folders and never touch other IDEs' or agents' folders unless given by the user.
 
 ## 1. Author Role (Running a Task with Cross-Review)
 

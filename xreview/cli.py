@@ -25,11 +25,19 @@ def default_config_dir() -> Path:
 
 def load_saved_server_url(config_dir: Path | None = None) -> str | None:
     cfg_file = (config_dir or default_config_dir()) / "config.json"
-    if not cfg_file.exists():
+    try:
+        raw_text = cfg_file.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except PermissionError as exc:
+        raise PermissionError(
+            f"sandbox blocked reading {cfg_file}; run xreview.cli outside the sandbox or pass --server <url>"
+        ) from exc
+    except OSError:
         return None
     try:
-        data = json.loads(cfg_file.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        data = json.loads(raw_text)
+    except json.JSONDecodeError:
         return None
     server = data.get("server") if isinstance(data, dict) else None
     return server.strip() if isinstance(server, str) and server.strip() else None
@@ -78,9 +86,10 @@ def load_auth_token(
     if explicit_token_file:
         return Path(explicit_token_file).expanduser().resolve().read_text(encoding="utf-8").strip()
     default_tok = (config_dir or default_config_dir()) / "admin.token"
-    if default_tok.is_file():
-        return default_tok.read_text(encoding="utf-8").strip()
-    return None
+    try:
+        return default_tok.read_text(encoding="utf-8").strip() or None
+    except (FileNotFoundError, PermissionError, OSError):
+        return None
 
 
 def _write_private_json(path: Path, payload: dict[str, Any]) -> None:
@@ -122,12 +131,19 @@ def cmd_show_config(args: argparse.Namespace) -> int:
         if getattr(args, "token_file", None)
         else (cfg_dir / "admin.token")
     )
+    tok_present = False
+    try:
+        os.stat(admin_tok)
+        tok_present = True
+    except (FileNotFoundError, PermissionError, OSError):
+        tok_present = False
+
     info = {
         "server": resolve_server_url(getattr(args, "server", None), cfg_dir),
         "config_dir": str(cfg_dir),
         "config_file": str(cfg_dir / "config.json"),
-        "admin_token_file": str(admin_tok),
-        "admin_token_present": admin_tok.is_file(),
+        "token_optional": True,
+        "admin_token_present": tok_present,
     }
     print(json.dumps(info, ensure_ascii=False, indent=2))
     return 0

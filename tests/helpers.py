@@ -37,16 +37,19 @@ class SwappableServerHarness:
         self,
         db_path: Path,
         admin_token: str = "admin-secret-token",
+        require_write_auth: bool = False,
         require_read_auth: bool = False,
         sse_keepalive_sec: float = 15.0,
     ) -> None:
         self.db_path = db_path
         self.admin_token = admin_token
+        self.require_write_auth = require_write_auth
         self.require_read_auth = require_read_auth
         self.sse_keepalive_sec = sse_keepalive_sec
         self.store = ReviewStore(db_path, admin_token=admin_token)
         self.app = ReviewHTTPApp(
             self.store,
+            require_write_auth=require_write_auth,
             require_read_auth=require_read_auth,
             sse_keepalive_sec=sse_keepalive_sec,
         )
@@ -68,6 +71,7 @@ class SwappableServerHarness:
             self.store = ReviewStore(self.db_path, admin_token=self.admin_token)
         self.app = ReviewHTTPApp(
             self.store,
+            require_write_auth=self.require_write_auth,
             require_read_auth=self.require_read_auth,
             sse_keepalive_sec=self.sse_keepalive_sec,
         )
