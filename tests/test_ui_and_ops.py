@@ -804,6 +804,146 @@ vm.runInContext(uiCode, sandbox);
   toggleAllBtn1.click();
   const toggleAllBtnAfter = documentObj.getElementById("toggleAllDetailsBtn");
   assert.strictEqual(toggleAllBtnAfter.textContent, "Развернуть все детали", "first click on Свернуть все детали must collapse immediately");
+
+  // 9. Turn 12 P2: delayed resp.json() + intermediate SSE room_update keeps sending lock, blocks @-chips, preserves error draft & changed draft!
+  let resolveDelayedJson = null;
+  fetchHandler = async (url, opts) => {
+    if (url === "/api/rooms/det-sync/messages" && opts && opts.method === "POST") {
+      return {
+        ok: true,
+        status: 200,
+        json() {
+          return new Promise((res) => { resolveDelayedJson = res; });
+        }
+      };
+    }
+    if (url === "/api/rooms/det-sync") {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            room: {
+              room_id: "det-sync",
+              title: "Details sync",
+              subtask: "Toggle check",
+              developer_client: "Antigravity",
+              reviewer_client: "Codex",
+              ball: "reviewer",
+              work_state: "in_progress",
+              turn_count: 1,
+              event_seq: 31,
+              last_operator_msg_id: 1,
+              latest_operator_message: { id: 1, after_turn_seq: 1, author_name: "Оператор", target_role: "both", text: "Первое сообщение", created_at: 405 },
+              updated_at: 405,
+              ball_updated_at: 400,
+              ball_claimed_at: 400,
+              latest_turn: { seq: 1, actor: "developer", client_name: "Antigravity", action: "review", ball_after: "reviewer", summary_primary: "S", summary_next: "N", details: "1. Detail body", created_at: 400 },
+              turns: [{ seq: 1, actor: "developer", client_name: "Antigravity", action: "review", ball_after: "reviewer", summary_primary: "S", summary_next: "N", details: "1. Detail body", created_at: 400 }],
+              operator_messages: [{ id: 1, after_turn_seq: 1, author_name: "Оператор", target_role: "both", text: "Первое сообщение", created_at: 405 }]
+            }
+          };
+        }
+      };
+    }
+    return { ok: true, status: 200, async json() { return {}; } };
+  };
+
+  const inpFlight = documentObj.getElementById("operatorMsgInput");
+  inpFlight.focus();
+  inpFlight.value = "Первое сообщение";
+  for (const fn of (inpFlight.listeners.input || [])) fn();
+  for (const fn of (inpFlight.listeners.keydown || [])) {
+    fn({ metaKey: true, key: "Enter", preventDefault() {} });
+  }
+  await new Promise(r => setTimeout(r, 15));
+  assert(resolveDelayedJson, "POST /messages headers returned and json() should now be pending");
+
+  // Emit SSE room_update while resp.json() is still pending!
+  activeES.emit("room_update", {
+    event_seq: 31,
+    event_type: "operator_message",
+    room: {
+      room_id: "det-sync",
+      title: "Details sync",
+      subtask: "Toggle check",
+      developer_client: "Antigravity",
+      reviewer_client: "Codex",
+      ball: "reviewer",
+      work_state: "in_progress",
+      turn_count: 1,
+      event_seq: 31,
+      last_operator_msg_id: 1,
+      latest_operator_message: { id: 1, after_turn_seq: 1, author_name: "Оператор", target_role: "both", text: "Первое сообщение", created_at: 405 },
+      updated_at: 405,
+      ball_updated_at: 400,
+      ball_claimed_at: 400
+    }
+  });
+  await new Promise(r => setTimeout(r, 15));
+
+  const inpDuringJson = documentObj.getElementById("operatorMsgInput");
+  assert.strictEqual(inpDuringJson.disabled, true, "composer textarea MUST stay disabled until resp.json() finishes");
+  // Find @-chip buttons and ensure they are disabled and clicking them does NOT mutate the draft!
+  const chipBtns = [];
+  const chipStack = [byId.appRoot];
+  while (chipStack.length > 0) {
+    const n = chipStack.pop();
+    if (n && typeof n.className === "string" && n.className.includes("mention-chip-btn")) chipBtns.push(n);
+    for (const ch of (n && n.children || [])) chipStack.push(ch);
+  }
+  assert(chipBtns.length >= 3, "mention quick-chip buttons must render");
+  chipBtns.forEach((b) => {
+    assert.strictEqual(b.disabled, true, "mention chip button must be disabled while sending");
+    b.click();
+  });
+  assert.strictEqual(documentObj.getElementById("operatorMsgInput").value, "Первое сообщение", "clicking @-chips during send must not alter text");
+
+  // Also verify: if draft text changed before json() settled, completion MUST NOT wipe the newer draft!
+  vm.runInContext('draftMessages.set("det-sync", "Второе сообщение");', sandbox);
+  resolveDelayedJson({
+    message: { id: 1, after_turn_seq: 1, author_name: "Оператор", target_role: "both", text: "Первое сообщение", created_at: 405 }
+  });
+  await new Promise(r => setTimeout(r, 15));
+  const inpAfterFirst = documentObj.getElementById("operatorMsgInput");
+  assert.strictEqual(inpAfterFirst.disabled, false, "composer must unlock after resp.json() finishes");
+  assert.strictEqual(inpAfterFirst.value, "Второе сообщение", "changed draft must never be wiped by earlier send completion");
+
+  // Verify failed send (HTTP 500) preserves draft text and keeps composer open with error!
+  let firstRetryReqId = null;
+  fetchHandler = async (url, opts) => {
+    if (opts && opts.body) firstRetryReqId = JSON.parse(opts.body).request_id;
+    return {
+      ok: false,
+      status: 500,
+      async json() { return { error: "Temporary DB lock" }; }
+    };
+  };
+  for (const fn of (inpAfterFirst.listeners.keydown || [])) {
+    fn({ metaKey: true, key: "Enter", preventDefault() {} });
+  }
+  await new Promise(r => setTimeout(r, 15));
+  assert.strictEqual(documentObj.getElementById("operatorMsgInput").value, "Второе сообщение", "failed send must preserve draft input");
+  assert(byId.appRoot.textContent.includes("Temporary DB lock"), "failed send must display error message");
+
+  // Verify truncated 200 OK body (resp.json() rejects) also preserves draft and reuses the same request_id!
+  let secondRetryReqId = null;
+  fetchHandler = async (url, opts) => {
+    if (opts && opts.body) secondRetryReqId = JSON.parse(opts.body).request_id;
+    return {
+      ok: true,
+      status: 200,
+      async json() { throw new SyntaxError("Unexpected end of JSON input"); }
+    };
+  };
+  const inpRetry = documentObj.getElementById("operatorMsgInput");
+  for (const fn of (inpRetry.listeners.keydown || [])) {
+    fn({ metaKey: true, key: "Enter", preventDefault() {} });
+  }
+  await new Promise(r => setTimeout(r, 15));
+  assert.strictEqual(secondRetryReqId, firstRetryReqId, "retry of same draft must reuse idempotency request_id");
+  assert.strictEqual(documentObj.getElementById("operatorMsgInput").value, "Второе сообщение", "truncated 200 JSON body must preserve draft input");
+  assert(byId.appRoot.textContent.includes("Ответ сервера оборвался"), "truncated 200 JSON body must surface retry error");
 })().catch(err => {
   console.error(err);
   process.exit(1);

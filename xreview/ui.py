@@ -750,9 +750,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       font-size: 11.5px;
       cursor: pointer;
     }
-    .mention-chip-btn:hover {
+    .mention-chip-btn:hover:not(:disabled) {
       border-color: #4c6487;
       color: #f0f6fc;
+    }
+    .mention-chip-btn:disabled {
+      opacity: 0.5;
+      cursor: default;
     }
     .mention-menu {
       position: absolute;
@@ -1699,8 +1703,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     async function submitOperatorMessage(roomId) {
       if (sendingMessageRooms.has(roomId)) return;
-      const rawDraft = draftMessages.get(roomId) || "";
-      const trimmed = rawDraft.trim();
+      const sentRawDraft = draftMessages.get(roomId) || "";
+      const trimmed = sentRawDraft.trim();
       if (!trimmed) return;
 
       const prevPending = pendingMessageReqIds.get(roomId);
@@ -1720,23 +1724,41 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ text: trimmed, target_role: targetRole, request_id: reqId })
         });
-        sendingMessageRooms.delete(roomId);
         if (resp.status === 401) {
+          sendingMessageRooms.delete(roomId);
           needsLogin = true;
           render();
           return;
         }
-        let data = {};
-        try { data = await resp.json(); } catch (e) {}
+        let data = null;
+        let bodyReadFailed = false;
+        try {
+          data = await resp.json();
+        } catch (e) {
+          bodyReadFailed = true;
+          data = {};
+        }
+        sendingMessageRooms.delete(roomId);
         if (!resp.ok) {
-          messageErrorByRoom.set(roomId, data.error || ("HTTP " + resp.status));
+          messageErrorByRoom.set(roomId, (data && data.error) || ("HTTP " + resp.status));
           render();
           return;
         }
-        draftMessages.delete(roomId);
-        pendingMessageReqIds.delete(roomId);
+        if (bodyReadFailed || !data || typeof data !== "object") {
+          messageErrorByRoom.set(roomId, "Ответ сервера оборвался — нажми ещё раз для безопасного повтора.");
+          render();
+          return;
+        }
+        const curPending = pendingMessageReqIds.get(roomId);
+        if (curPending && curPending.reqId === reqId) {
+          pendingMessageReqIds.delete(roomId);
+        }
         messageErrorByRoom.delete(roomId);
-        expandedComposerRooms.delete(roomId);
+        const currentDraftNow = draftMessages.get(roomId) || "";
+        if (currentDraftNow === sentRawDraft) {
+          draftMessages.delete(roomId);
+          expandedComposerRooms.delete(roomId);
+        }
         if (data && data.room) {
           upsertRoomSummary(data.room);
           if (currentRouteRoomId() === roomId) {
@@ -2356,7 +2378,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         openBtn.addEventListener("click", () => {
           expandedComposerRooms.add(room.room_id);
           sideCol.classList.add("is-composer-expanded");
-          ta.focus();
+          if (!ta.disabled && !sendingMessageRooms.has(room.room_id)) {
+            ta.focus();
+          }
         });
         collapseBtn.addEventListener("click", () => {
           if (!ta.value.trim() && !sendingMessageRooms.has(room.room_id) && !messageErrorByRoom.get(room.room_id)) {
@@ -2402,18 +2426,19 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         }
 
         function syncComposerTargetAndButton() {
+          const currentlySending = sendingMessageRooms.has(room.room_id);
           const tRole = inferDraftTargetRole(room, ta.value);
           const labels = describeTargetFooter(tRole);
           targetTag.textContent = labels.tag;
-          sendBtn.textContent = isSending ? "Отправка..." : labels.btn;
-          sendBtn.disabled = sendingMessageRooms.has(room.room_id) || !ta.value.trim();
+          sendBtn.textContent = currentlySending ? "Отправка..." : labels.btn;
+          sendBtn.disabled = currentlySending || !ta.value.trim();
         }
 
         let currentMatches = [];
         let currentTokenRange = null;
 
         function applyMentionOption(opt) {
-          if (!opt) return;
+          if (!opt || ta.disabled || sendingMessageRooms.has(room.room_id)) return;
           const val = ta.value;
           const insertText = "@" + opt.handle + " ";
           if (currentTokenRange) {
@@ -2444,7 +2469,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
         function refreshMentionMenu() {
           const tok = findActiveMentionToken(ta.value, ta.selectionStart);
-          if (!tok || ta.disabled) {
+          if (!tok || ta.disabled || sendingMessageRooms.has(room.room_id)) {
             currentMatches = [];
             currentTokenRange = null;
             menu.replaceChildren();
@@ -2496,8 +2521,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           const chip = document.createElement("button");
           chip.type = "button";
           chip.className = "mention-chip-btn";
+          chip.disabled = isSending;
           chip.textContent = opt.label + " (" + opt.desc.split(" · ")[0] + ")";
           chip.addEventListener("click", () => {
+            if (ta.disabled || sendingMessageRooms.has(room.room_id)) return;
             currentTokenRange = null;
             applyMentionOption(opt);
           });
@@ -2507,6 +2534,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         syncComposerTargetAndButton();
 
         ta.addEventListener("input", () => {
+          if (ta.disabled || sendingMessageRooms.has(room.room_id)) return;
           draftMessages.set(room.room_id, ta.value);
           mentionMenuIndex = 0;
           syncComposerTargetAndButton();
