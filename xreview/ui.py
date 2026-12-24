@@ -534,6 +534,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       overflow: hidden;
       text-overflow: ellipsis;
     }
+    .op-note-strip.is-timeout-strip {
+      background: #271d0c;
+      border-color: #6b4c14;
+      color: #f8d486;
+    }
 
     .back-row {
       display: flex;
@@ -730,6 +735,20 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       padding: 14px 16px;
       margin-bottom: 0;
       position: relative;
+    }
+    .composer-card.is-closed-unsent {
+      border-color: #6b4c14;
+      background: #161821;
+    }
+    .closed-unsent-notice {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: #ffb4a8;
+      background: rgba(127, 29, 29, 0.28);
+      border: 1px solid #6f2b2b;
+      border-radius: 8px;
+      padding: 7px 10px;
+      margin-bottom: 9px;
     }
     .composer-input-wrap {
       position: relative;
@@ -1445,6 +1464,18 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const turnsCount = Number(room.turn_count || 0);
       const turnSuffix = turnsCount > 0 ? (" · ход № " + turnsCount) : "";
 
+      if (room.opponent_timed_out && (room.ball === "reviewer" || room.ball === "developer")) {
+        const silentWho = room.ball === "reviewer" ? rev : dev;
+        return {
+          tone: "tone-op",
+          hollowDot: false,
+          since: room.ball_activity_at || room.ball_claimed_at || room.ball_updated_at || room.updated_at,
+          badge: "Тайм-аут · нет ответа от " + silentWho,
+          bannerTitle: "Тайм-аут ожидания · нет ответа от " + silentWho + turnSuffix,
+          hint: "Проверь чат " + silentWho + ": возможно, закончились токены или сессия перезагрузилась."
+        };
+      }
+
       if (room.ball === "reviewer") {
         if (ws === "in_progress") {
           return {
@@ -1740,12 +1771,28 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         }
         sendingMessageRooms.delete(roomId);
         if (!resp.ok) {
-          messageErrorByRoom.set(roomId, (data && data.error) || ("HTTP " + resp.status));
+          const latestNow = mergeRoomForDetailView(roomId);
+          const isClosed409 = resp.status === 409 && (
+            (data && data.code === "room_closed") ||
+            Boolean(latestNow && latestNow.ball === "done")
+          );
+          messageErrorByRoom.set(
+            roomId,
+            isClosed409
+              ? "Комната закрыта. Сообщение не отправлено."
+              : ((data && data.error) || ("HTTP " + resp.status))
+          );
           render();
           return;
         }
         if (bodyReadFailed || !data || typeof data !== "object") {
-          messageErrorByRoom.set(roomId, "Ответ сервера оборвался — нажми ещё раз для безопасного повтора.");
+          const latestNow = mergeRoomForDetailView(roomId);
+          messageErrorByRoom.set(
+            roomId,
+            (latestNow && latestNow.ball === "done")
+              ? "Комната закрыта, связь оборвалась до подтверждения доставки."
+              : "Ответ сервера оборвался — нажми ещё раз для безопасного повтора."
+          );
           render();
           return;
         }
@@ -1767,13 +1814,26 @@ DASHBOARD_HTML = """<!DOCTYPE html>
               : 0;
             if (!activeRoomDetail || activeRoomDetail.room_id !== roomId || Number(data.room.event_seq || 0) >= curSeq) {
               activeRoomDetail = data.room;
+            } else if (activeRoomDetail && data.message) {
+              const ops = (activeRoomDetail.operator_messages || []).slice();
+              if (!ops.some((m) => m.id === data.message.id)) {
+                ops.push(data.message);
+                ops.sort((a, b) => a.id - b.id);
+                activeRoomDetail = Object.assign({}, activeRoomDetail, { operator_messages: ops });
+              }
             }
           }
         }
         render();
       } catch (e) {
         sendingMessageRooms.delete(roomId);
-        messageErrorByRoom.set(roomId, "Ошибка сети — нажми ещё раз для безопасного повтора.");
+        const latestNow = mergeRoomForDetailView(roomId);
+        messageErrorByRoom.set(
+          roomId,
+          (latestNow && latestNow.ball === "done")
+            ? "Комната закрыта, связь оборвалась до подтверждения доставки."
+            : "Ошибка сети — нажми ещё раз для безопасного повтора."
+        );
         render();
       }
     }
@@ -2163,8 +2223,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         const latestOp = room.latest_operator_message;
         if (latestOp && Number(latestOp.after_turn_seq || 0) >= Number(room.turn_count || 0)) {
           const opStrip = document.createElement("div");
-          opStrip.className = "op-note-strip";
-          opStrip.textContent = "Твоё сообщение моделям: " + String(latestOp.text || "").replace(/\\s+/g, " ");
+          const isTimeoutMsg = latestOp.kind === "opponent_timeout";
+          opStrip.className = "op-note-strip" + (isTimeoutMsg ? " is-timeout-strip" : "");
+          opStrip.textContent = (isTimeoutMsg ? "Автопроверка: " : "Твоё сообщение моделям: ") + String(latestOp.text || "").replace(/\\s+/g, " ");
           card.appendChild(opStrip);
         }
 
@@ -2202,7 +2263,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       backLeft.appendChild(backBtn);
 
       if (room) {
-        const opTotal = (room.operator_messages || []).length;
+        const opTotal = (room.operator_messages || []).filter((m) => m.kind !== "opponent_timeout").length;
         const statsTag = document.createElement("span");
         statsTag.className = "stat-pill";
         statsTag.textContent = "Переходов: " + room.turn_count + (opTotal > 0 ? (" · сообщений оператора: " + opTotal) : "");
@@ -2253,8 +2314,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
 
       const isDone = room.ball === "done";
+      const curDraft = draftMessages.get(room.room_id) || "";
+      const isSending = sendingMessageRooms.has(room.room_id);
+      const curErr = messageErrorByRoom.get(room.room_id) || "";
+      const hasClosedUnsent = Boolean(isDone && (curDraft.trim() || isSending || curErr));
+      const showSideCol = !isDone || hasClosedUnsent;
+
       const workspace = document.createElement("div");
-      workspace.className = "room-workspace" + (isDone ? " is-done" : "");
+      workspace.className = "room-workspace" + (!showSideCol ? " is-done" : "");
       const headerArea = document.createElement("div");
       headerArea.className = "room-header-area";
       const feedArea = document.createElement("div");
@@ -2315,9 +2382,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
 
       if (!isDone) {
-        const curDraft = draftMessages.get(room.room_id) || "";
-        const isSending = sendingMessageRooms.has(room.room_id);
-        const curErr = messageErrorByRoom.get(room.room_id) || "";
         if (expandedComposerRooms.has(room.room_id) || Boolean(curDraft) || isSending || Boolean(curErr)) {
           sideCol.classList.add("is-composer-expanded");
         }
@@ -2584,6 +2648,73 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         comp.append(compHead, compHint, quickRow, inputWrap, compFoot);
         activeMentionRefreshFn = refreshMentionMenu;
         sideCol.appendChild(comp);
+      } else if (hasClosedUnsent) {
+        sideCol.classList.add("is-composer-expanded");
+        const closedCard = document.createElement("div");
+        closedCard.className = "composer-card is-closed-unsent";
+
+        const compHead = document.createElement("div");
+        compHead.className = "composer-head";
+        const compTitle = document.createElement("h2");
+        compTitle.className = "composer-title";
+        compTitle.textContent = isSending ? "Проверка доставки сообщения..." : "Неотправленный текст";
+        compHead.appendChild(compTitle);
+
+        if (!isSending) {
+          const dismissBtn = document.createElement("button");
+          dismissBtn.type = "button";
+          dismissBtn.id = "dismissUnsentDraftBtn";
+          dismissBtn.className = "composer-collapse-btn";
+          dismissBtn.style.display = "inline-block";
+          dismissBtn.textContent = "Скрыть";
+          dismissBtn.addEventListener("click", () => {
+            draftMessages.delete(room.room_id);
+            messageErrorByRoom.delete(room.room_id);
+            pendingMessageReqIds.delete(room.room_id);
+            expandedComposerRooms.delete(room.room_id);
+            render();
+          });
+          compHead.appendChild(dismissBtn);
+        }
+
+        const notice = document.createElement("div");
+        notice.className = "closed-unsent-notice";
+        notice.textContent = curErr || (
+          isSending
+            ? "Комната закрыта во время отправки — ожидаю ответ сервера..."
+            : "Комната закрыта. Сообщение не отправлено."
+        );
+
+        const ta = document.createElement("textarea");
+        ta.id = "operatorMsgInput";
+        ta.className = "composer-textarea";
+        ta.value = curDraft;
+        ta.readOnly = true;
+
+        closedCard.append(compHead, notice, ta);
+
+        if (curDraft.trim()) {
+          const foot = document.createElement("div");
+          foot.className = "composer-foot";
+          const hint = document.createElement("span");
+          hint.className = "composer-target-tag";
+          hint.textContent = "Текст доступен для выделения и копирования";
+          const copyDraftBtn = document.createElement("button");
+          copyDraftBtn.type = "button";
+          copyDraftBtn.id = "copyUnsentDraftBtn";
+          copyDraftBtn.className = "copy-btn";
+          copyDraftBtn.textContent = "Копировать текст";
+          copyDraftBtn.addEventListener("click", () => {
+            copyTextToClipboard(curDraft, () => {
+              copyDraftBtn.textContent = "Скопировано ✓";
+              setTimeout(() => { copyDraftBtn.textContent = "Копировать текст"; }, 1400);
+            });
+          });
+          foot.append(hint, copyDraftBtn);
+          closedCard.appendChild(foot);
+        }
+
+        sideCol.appendChild(closedCard);
       }
 
       const turns = room.turns || [];
@@ -2651,7 +2782,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         waitCard.className = "empty-card";
         waitCard.textContent = "Переходов пока не было. Передай ссылку выше во второй чат — здесь появятся короткие сводки каждого перехода.";
         feedArea.appendChild(waitCard);
-        if (isDone) workspace.append(headerArea, feedArea);
+        if (!showSideCol) workspace.append(headerArea, feedArea);
         else workspace.append(headerArea, sideCol, feedArea);
         root.appendChild(workspace);
         return;
@@ -2663,9 +2794,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       entries.forEach((entry) => {
         if (entry.kind === "operator_msg") {
           const m = entry.msg;
+          const isTimeoutNotice = m.kind === "opponent_timeout";
           const tRole = m.target_role || inferDraftTargetRole(room, m.text);
           const card = document.createElement("div");
-          card.className = "turn-card turn-user-msg";
+          card.className = isTimeoutNotice ? "turn-card turn-op" : "turn-card turn-user-msg";
 
           const head = document.createElement("div");
           head.className = "turn-head";
@@ -2674,7 +2806,17 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           who.className = "turn-who";
           const authorSpan = document.createElement("span");
           const pill = document.createElement("span");
-          if (tRole === "author") {
+          if (isTimeoutNotice) {
+            if (tRole === "author") {
+              authorSpan.textContent = "Сервер → Автору (" + (room.developer_client || "Автор") + ")";
+            } else if (tRole === "reviewer") {
+              authorSpan.textContent = "Сервер → Ревьюеру (" + (room.reviewer_client || "Ревьюер") + ")";
+            } else {
+              authorSpan.textContent = "Сервер → Обеим моделям";
+            }
+            pill.className = "role-pill role-op";
+            pill.textContent = "Тайм-аут ожидания";
+          } else if (tRole === "author") {
             authorSpan.textContent = (m.author_name || "Оператор") + " → Автору (" + (room.developer_client || "Автор") + ")";
             pill.className = "role-pill role-dev";
             pill.textContent = "Сообщение автору #" + m.id;
@@ -2758,7 +2900,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       });
 
       feedArea.appendChild(timeline);
-      if (isDone) workspace.append(headerArea, feedArea);
+      if (!showSideCol) workspace.append(headerArea, feedArea);
       else workspace.append(headerArea, sideCol, feedArea);
       root.appendChild(workspace);
     }

@@ -400,6 +400,7 @@ class ReviewHTTPApp:
         initial_room: dict[str, Any] | None = None
         initial_rooms: list[dict[str, Any]] | None = None
 
+        self.store.check_expired_opponent_timeouts()
         if room_id is not None:
             snapshot_seq, initial_room = self.store.get_room_snapshot(room_id)
         else:
@@ -556,10 +557,29 @@ class DaemonThreadingHTTPServer(ThreadingHTTPServer):
     ) -> None:
         super().__init__(server_address, handler_cls)
         self.app = app
+        self._watchdog_thread: threading.Thread | None = None
+        if app.store.opponent_timeout_sec > 0:
+            interval = min(15.0, max(0.05, app.store.opponent_timeout_sec / 4.0))
+
+            def _watchdog() -> None:
+                while not app.stop_event.wait(interval):
+                    try:
+                        app.store.check_expired_opponent_timeouts()
+                    except Exception:
+                        LOGGER.exception("opponent_timeout_watchdog_error")
+
+            self._watchdog_thread = threading.Thread(
+                target=_watchdog,
+                name="xreview-opponent-timeout-watchdog",
+                daemon=True,
+            )
+            self._watchdog_thread.start()
 
     def server_close(self) -> None:
         self.app.stop_event.set()
         self.app.store.notify_all()
+        if self._watchdog_thread is not None:
+            self._watchdog_thread.join(timeout=1.0)
         super().server_close()
 
 
@@ -703,6 +723,12 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Explicitly allowed browser Origin (repeatable)",
     )
+    parser.add_argument(
+        "--opponent-timeout-sec",
+        type=float,
+        default=float(os.environ.get("XREVIEW_OPPONENT_TIMEOUT_SEC", "14400")),
+        help="Seconds of opponent silence before emitting an automatic timeout alert (default 14400 = 4h)",
+    )
     args = parser.parse_args(argv)
     if not args.db:
         parser.error("--db (or XREVIEW_DB) is required")
@@ -721,7 +747,11 @@ def main(argv: list[str] | None = None) -> int:
         else:
             token_path.parent.mkdir(parents=True, exist_ok=True)
 
-    store = ReviewStore(args.db, admin_token=admin_token)
+    store = ReviewStore(
+        args.db,
+        admin_token=admin_token,
+        opponent_timeout_sec=args.opponent_timeout_sec,
+    )
     if args.admin_token_file:
         token_path = Path(args.admin_token_file)
         if not token_path.exists():

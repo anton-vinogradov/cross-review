@@ -15,7 +15,7 @@ from typing import Any
 from urllib.parse import urlparse
 import uuid
 
-from .client import ListenTimeoutError, RemoteAPIError, ReviewClient
+from .client import ListenTimeoutError, OpponentTimeoutError, RemoteAPIError, ReviewClient
 from .store import ROLE_CHOICES, actionable_balls_for_role, normalize_role
 
 ROOM_URL_PATH_RE = re.compile(r"^/(?:r|api/rooms)/([A-Za-z0-9._-]{2,64})/?$")
@@ -98,7 +98,7 @@ SEND_PAYLOAD_KEYS = frozenset(
     }
 )
 LISTEN_PAYLOAD_KEYS = frozenset(
-    {"server", "token_file", "session", "room", "role", "claim", "timeout"}
+    {"server", "token_file", "session", "room", "role", "claim", "timeout", "after_timeout_id"}
 )
 STATUS_PAYLOAD_KEYS = frozenset({"server", "token_file", "session", "room", "role"})
 MESSAGE_PAYLOAD_KEYS = frozenset(
@@ -605,6 +605,30 @@ def _print_listen_timeout(room_url: str, role: str, exc: ListenTimeoutError) -> 
     return 2
 
 
+def _print_opponent_timeout(
+    room_url: str,
+    role: str,
+    exc: OpponentTimeoutError,
+    claim: bool = True,
+) -> int:
+    role_flag = "author" if normalize_role(role, "role") == "developer" else "reviewer"
+    no_claim_part = "" if claim else " --no-claim"
+    payload: dict[str, Any] = {
+        "event": "opponent_timeout",
+        "role": role_flag,
+        "room_url": room_url,
+        "timeout_message_id": exc.timeout_message_id,
+        "message": exc.message,
+        "resume_listen_hint": (
+            f"bin/xreview listen --room {room_url} --role {role_flag}"
+            f"{no_claim_part} --after-timeout-id {exc.timeout_message_id}"
+        ),
+        "room": exc.room,
+    }
+    print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
+    return 0
+
+
 def cmd_configure(args: argparse.Namespace) -> int:
     parsed = urlparse(args.server.strip())
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
@@ -778,6 +802,8 @@ def cmd_start(args: argparse.Namespace) -> int:
             overall_timeout_sec=timeout,
             claim_on_ready=claim,
         )
+    except OpponentTimeoutError as exc:
+        return _print_opponent_timeout(room_url, "author", exc, claim=claim)
     except ListenTimeoutError as exc:
         return _print_listen_timeout(room_url, "author", exc)
 
@@ -883,6 +909,8 @@ def cmd_join(args: argparse.Namespace) -> int:
             overall_timeout_sec=timeout,
             claim_on_ready=claim,
         )
+    except OpponentTimeoutError as exc:
+        return _print_opponent_timeout(room_url, role_raw, exc, claim=claim)
     except ListenTimeoutError as exc:
         return _print_listen_timeout(room_url, role_raw, exc)
 
@@ -1102,7 +1130,9 @@ def cmd_send(args: argparse.Namespace) -> int:
     }
     if last_op_id > seen_op_id:
         sent_receipt["unread_operator_messages"] = [
-            m for m in room.get("operator_messages", []) if int(m.get("id", 0)) > seen_op_id
+            m
+            for m in room.get("operator_messages", [])
+            if int(m.get("id", 0)) > seen_op_id and m.get("kind", "operator") == "operator"
         ]
 
     print(json.dumps(sent_receipt, ensure_ascii=False), flush=True)
@@ -1166,6 +1196,8 @@ def cmd_send(args: argparse.Namespace) -> int:
             overall_timeout_sec=timeout,
             claim_on_ready=claim,
         )
+    except OpponentTimeoutError as exc:
+        return _print_opponent_timeout(room_url, role_raw, exc, claim=claim)
     except ListenTimeoutError as exc:
         return _print_listen_timeout(room_url, role_raw, exc)
 
@@ -1200,6 +1232,11 @@ def cmd_listen(args: argparse.Namespace) -> int:
     role_raw = _pick_req_str(args.role, payload, ("role",), "--role")
     claim = _pick_bool(args.claim, payload, "claim", default=True)
     timeout = _pick_opt_float(args.timeout, payload, "timeout")
+    after_timeout_id = _pick_opt_int(
+        args.after_timeout_id,
+        payload,
+        ("after_timeout_id",),
+    )
 
     server_url, room_id = parse_room_target(room_target, explicit_server, cfg_dir)
     token = load_auth_token(token_file, cfg_dir)
@@ -1213,7 +1250,10 @@ def cmd_listen(args: argparse.Namespace) -> int:
             role=canonical_role,
             overall_timeout_sec=timeout,
             claim_on_ready=claim,
+            ignore_timeout_msg_id=int(after_timeout_id or 0),
         )
+    except OpponentTimeoutError as exc:
+        return _print_opponent_timeout(room_url, role_raw, exc, claim=claim)
     except ListenTimeoutError as exc:
         return _print_listen_timeout(room_url, role_raw, exc)
 
@@ -1436,6 +1476,12 @@ def main(argv: list[str] | None = None) -> int:
     p_listen.add_argument("--role", default=None, choices=ROLE_CHOICES)
     p_listen.add_argument("--no-claim", dest="claim", action="store_false", default=None)
     p_listen.add_argument("--timeout", type=float, default=None)
+    p_listen.add_argument(
+        "--after-timeout-id",
+        type=int,
+        default=None,
+        help="Resume waiting past an already reported opponent_timeout message ID",
+    )
 
     p_status = sub.add_parser("status", parents=[common])
     p_status.add_argument("room_arg", nargs="?", default=None)

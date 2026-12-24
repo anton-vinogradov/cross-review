@@ -944,6 +944,202 @@ vm.runInContext(uiCode, sandbox);
   assert.strictEqual(secondRetryReqId, firstRetryReqId, "retry of same draft must reuse idempotency request_id");
   assert.strictEqual(documentObj.getElementById("operatorMsgInput").value, "Второе сообщение", "truncated 200 JSON body must preserve draft input");
   assert(byId.appRoot.textContent.includes("Ответ сервера оборвался"), "truncated 200 JSON body must surface retry error");
+
+  // 10. Turn 14 P2: delayed POST /messages + concurrent SSE ball=done + HTTP 409 room_closed shows read-only copyable draft and explicit message without reopening or offering retry!
+  let resolveClosingPost = null;
+  const doneRoomSnapshot = {
+    room_id: "det-sync",
+    title: "Details sync",
+    subtask: "Toggle check",
+    developer_client: "Antigravity",
+    reviewer_client: "Codex",
+    ball: "done",
+    work_state: "done",
+    turn_count: 2,
+    event_seq: 40,
+    last_operator_msg_id: 1,
+    latest_operator_message: { id: 1, after_turn_seq: 1, author_name: "Оператор", target_role: "both", kind: "operator", text: "Первое сообщение", created_at: 405 },
+    updated_at: 420,
+    ball_updated_at: 420,
+    ball_claimed_at: null,
+    latest_turn: { seq: 2, actor: "reviewer", client_name: "Codex", action: "done", ball_after: "done", summary_primary: "All clean", summary_next: "Closed", details: "", created_at: 420 },
+    turns: [
+      { seq: 1, actor: "developer", client_name: "Antigravity", action: "review", ball_after: "reviewer", summary_primary: "S", summary_next: "N", details: "1. Detail body", created_at: 400 },
+      { seq: 2, actor: "reviewer", client_name: "Codex", action: "done", ball_after: "done", summary_primary: "All clean", summary_next: "Closed", details: "", created_at: 420 }
+    ],
+    operator_messages: [{ id: 1, after_turn_seq: 1, author_name: "Оператор", target_role: "both", kind: "operator", text: "Первое сообщение", created_at: 405 }]
+  };
+
+  fetchHandler = async (url, opts) => {
+    if (url === "/api/rooms/det-sync/messages" && opts && opts.method === "POST") {
+      return new Promise((res) => { resolveClosingPost = res; });
+    }
+    if (url === "/api/rooms/det-sync") {
+      return { ok: true, status: 200, async json() { return { room: doneRoomSnapshot }; } };
+    }
+    return { ok: true, status: 200, async json() { return {}; } };
+  };
+
+  const inpBeforeClose = documentObj.getElementById("operatorMsgInput");
+  inpBeforeClose.value = "Неотправленная мысль при закрытии";
+  for (const fn of (inpBeforeClose.listeners.input || [])) fn();
+  for (const fn of (inpBeforeClose.listeners.keydown || [])) {
+    fn({ metaKey: true, key: "Enter", preventDefault() {} });
+  }
+  await new Promise(r => setTimeout(r, 15));
+  assert(resolveClosingPost, "POST /messages must be in flight when room closes");
+
+  // Reviewer closes the room over SSE while POST /messages is still in flight
+  activeES.emit("room_update", {
+    event_seq: 40,
+    event_type: "turn_done",
+    room: doneRoomSnapshot
+  });
+  await new Promise(r => setTimeout(r, 15));
+
+  // Now POST /messages resolves with HTTP 409 room_closed
+  resolveClosingPost({
+    ok: false,
+    status: 409,
+    async json() {
+      return { code: "room_closed", error: "review room is already completed" };
+    }
+  });
+  await new Promise(r => setTimeout(r, 15));
+
+  const closedRoomText = byId.appRoot.textContent;
+  assert(closedRoomText.includes("Завершено · замечаний нет"), "room must stay completed and not reopen");
+  assert(closedRoomText.includes("Комната закрыта. Сообщение не отправлено"), "409 room_closed must show explicit Russian rejection");
+  assert(!closedRoomText.includes("нажми ещё раз"), "closed room must NOT suggest retrying message send");
+  const roInput = documentObj.getElementById("operatorMsgInput");
+  assert(roInput, "unsent draft textarea must remain visible in closed room");
+  assert.strictEqual(roInput.value, "Неотправленная мысль при закрытии", "unsent draft text must be preserved");
+  assert.strictEqual(roInput.readOnly, true, "unsent draft textarea in closed room must be read-only");
+  assert(!roInput.disabled, "unsent draft textarea must not be disabled so text stays selectable/copyable");
+
+  // Ensure no submit button renders in the closed room
+  const allBtnsClosed = [];
+  const stClosed = [byId.appRoot];
+  while (stClosed.length > 0) {
+    const n = stClosed.pop();
+    if (n && n.tag === "button") allBtnsClosed.push(n);
+    for (const ch of (n && n.children || [])) stClosed.push(ch);
+  }
+  assert(!allBtnsClosed.some((b) => b.type === "submit"), "closed room must not render a submit button");
+  assert(documentObj.getElementById("copyUnsentDraftBtn"), "copy unsent draft button must render");
+
+  // Dismissing clears the unsent card and leaves a normal single-column closed room
+  documentObj.getElementById("dismissUnsentDraftBtn").click();
+  assert.strictEqual(documentObj.getElementById("operatorMsgInput"), null, "normal closed room without draft must not render textarea");
+
+  // Also check: if delayed POST /messages actually succeeded (200 OK) right before SSE done, warning disappears cleanly!
+  vm.runInContext(`
+    rooms = rooms.filter(r => r.room_id !== "race-ok");
+    activeRoomDetail = null;
+  `, sandbox);
+  const openRaceRoom = Object.assign({}, doneRoomSnapshot, {
+    room_id: "race-ok",
+    ball: "reviewer",
+    work_state: "in_progress",
+    turn_count: 1,
+    event_seq: 50,
+    turns: [doneRoomSnapshot.turns[0]],
+    latest_turn: doneRoomSnapshot.turns[0],
+    operator_messages: []
+  });
+  const doneRaceRoom = Object.assign({}, doneRoomSnapshot, {
+    room_id: "race-ok",
+    event_seq: 52,
+    operator_messages: []
+  });
+  let resolveRaceOkPost = null;
+  let raceRoomIsDone = false;
+  fetchHandler = async (url, opts) => {
+    if (url === "/api/rooms/race-ok/messages" && opts && opts.method === "POST") {
+      return new Promise((res) => { resolveRaceOkPost = res; });
+    }
+    if (url === "/api/rooms/race-ok") {
+      return { ok: true, status: 200, async json() { return { room: raceRoomIsDone ? doneRaceRoom : openRaceRoom }; } };
+    }
+    return { ok: true, status: 200, async json() { return {}; } };
+  };
+  activeES.emit("room_update", { event_seq: 50, event_type: "turn_review", room: openRaceRoom });
+  sandbox.navigateTo("race-ok");
+  await new Promise(r => setTimeout(r, 15));
+  const inpRaceOk = documentObj.getElementById("operatorMsgInput");
+  inpRaceOk.value = "Успело до закрытия";
+  for (const fn of (inpRaceOk.listeners.input || [])) fn();
+  for (const fn of (inpRaceOk.listeners.keydown || [])) {
+    fn({ metaKey: true, key: "Enter", preventDefault() {} });
+  }
+  await new Promise(r => setTimeout(r, 15));
+  raceRoomIsDone = true;
+  activeES.emit("room_update", { event_seq: 52, event_type: "turn_done", room: doneRaceRoom });
+  await new Promise(r => setTimeout(r, 15));
+  assert(byId.appRoot.textContent.includes("Комната закрыта во время отправки"), "while POST is still pending after done, temporary check notice is shown");
+  const savedOpMsg = { id: 2, after_turn_seq: 1, author_name: "Оператор", target_role: "both", kind: "operator", text: "Успело до закрытия", created_at: 419 };
+  resolveRaceOkPost({
+    ok: true,
+    status: 200,
+    async json() {
+      return {
+        message: savedOpMsg,
+        room: Object.assign({}, openRaceRoom, { event_seq: 51, last_operator_msg_id: 2, latest_operator_message: savedOpMsg, operator_messages: [savedOpMsg] })
+      };
+    }
+  });
+  await new Promise(r => setTimeout(r, 15));
+  assert.strictEqual(documentObj.getElementById("operatorMsgInput"), null, "once POST 200 resolves, closed-room warning card must disappear");
+  assert(!byId.appRoot.textContent.includes("Сообщение не отправлено"), "200 OK must remove any unsent warning");
+  assert(byId.appRoot.textContent.includes("Успело до закрытия"), "delivered message must render in closed room timeline");
+
+  // 11. Operator messages #10 & #11: 4-hour opponent timeout banner and server notice card
+  const tmoMsg = {
+    id: 5,
+    after_turn_seq: 1,
+    author_name: "Сервер",
+    target_role: "author",
+    kind: "opponent_timeout",
+    text: "Тайм-аут ожидания (4 ч): от Codex нет ответа. Проверьте, жив ли чат оппонента — возможно, закончились токены или сессия перезагрузилась.",
+    created_at: 15000
+  };
+  const tmoRoom = {
+    room_id: "tmo-ui",
+    title: "Timeout room",
+    subtask: "Проверка",
+    developer_client: "Antigravity",
+    reviewer_client: "Codex",
+    ball: "reviewer",
+    work_state: "handed_off",
+    turn_count: 1,
+    event_seq: 60,
+    last_operator_msg_id: 5,
+    latest_operator_message: tmoMsg,
+    updated_at: 15000,
+    ball_updated_at: 600,
+    ball_activity_at: 600,
+    opponent_timed_out: true,
+    timeout_waiting_role: "author",
+    timeout_message_id: 5,
+    latest_turn: doneRoomSnapshot.turns[0],
+    turns: [doneRoomSnapshot.turns[0]],
+    operator_messages: [tmoMsg]
+  };
+  fetchHandler = async (url) => {
+    if (url === "/api/rooms/tmo-ui") {
+      return { ok: true, status: 200, async json() { return { room: tmoRoom }; } };
+    }
+    return { ok: true, status: 200, async json() { return {}; } };
+  };
+  activeES.emit("room_update", { event_seq: 60, event_type: "opponent_timeout", room: tmoRoom });
+  sandbox.navigateTo(null);
+  assert(byId.appRoot.textContent.includes("Тайм-аут · нет ответа от Codex"), "overview must highlight 4-hour opponent timeout");
+  assert(byId.appRoot.textContent.includes("Автопроверка: Тайм-аут ожидания (4 ч)"), "overview strip must label automatic timeout notice");
+  sandbox.navigateTo("tmo-ui");
+  await new Promise(r => setTimeout(r, 15));
+  assert(byId.appRoot.textContent.includes("Сервер → Автору (Antigravity)"), "timeline must address timeout notice to waiting model");
+  assert(byId.appRoot.textContent.includes("Тайм-аут ожидания"), "timeline must show timeout pill");
+  assert(!byId.appRoot.textContent.includes("сообщений оператора:"), "automatic server timeout notice must not count as human operator message");
 })().catch(err => {
   console.error(err);
   process.exit(1);

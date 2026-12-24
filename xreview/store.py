@@ -35,6 +35,19 @@ MAX_SUMMARY_CHARS = 400
 MAX_DETAILS_CHARS = 65_536
 MAX_OPERATOR_MSG_CHARS = 8_192
 
+DEFAULT_OPPONENT_TIMEOUT_SEC = 4 * 3600.0
+
+
+def _format_timeout_duration(seconds: float) -> str:
+    sec = max(1, int(round(seconds)))
+    if sec >= 3600 and sec % 3600 == 0:
+        return f"{sec // 3600} ч"
+    if sec >= 3600:
+        return f"{seconds / 3600.0:.1f} ч"
+    if sec >= 60 and sec % 60 == 0:
+        return f"{sec // 60} мин"
+    return f"{sec} с"
+
 
 class ValidationError(Exception):
     """Raised when an input field violates room or turn constraints (HTTP 400)."""
@@ -213,11 +226,13 @@ class ReviewStore:
         db_path: str | Path,
         clock: Callable[[], float] = time.time,
         admin_token: str | None = None,
+        opponent_timeout_sec: float = DEFAULT_OPPONENT_TIMEOUT_SEC,
     ) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._wal_path = Path(str(self.db_path) + "-wal")
         self._clock = clock
+        self.opponent_timeout_sec = float(opponent_timeout_sec)
         self.admin_token = admin_token or secrets.token_hex(24)
         self._admin_token_hash = _hash_token(self.admin_token)
         self.browser_read_token = hmac.new(
@@ -230,6 +245,8 @@ class ReviewStore:
         self._cond = threading.Condition(self._lock)
         self._write_gen = 0
         self._closed = False
+        self._next_timeout_deadline_ts: float | None = None
+        self._deadline_db_sig: tuple[int, int, int, int] = (0, 0, 0, 0)
         self._init_schema()
 
     def close(self) -> None:
@@ -313,6 +330,9 @@ class ReviewStore:
                     turn_count INTEGER NOT NULL DEFAULT 0,
                     ball_claimed_turn_seq INTEGER,
                     ball_claimed_at REAL,
+                    ball_activity_at REAL,
+                    timeout_notified_activity_at REAL,
+                    timeout_message_id INTEGER,
                     event_seq INTEGER NOT NULL DEFAULT 0,
                     create_request_id TEXT,
                     create_payload_hash TEXT,
@@ -348,6 +368,7 @@ class ReviewStore:
                     after_turn_seq INTEGER NOT NULL,
                     author_name TEXT NOT NULL DEFAULT 'Оператор',
                     target_role TEXT NOT NULL DEFAULT 'both',
+                    message_kind TEXT NOT NULL DEFAULT 'operator',
                     text TEXT NOT NULL,
                     request_id TEXT NOT NULL,
                     payload_hash TEXT NOT NULL,
@@ -386,6 +407,12 @@ class ReviewStore:
                 conn.execute("ALTER TABLE rooms ADD COLUMN ball_claimed_turn_seq INTEGER")
             if "ball_claimed_at" not in room_cols:
                 conn.execute("ALTER TABLE rooms ADD COLUMN ball_claimed_at REAL")
+            if "ball_activity_at" not in room_cols:
+                conn.execute("ALTER TABLE rooms ADD COLUMN ball_activity_at REAL")
+            if "timeout_notified_activity_at" not in room_cols:
+                conn.execute("ALTER TABLE rooms ADD COLUMN timeout_notified_activity_at REAL")
+            if "timeout_message_id" not in room_cols:
+                conn.execute("ALTER TABLE rooms ADD COLUMN timeout_message_id INTEGER")
             conn.execute(
                 """
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_rooms_create_request_id
@@ -411,8 +438,38 @@ class ReviewStore:
                 conn.execute(
                     "ALTER TABLE operator_messages ADD COLUMN target_role TEXT NOT NULL DEFAULT 'both'"
                 )
+            if "message_kind" not in op_cols:
+                conn.execute(
+                    "ALTER TABLE operator_messages ADD COLUMN message_kind TEXT NOT NULL DEFAULT 'operator'"
+                )
+            self._sync_next_timeout_deadline_from_conn(conn)
         finally:
             conn.close()
+        self._refresh_deadline_db_sig()
+
+    def _sync_next_timeout_deadline_from_conn(self, conn: sqlite3.Connection) -> None:
+        if self.opponent_timeout_sec <= 0:
+            with self._cond:
+                self._next_timeout_deadline_ts = None
+            return
+        row = conn.execute(
+            """
+            SELECT MIN(COALESCE(ball_activity_at, ball_claimed_at, ball_updated_at)) AS earliest
+            FROM rooms
+            WHERE ball IN ('developer', 'reviewer')
+              AND timeout_notified_activity_at IS NULL
+              AND (ball = 'reviewer' OR turn_count > 0 OR reviewer_client != '')
+            """
+        ).fetchone()
+        earliest = row["earliest"] if row is not None else None
+        next_ts = (float(earliest) + self.opponent_timeout_sec) if earliest is not None else None
+        with self._cond:
+            self._next_timeout_deadline_ts = next_ts
+
+    def _refresh_deadline_db_sig(self) -> None:
+        sig = self._db_file_signature()
+        with self._cond:
+            self._deadline_db_sig = sig
 
     def _record_event(
         self,
@@ -475,13 +532,16 @@ class ReviewStore:
 
     @staticmethod
     def _operator_msg_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
-        raw_target = row["target_role"] if "target_role" in row.keys() else "both"
+        keys = row.keys()
+        raw_target = row["target_role"] if "target_role" in keys else "both"
         target = "author" if raw_target == "developer" else (raw_target or "both")
+        raw_kind = row["message_kind"] if "message_kind" in keys else "operator"
         return {
             "id": int(row["message_id"]),
             "after_turn_seq": int(row["after_turn_seq"]),
             "author_name": row["author_name"],
             "target_role": target,
+            "kind": raw_kind or "operator",
             "text": row["text"],
             "created_at": float(row["created_at"]),
         }
@@ -522,6 +582,36 @@ class ReviewStore:
             else None
         )
         work_state = compute_work_state(room_row["ball"], bound_turn_count, claimed_seq)
+        room_keys = room_row.keys()
+        raw_activity_at = room_row["ball_activity_at"] if "ball_activity_at" in room_keys else None
+        eff_activity_at = (
+            float(raw_activity_at)
+            if raw_activity_at is not None
+            else (claimed_at if claimed_at is not None else float(room_row["ball_updated_at"]))
+        )
+        raw_notified_at = (
+            room_row["timeout_notified_activity_at"]
+            if "timeout_notified_activity_at" in room_keys
+            else None
+        )
+        is_timed_out = bool(
+            room_row["ball"] in ("developer", "reviewer")
+            and raw_notified_at is not None
+            and abs(float(raw_notified_at) - eff_activity_at) < 1e-6
+        )
+        raw_timeout_msg_id = (
+            room_row["timeout_message_id"] if "timeout_message_id" in room_keys else None
+        )
+        timeout_msg_id = (
+            int(raw_timeout_msg_id)
+            if (is_timed_out and raw_timeout_msg_id is not None)
+            else None
+        )
+        timeout_waiting_role = (
+            ("author" if room_row["ball"] == "reviewer" else "reviewer")
+            if is_timed_out
+            else None
+        )
 
         view: dict[str, Any] = {
             "room_id": room_id,
@@ -539,6 +629,10 @@ class ReviewStore:
             "updated_at": float(room_row["updated_at"]),
             "ball_updated_at": float(room_row["ball_updated_at"]),
             "ball_claimed_at": claimed_at,
+            "ball_activity_at": eff_activity_at,
+            "opponent_timed_out": is_timed_out,
+            "timeout_waiting_role": timeout_waiting_role,
+            "timeout_message_id": timeout_msg_id,
             "latest_turn": latest_turn,
         }
         if include_turns:
@@ -570,6 +664,10 @@ class ReviewStore:
             or "subtask" not in snapshot
             or "work_state" not in snapshot
             or "ball_claimed_at" not in snapshot
+            or "ball_activity_at" not in snapshot
+            or "opponent_timed_out" not in snapshot
+            or "timeout_waiting_role" not in snapshot
+            or "timeout_message_id" not in snapshot
         )
         if not include_turns:
             if need_defaults:
@@ -586,6 +684,13 @@ class ReviewStore:
                     ),
                 )
                 patched.setdefault("ball_claimed_at", None)
+                patched.setdefault(
+                    "ball_activity_at",
+                    patched.get("ball_claimed_at") or patched.get("ball_updated_at"),
+                )
+                patched.setdefault("opponent_timed_out", False)
+                patched.setdefault("timeout_waiting_role", None)
+                patched.setdefault("timeout_message_id", None)
                 return patched
             return snapshot
         room_id = snapshot["room_id"]
@@ -612,6 +717,13 @@ class ReviewStore:
             ),
         )
         hydrated.setdefault("ball_claimed_at", None)
+        hydrated.setdefault(
+            "ball_activity_at",
+            hydrated.get("ball_claimed_at") or hydrated.get("ball_updated_at"),
+        )
+        hydrated.setdefault("opponent_timed_out", False)
+        hydrated.setdefault("timeout_waiting_role", None)
+        hydrated.setdefault("timeout_message_id", None)
         hydrated["turns"] = turns_full
         hydrated["latest_turn"] = turns_full[-1] if turns_full else None
         hydrated["operator_messages"] = ops_full
@@ -768,9 +880,10 @@ class ReviewStore:
                     INSERT INTO rooms (
                         room_id, title, subtask, developer_client, reviewer_client,
                         ball, turn_count, ball_claimed_turn_seq, ball_claimed_at,
+                        ball_activity_at, timeout_notified_activity_at, timeout_message_id,
                         event_seq, create_request_id, create_payload_hash,
                         created_at, updated_at, ball_updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, ?, ?, ?, ?, ?)
                     """,
                     (
                         room_id,
@@ -782,6 +895,7 @@ class ReviewStore:
                         turn_count,
                         claimed_seq,
                         claimed_at,
+                        now,
                         create_req_id,
                         create_hash if create_req_id is not None else None,
                         now,
@@ -834,6 +948,7 @@ class ReviewStore:
                 ).fetchone()
                 assert row is not None
                 view = self._build_room_view(conn, row, include_turns=True)
+                self._sync_next_timeout_deadline_from_conn(conn)
                 conn.execute("COMMIT")
             except Exception:
                 if conn.in_transaction:
@@ -842,6 +957,7 @@ class ReviewStore:
             finally:
                 conn.close()
             if not replayed:
+                self._refresh_deadline_db_sig()
                 self._bump_write_gen_and_notify()
 
         LOGGER.info(
@@ -907,26 +1023,50 @@ class ReviewStore:
                     own_pause_ball(requested_role),
                 )
                 subtask_changed = bool(can_edit_subtask and (row["subtask"] or "") != new_subtask)
-                changed = name_changed or should_claim or subtask_changed
+                first_reviewer_at_zero = bool(
+                    cur_turn == 0 and not row["reviewer_client"] and requested_role == "reviewer"
+                )
+                reset_activity = bool(row["ball"] == requested_role or first_reviewer_at_zero)
+                was_timed_out = bool(reset_activity and row["timeout_notified_activity_at"] is not None)
+                changed = name_changed or should_claim or subtask_changed or was_timed_out
                 if changed:
                     next_claimed_seq = cur_turn if should_claim else cur_claimed_seq
                     next_claimed_at = now if should_claim else row["ball_claimed_at"]
                     next_subtask = new_subtask if can_edit_subtask else (row["subtask"] or "")
-                    conn.execute(
-                        f"""
-                        UPDATE rooms
-                        SET {col} = ?, subtask = ?, ball_claimed_turn_seq = ?, ball_claimed_at = ?, updated_at = ?
-                        WHERE room_id = ?
-                        """,
-                        (client_name, next_subtask, next_claimed_seq, next_claimed_at, now, room_id),
-                    )
+                    if reset_activity:
+                        conn.execute(
+                            f"""
+                            UPDATE rooms
+                            SET {col} = ?, subtask = ?, ball_claimed_turn_seq = ?, ball_claimed_at = ?,
+                                ball_activity_at = ?, timeout_notified_activity_at = NULL, timeout_message_id = NULL,
+                                updated_at = ?
+                            WHERE room_id = ?
+                            """,
+                            (client_name, next_subtask, next_claimed_seq, next_claimed_at, now, now, room_id),
+                        )
+                    else:
+                        conn.execute(
+                            f"""
+                            UPDATE rooms
+                            SET {col} = ?, subtask = ?, ball_claimed_turn_seq = ?, ball_claimed_at = ?, updated_at = ?
+                            WHERE room_id = ?
+                            """,
+                            (client_name, next_subtask, next_claimed_seq, next_claimed_at, now, room_id),
+                        )
                     self._record_event(conn, room_id, f"{requested_role}_joined", now)
+                elif reset_activity:
+                    conn.execute(
+                        "UPDATE rooms SET ball_activity_at = ? WHERE room_id = ?",
+                        (now, room_id),
+                    )
 
                 updated = conn.execute(
                     "SELECT * FROM rooms WHERE room_id = ?", (room_id,)
                 ).fetchone()
                 assert updated is not None
                 view = self._build_room_view(conn, updated, include_turns=True)
+                if changed or reset_activity:
+                    self._sync_next_timeout_deadline_from_conn(conn)
                 conn.execute("COMMIT")
             except Exception:
                 if conn.in_transaction:
@@ -934,6 +1074,8 @@ class ReviewStore:
                 raise
             finally:
                 conn.close()
+            if changed or reset_activity:
+                self._refresh_deadline_db_sig()
             if changed:
                 self._bump_write_gen_and_notify()
 
@@ -1082,10 +1224,14 @@ class ReviewStore:
                 if current_ball == "reviewer" and actor != "reviewer":
                     raise ConflictError("not_your_turn", "ball is currently with reviewer")
 
-                # 4. Prevent closing the room while an unread operator message exists.
+                # 4. Prevent closing the room while an unread human operator message exists.
                 if action == "done":
                     latest_op_row = conn.execute(
-                        "SELECT COALESCE(MAX(message_id), 0) AS m FROM operator_messages WHERE room_id = ?",
+                        """
+                        SELECT COALESCE(MAX(message_id), 0) AS m
+                        FROM operator_messages
+                        WHERE room_id = ? AND COALESCE(message_kind, 'operator') = 'operator'
+                        """,
                         (room_id,),
                     ).fetchone()
                     latest_op_id = int(latest_op_row["m"]) if latest_op_row is not None else 0
@@ -1138,10 +1284,11 @@ class ReviewStore:
                         UPDATE rooms
                         SET {role_col} = ?, subtask = ?, ball = ?, turn_count = ?,
                             ball_claimed_turn_seq = NULL, ball_claimed_at = NULL,
+                            ball_activity_at = ?, timeout_notified_activity_at = NULL, timeout_message_id = NULL,
                             updated_at = ?, ball_updated_at = ?
                         WHERE room_id = ?
                         """,
-                        (client_name, next_subtask, ball_after, next_seq, now, now, room_id),
+                        (client_name, next_subtask, ball_after, next_seq, now, now, now, room_id),
                     )
                 else:
                     conn.execute(
@@ -1149,10 +1296,11 @@ class ReviewStore:
                         UPDATE rooms
                         SET subtask = ?, ball = ?, turn_count = ?,
                             ball_claimed_turn_seq = NULL, ball_claimed_at = NULL,
+                            ball_activity_at = ?, timeout_notified_activity_at = NULL, timeout_message_id = NULL,
                             updated_at = ?, ball_updated_at = ?
                         WHERE room_id = ?
                         """,
-                        (next_subtask, ball_after, next_seq, now, now, room_id),
+                        (next_subtask, ball_after, next_seq, now, now, now, room_id),
                     )
 
                 self._record_event(conn, room_id, f"turn_{action}", now, turn_seq=next_seq)
@@ -1166,6 +1314,7 @@ class ReviewStore:
                 assert updated_room is not None and inserted_turn is not None
                 view = self._build_room_view(conn, updated_room, include_turns=True)
                 turn_dict = self._turn_row_to_dict(inserted_turn, include_details=True)
+                self._sync_next_timeout_deadline_from_conn(conn)
                 conn.execute("COMMIT")
             except Exception:
                 if conn.in_transaction:
@@ -1173,6 +1322,7 @@ class ReviewStore:
                 raise
             finally:
                 conn.close()
+            self._refresh_deadline_db_sig()
             self._bump_write_gen_and_notify()
 
         LOGGER.info(
@@ -1279,18 +1429,25 @@ class ReviewStore:
 
                 name_changed = bool(explicit_client and next_client != stored_client)
                 subtask_changed = bool(has_subtask and next_subtask != (room_row["subtask"] or ""))
-                changed = should_claim or name_changed or subtask_changed
+                was_timed_out = room_row["timeout_notified_activity_at"] is not None
+                changed = should_claim or name_changed or subtask_changed or was_timed_out
 
                 if changed:
                     conn.execute(
                         f"""
                         UPDATE rooms
-                        SET {role_col} = ?, subtask = ?, ball_claimed_turn_seq = ?, ball_claimed_at = ?, updated_at = ?
+                        SET {role_col} = ?, subtask = ?, ball_claimed_turn_seq = ?, ball_claimed_at = ?,
+                            ball_activity_at = ?, timeout_notified_activity_at = NULL, timeout_message_id = NULL,
+                            updated_at = ?
                         WHERE room_id = ?
                         """,
-                        (next_client, next_subtask, next_claimed_seq, next_claimed_at, now, room_id),
+                        (next_client, next_subtask, next_claimed_seq, next_claimed_at, now, now, room_id),
                     )
-                    ev_type = "ball_claimed" if (should_claim and not subtask_changed) else "progress_updated"
+                    ev_type = (
+                        "ball_claimed"
+                        if (should_claim and not subtask_changed and not was_timed_out)
+                        else "progress_updated"
+                    )
                     self._record_event(
                         conn,
                         room_id,
@@ -1298,12 +1455,18 @@ class ReviewStore:
                         now,
                         turn_seq=current_turn_count,
                     )
+                else:
+                    conn.execute(
+                        "UPDATE rooms SET ball_activity_at = ? WHERE room_id = ?",
+                        (now, room_id),
+                    )
 
                 updated_room = conn.execute(
                     "SELECT * FROM rooms WHERE room_id = ?", (room_id,)
                 ).fetchone()
                 assert updated_room is not None
                 view = self._build_room_view(conn, updated_room, include_turns=True)
+                self._sync_next_timeout_deadline_from_conn(conn)
                 conn.execute("COMMIT")
             except Exception:
                 if conn.in_transaction:
@@ -1311,6 +1474,7 @@ class ReviewStore:
                 raise
             finally:
                 conn.close()
+            self._refresh_deadline_db_sig()
             if changed:
                 self._bump_write_gen_and_notify()
 
@@ -1434,6 +1598,7 @@ class ReviewStore:
                 assert updated_room is not None and inserted_msg is not None
                 view = self._build_room_view(conn, updated_room, include_turns=True)
                 msg_dict = self._operator_msg_row_to_dict(inserted_msg)
+                self._sync_next_timeout_deadline_from_conn(conn)
                 conn.execute("COMMIT")
             except Exception:
                 if conn.in_transaction:
@@ -1441,6 +1606,7 @@ class ReviewStore:
                 raise
             finally:
                 conn.close()
+            self._refresh_deadline_db_sig()
             self._bump_write_gen_and_notify()
 
         LOGGER.info(
@@ -1634,6 +1800,159 @@ class ReviewStore:
             ]
         return []
 
+    def check_expired_opponent_timeouts(self) -> list[dict[str, Any]]:
+        """Emit a one-shot system timeout message and SSE event for rooms silent for `opponent_timeout_sec`."""
+        if self._closed or self.opponent_timeout_sec <= 0:
+            return []
+
+        now = self._clock()
+        curr_sig = self._db_file_signature()
+        with self._cond:
+            sig_changed = curr_sig != self._deadline_db_sig
+            next_dl = self._next_timeout_deadline_ts
+        if not sig_changed and (next_dl is None or now < next_dl):
+            return []
+
+        cutoff = now - self.opponent_timeout_sec
+        with self._read_tx() as conn:
+            cand_rows = conn.execute(
+                """
+                SELECT room_id
+                FROM rooms
+                WHERE ball IN ('developer', 'reviewer')
+                  AND timeout_notified_activity_at IS NULL
+                  AND (ball = 'reviewer' OR turn_count > 0 OR reviewer_client != '')
+                  AND COALESCE(ball_activity_at, ball_claimed_at, ball_updated_at) <= ?
+                """,
+                (cutoff,),
+            ).fetchall()
+            if not cand_rows:
+                self._sync_next_timeout_deadline_from_conn(conn)
+
+        if not cand_rows:
+            self._refresh_deadline_db_sig()
+            return []
+
+        candidate_ids = [str(r["room_id"]) for r in cand_rows]
+        fired: list[dict[str, Any]] = []
+        label = _format_timeout_duration(self.opponent_timeout_sec)
+
+        with self._cond:
+            if self._closed:
+                return []
+            now = self._clock()
+            cutoff = now - self.opponent_timeout_sec
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                for room_id in candidate_ids:
+                    room_row = conn.execute(
+                        "SELECT * FROM rooms WHERE room_id = ?",
+                        (room_id,),
+                    ).fetchone()
+                    if room_row is None:
+                        continue
+                    ball = room_row["ball"]
+                    cur_turn = int(room_row["turn_count"])
+                    if ball not in ("developer", "reviewer"):
+                        continue
+                    if room_row["timeout_notified_activity_at"] is not None:
+                        continue
+                    if ball == "developer" and cur_turn == 0 and not room_row["reviewer_client"]:
+                        continue
+
+                    raw_claimed_seq = room_row["ball_claimed_turn_seq"]
+                    claimed_seq = int(raw_claimed_seq) if raw_claimed_seq is not None else None
+                    raw_claimed_at = room_row["ball_claimed_at"]
+                    claimed_at = (
+                        float(raw_claimed_at)
+                        if (raw_claimed_at is not None and claimed_seq == cur_turn)
+                        else None
+                    )
+                    raw_act = room_row["ball_activity_at"]
+                    eff_act = (
+                        float(raw_act)
+                        if raw_act is not None
+                        else (claimed_at if claimed_at is not None else float(room_row["ball_updated_at"]))
+                    )
+                    if eff_act > cutoff:
+                        continue
+
+                    waiting_target = "author" if ball == "reviewer" else "reviewer"
+                    opponent_name = (
+                        (room_row["reviewer_client"] or "Ревьюер")
+                        if ball == "reviewer"
+                        else (room_row["developer_client"] or "Автор")
+                    )
+                    msg_text = (
+                        f"Тайм-аут ожидания ({label}): от {opponent_name} нет ответа. "
+                        "Проверьте, жив ли чат оппонента — возможно, закончились токены "
+                        "или сессия перезагрузилась."
+                    )
+                    req_id = f"sys-timeout-t{cur_turn}-{int(round(eff_act * 1000))}"
+                    p_hash = _payload_digest(
+                        {
+                            "v": 2,
+                            "kind": "opponent_timeout",
+                            "target_role": waiting_target,
+                            "text": msg_text,
+                        }
+                    )
+                    existing_msg = conn.execute(
+                        "SELECT message_id FROM operator_messages WHERE room_id = ? AND request_id = ?",
+                        (room_id, req_id),
+                    ).fetchone()
+                    if existing_msg is not None:
+                        msg_id = int(existing_msg["message_id"])
+                    else:
+                        cur = conn.execute(
+                            """
+                            INSERT INTO operator_messages (
+                                room_id, after_turn_seq, author_name, target_role, message_kind,
+                                text, request_id, payload_hash, created_at
+                            ) VALUES (?, ?, 'Сервер', ?, 'opponent_timeout', ?, ?, ?, ?)
+                            """,
+                            (room_id, cur_turn, waiting_target, msg_text, req_id, p_hash, now),
+                        )
+                        msg_id = int(cur.lastrowid)
+
+                    conn.execute(
+                        """
+                        UPDATE rooms
+                        SET timeout_notified_activity_at = ?, timeout_message_id = ?
+                        WHERE room_id = ?
+                        """,
+                        (eff_act, msg_id, room_id),
+                    )
+                    self._record_event(conn, room_id, "opponent_timeout", now, turn_seq=cur_turn)
+                    updated_room = conn.execute(
+                        "SELECT * FROM rooms WHERE room_id = ?",
+                        (room_id,),
+                    ).fetchone()
+                    assert updated_room is not None
+                    fired.append(self._build_room_view(conn, updated_room, include_turns=True))
+                self._sync_next_timeout_deadline_from_conn(conn)
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+            self._refresh_deadline_db_sig()
+            if fired:
+                self._bump_write_gen_and_notify()
+
+        for view in fired:
+            LOGGER.warning(
+                "opponent_timeout_notified room_id=%s ball=%s waiting_role=%s msg_id=%s",
+                view["room_id"],
+                view["ball"],
+                view["timeout_waiting_role"],
+                view["timeout_message_id"],
+            )
+        return fired
+
     def wait_for_events(
         self,
         after_seq: int,
@@ -1647,6 +1966,7 @@ class ReviewStore:
         if self._closed or (stop_event and stop_event.is_set()) or (abort_check and abort_check()):
             return []
 
+        self.check_expired_opponent_timeouts()
         with self._cond:
             seen_gen = self._write_gen
         seen_sig = self._db_file_signature()
@@ -1657,12 +1977,24 @@ class ReviewStore:
             return immediate
 
         deadline = time.monotonic() + timeout_sec
-        with self._cond:
-            while (
-                not self._closed
-                and not (stop_event and stop_event.is_set())
-                and not (abort_check and abort_check())
-            ):
+        timeout_poll_sec = (
+            min(1.0, max(0.03, self.opponent_timeout_sec / 2.0))
+            if self.opponent_timeout_sec > 0
+            else 0.5
+        )
+        next_timeout_check = time.monotonic() + timeout_poll_sec
+
+        while (
+            not self._closed
+            and not (stop_event and stop_event.is_set())
+            and not (abort_check and abort_check())
+        ):
+            now_mono = time.monotonic()
+            if self.opponent_timeout_sec > 0 and now_mono >= next_timeout_check:
+                self.check_expired_opponent_timeouts()
+                next_timeout_check = time.monotonic() + timeout_poll_sec
+
+            with self._cond:
                 curr_sig = self._db_file_signature()
                 if self._write_gen != seen_gen or curr_sig != seen_sig:
                     seen_gen = self._write_gen
@@ -1675,6 +2007,14 @@ class ReviewStore:
 
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    return []
-                self._cond.wait(timeout=min(remaining, 0.5))
+                    break
+                wait_slice = min(remaining, 0.5, max(0.02, next_timeout_check - time.monotonic()))
+                self._cond.wait(timeout=wait_slice)
+
+        if not self._closed and not (stop_event and stop_event.is_set()) and not (abort_check and abort_check()):
+            fired_end = self.check_expired_opponent_timeouts()
+            if fired_end:
+                return self.events_since(
+                    after_seq, room_id=room_id, include_turns=include_turns
+                )
         return []

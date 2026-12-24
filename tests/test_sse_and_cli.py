@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import redirect_stdout
 import io
 import json
 import os
@@ -2176,6 +2177,139 @@ class SseAndCliTest(unittest.TestCase):
                                 pass
                         for th in workers:
                             th.join(timeout=1.0)
+
+    def test_opponent_silence_4h_timeout_posts_server_notice_wakes_waiting_listener_and_clears_on_progress(
+        self,
+    ) -> None:
+        """Operator messages #10 & #11: after 4h of opponent silence, server posts notice for waiting model and wakes listen."""
+        from xreview.store import DEFAULT_OPPONENT_TIMEOUT_SEC
+
+        self.assertEqual(DEFAULT_OPPONENT_TIMEOUT_SEC, 14400.0)
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            cfg_dir = tmp / "cfg"
+            cfg_dir.mkdir()
+
+            now_box = [1000.0]
+            harness = SwappableServerHarness(
+                tmp / "tmo4h.db",
+                opponent_timeout_sec=14400.0,
+                clock=lambda: now_box[0],
+            )
+            self.addCleanup(harness.close)
+            client = harness.client()
+
+            room = client.create_room(
+                title="4h opponent timeout test",
+                developer_client="Antigravity",
+                reviewer_client="Codex",
+                room_id="tmo4h",
+                initial_turn={
+                    "action": "review",
+                    "summary_primary": "Ready for review",
+                    "summary_next": "Check diff",
+                    "details": "Commit abc",
+                },
+            )
+            self.assertEqual(room["ball"], "reviewer")
+            self.assertFalse(room["opponent_timed_out"])
+
+            # At +3h59m, still below 4h threshold -> no timeout
+            now_box[0] = 1000.0 + 14340.0
+            self.assertEqual(harness.store.check_expired_opponent_timeouts(), [])
+
+            # Human operator posting a message does NOT reset the silent opponent's 4h timer
+            client.send_operator_message("tmo4h", text="Как дела?", request_id="op-human-1")
+
+            # Advance past 4 hours (+14405s) while Author's CLI listen is connected via SSE!
+            def _advance_clock_soon() -> None:
+                time.sleep(0.08)
+                now_box[0] = 1000.0 + 14405.0
+                harness.store.check_expired_opponent_timeouts()
+
+            adv_th = threading.Thread(target=_advance_clock_soon, daemon=True)
+            adv_th.start()
+
+            with patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir)}, clear=False):
+                with patch("xreview.cli.ReviewClient", return_value=client):
+                    out_buf = io.StringIO()
+                    with redirect_stdout(out_buf):
+                        rc = cli.main(
+                            [
+                                "listen",
+                                "--room",
+                                "http://127.0.0.1:8765/r/tmo4h",
+                                "--role",
+                                "author",
+                                "--timeout",
+                                "2.0",
+                            ]
+                        )
+            adv_th.join(timeout=1.0)
+            self.assertEqual(rc, 0)
+            woke = json.loads(out_buf.getvalue())
+            self.assertEqual(woke["event"], "opponent_timeout")
+            self.assertEqual(woke["role"], "author")
+            self.assertIn("4 ч", woke["message"])
+            self.assertIn("Codex", woke["message"])
+            tmo_msg_id = int(woke["timeout_message_id"])
+            self.assertGreater(tmo_msg_id, 1)
+            self.assertTrue(woke["room"]["opponent_timed_out"])
+            self.assertEqual(woke["room"]["ball"], "reviewer")
+
+            # Re-checking does not emit duplicate timeout notices for the same silence window
+            self.assertEqual(harness.store.check_expired_opponent_timeouts(), [])
+
+            # Resuming listen with --after-timeout-id waits past the already-reported timeout until reviewer replies!
+            def _revive_and_close_reviewer() -> None:
+                time.sleep(0.08)
+                now_box[0] = 1000.0 + 14420.0
+                prog = client.update_progress(
+                    room_id="tmo4h",
+                    actor="reviewer",
+                    expected_turn_seq=1,
+                    subtask="Продолжаю проверку после перезапуска",
+                )
+                self.assertFalse(prog["room"]["opponent_timed_out"])
+                # Closing with seen_operator_msg_id=1 (the human message, < tmo_msg_id) must succeed without 409!
+                now_box[0] = 1000.0 + 14430.0
+                closed = client.send_turn(
+                    room_id="tmo4h",
+                    actor="reviewer",
+                    expected_turn_seq=1,
+                    action="done",
+                    seen_operator_msg_id=1,
+                    summary_primary="Всё проверено",
+                    summary_next="Замечаний нет",
+                )
+                self.assertEqual(closed["room"]["ball"], "done")
+
+            rev_th = threading.Thread(target=_revive_and_close_reviewer, daemon=True)
+            rev_th.start()
+
+            with patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir)}, clear=False):
+                with patch("xreview.cli.ReviewClient", return_value=client):
+                    out_buf2 = io.StringIO()
+                    with redirect_stdout(out_buf2):
+                        rc2 = cli.main(
+                            [
+                                "listen",
+                                "--room",
+                                "http://127.0.0.1:8765/r/tmo4h",
+                                "--role",
+                                "author",
+                                "--after-timeout-id",
+                                str(tmo_msg_id),
+                                "--timeout",
+                                "2.0",
+                            ]
+                        )
+            rev_th.join(timeout=1.0)
+            self.assertEqual(rc2, 0)
+            done_evt = json.loads(out_buf2.getvalue())
+            self.assertEqual(done_evt["event"], "ball_ready")
+            self.assertEqual(done_evt["room"]["ball"], "done")
 
 
 if __name__ == "__main__":

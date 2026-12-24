@@ -42,6 +42,52 @@ class ListenTimeoutError(Exception):
         self.room = room
 
 
+class OpponentTimeoutError(Exception):
+    """Raised when the server reports that the opponent has been silent beyond `opponent_timeout_sec`."""
+
+    def __init__(
+        self,
+        message: str,
+        room: dict[str, Any],
+        timeout_message_id: int,
+    ) -> None:
+        super().__init__(message)
+        self.message = message
+        self.room = room
+        self.timeout_message_id = int(timeout_message_id)
+
+
+def _extract_opponent_timeout_for_role(
+    room: dict[str, Any],
+    canonical_role: str,
+    ignore_timeout_msg_id: int = 0,
+) -> tuple[int, str] | None:
+    expected_waiting = "author" if canonical_role == "developer" else "reviewer"
+    if not room.get("opponent_timed_out") or room.get("timeout_waiting_role") != expected_waiting:
+        return None
+    raw_msg_id = room.get("timeout_message_id")
+    msg_id = int(raw_msg_id) if isinstance(raw_msg_id, int) and not isinstance(raw_msg_id, bool) else 0
+    if msg_id <= 0:
+        latest_op = room.get("latest_operator_message")
+        if isinstance(latest_op, dict) and latest_op.get("kind") == "opponent_timeout":
+            msg_id = int(latest_op.get("id") or 0)
+    if msg_id <= ignore_timeout_msg_id:
+        return None
+
+    msg_text = ""
+    for item in room.get("operator_messages") or []:
+        if isinstance(item, dict) and int(item.get("id") or 0) == msg_id:
+            msg_text = str(item.get("text") or "")
+            break
+    if not msg_text:
+        latest_op = room.get("latest_operator_message")
+        if isinstance(latest_op, dict) and int(latest_op.get("id") or 0) == msg_id:
+            msg_text = str(latest_op.get("text") or "")
+    if not msg_text:
+        msg_text = "Тайм-аут ожидания ответа от оппонента. Проверьте, жив ли чат второй модели."
+    return msg_id, msg_text
+
+
 @dataclass(frozen=True)
 class SseEvent:
     event: str
@@ -772,6 +818,8 @@ class ReviewClient:
         reconnect_delay_sec: float = 1.0,
         claim_on_ready: bool = True,
         after_seq: int | None = None,
+        stop_on_opponent_timeout: bool = True,
+        ignore_timeout_msg_id: int = 0,
     ) -> dict[str, Any]:
         """Listen on SSE push stream until ball currently belongs to `role`, own operator pause, or `done`."""
         canonical_role = normalize_role(role, "role")
@@ -789,6 +837,10 @@ class ReviewClient:
             )
             if ok:
                 return snap
+            if stop_on_opponent_timeout:
+                tmo = _extract_opponent_timeout_for_role(snap, canonical_role, ignore_timeout_msg_id)
+                if tmo is not None:
+                    raise OpponentTimeoutError(tmo[1], room=snap, timeout_message_id=tmo[0])
             raise ListenTimeoutError(
                 f"ball is {snap.get('ball')!r}, not actionable for {canonical_role}",
                 room=snap,
@@ -824,6 +876,14 @@ class ReviewClient:
                     need_fresh_probe = False
                     if ok:
                         return probed
+                    if stop_on_opponent_timeout:
+                        tmo = _extract_opponent_timeout_for_role(
+                            probed, canonical_role, ignore_timeout_msg_id
+                        )
+                        if tmo is not None:
+                            raise OpponentTimeoutError(
+                                tmo[1], room=probed, timeout_message_id=tmo[0]
+                            )
                     probed_seq = int(probed.get("event_seq", 0))
                     if last_seq is None or probed_seq > last_seq:
                         last_seq = probed_seq
@@ -853,6 +913,37 @@ class ReviewClient:
                                 last_seen_room = verified
                                 if ok:
                                     return verified
+                                ver_seq = int(verified.get("event_seq", 0))
+                                if candidate_seq is not None and candidate_seq > ver_seq:
+                                    ver_seq = candidate_seq
+                                if last_seq is None or ver_seq > last_seq:
+                                    last_seq = ver_seq
+                                break
+                            if stop_on_opponent_timeout and (
+                                _extract_opponent_timeout_for_role(
+                                    room, canonical_role, ignore_timeout_msg_id
+                                )
+                                is not None
+                            ):
+                                need_fresh_probe = True
+                                ok, verified = self.verify_and_claim_ready_room(
+                                    room_id,
+                                    canonical_role,
+                                    claim_on_ready=claim_on_ready,
+                                    deadline=deadline,
+                                    last_seen_room=last_seen_room,
+                                )
+                                need_fresh_probe = False
+                                last_seen_room = verified
+                                if ok:
+                                    return verified
+                                tmo = _extract_opponent_timeout_for_role(
+                                    verified, canonical_role, ignore_timeout_msg_id
+                                )
+                                if tmo is not None:
+                                    raise OpponentTimeoutError(
+                                        tmo[1], room=verified, timeout_message_id=tmo[0]
+                                    )
                                 ver_seq = int(verified.get("event_seq", 0))
                                 if candidate_seq is not None and candidate_seq > ver_seq:
                                     ver_seq = candidate_seq
