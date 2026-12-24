@@ -196,7 +196,7 @@ def _export_git_release(
         env["TMPDIR"] = str(test_tmp)
         try:
             test_proc = subprocess.run(
-                ["python3", "-m", "unittest", "discover", "-s", "tests", "-q"],
+                ["python3", "-B", "-m", "unittest", "discover", "-s", "tests", "-q"],
                 cwd=str(staging),
                 env=env,
                 capture_output=True,
@@ -214,6 +214,108 @@ def _export_git_release(
     except Exception:
         shutil.rmtree(staging, ignore_errors=True)
         raise
+
+
+def _read_release_commit(release_path: Path | None) -> str | None:
+    if release_path is None or not release_path.exists():
+        return None
+    commit_file = release_path / "BUILD_COMMIT"
+    if not commit_file.exists():
+        return None
+    val = commit_file.read_text(encoding="utf-8").strip()
+    return val or None
+
+
+def _wait_for_health_version(
+    expected_sha: str,
+    health_url: str,
+    timeout_sec: float,
+    poll_interval_sec: float,
+    health_fetcher: Callable[[str], str | None],
+) -> tuple[bool, str | None]:
+    deadline = time.monotonic() + timeout_sec
+    last_seen: str | None = None
+    while time.monotonic() < deadline:
+        last_seen = health_fetcher(health_url)
+        if last_seen == expected_sha:
+            return True, last_seen
+        time.sleep(poll_interval_sec)
+    last_seen = health_fetcher(health_url)
+    return (last_seen == expected_sha), last_seen
+
+
+def _select_rollback_target(
+    previous_link: Path,
+    prior_target: Path | None,
+    failed_release: Path,
+    prior_was_healthy: bool,
+) -> Path | None:
+    failed_resolved = failed_release.resolve()
+    prev_resolved: Path | None = None
+    if previous_link.is_symlink() and previous_link.resolve().exists():
+        cand = previous_link.resolve()
+        if cand != failed_resolved:
+            prev_resolved = cand
+
+    prior_resolved: Path | None = None
+    if prior_target is not None and prior_target.exists():
+        cand = prior_target.resolve()
+        if cand != failed_resolved:
+            prior_resolved = cand
+
+    if prior_was_healthy and prior_resolved is not None:
+        return prior_resolved
+    if prev_resolved is not None:
+        return prev_resolved
+    return prior_resolved
+
+
+def _rollback_and_verify(
+    reason: str,
+    target_sha: str,
+    failed_sha_file: Path,
+    current_link: Path,
+    rollback_target: Path | None,
+    failed_release: Path,
+    service_name: str,
+    health_url: str,
+    health_timeout_sec: float,
+    health_poll_interval_sec: float,
+    service_restarter: Callable[[str], None],
+    health_fetcher: Callable[[str], str | None],
+) -> None:
+    failed_sha_file.write_text(target_sha + "\n", encoding="utf-8")
+    if rollback_target is None or not rollback_target.exists():
+        if current_link.is_symlink() and current_link.resolve() == failed_release.resolve():
+            current_link.unlink(missing_ok=True)
+        raise DeployError(f"{reason}; no previous release available to roll back to")
+
+    rollback_sha = _read_release_commit(rollback_target)
+    atomic_symlink_switch(current_link, rollback_target)
+    try:
+        service_restarter(service_name)
+    except Exception as rb_exc:
+        raise DeployError(
+            f"{reason}; rollback restart to {(rollback_sha or rollback_target.name)[:12]} failed: {rb_exc}"
+        ) from rb_exc
+
+    if rollback_sha is None:
+        raise DeployError(
+            f"{reason}; switched to {rollback_target.name} without BUILD_COMMIT"
+        )
+
+    ok, rb_seen = _wait_for_health_version(
+        expected_sha=rollback_sha,
+        health_url=health_url,
+        timeout_sec=health_timeout_sec,
+        poll_interval_sec=health_poll_interval_sec,
+        health_fetcher=health_fetcher,
+    )
+    if not ok:
+        raise DeployError(
+            f"{reason}; rollback to {rollback_sha[:12]} failed health verification (answering={rb_seen!r})"
+        )
+    raise DeployError(f"{reason}; rolled back and verified {rollback_sha[:12]}")
 
 
 def _prune_old_releases(releases_dir: Path, keep_paths: set[Path], keep_recent: int = 5) -> None:
@@ -277,7 +379,11 @@ def run_deploy_cycle(
 
         if not force and failed_sha_file.exists():
             recorded_failed = failed_sha_file.read_text(encoding="utf-8").strip()
-            if recorded_failed == target_sha:
+            current_points_to_failed = (
+                current_link.is_symlink()
+                and _read_release_commit(current_link.resolve()) == target_sha
+            )
+            if recorded_failed == target_sha and not current_points_to_failed:
                 LOGGER.warning("deploy_skipped_known_failed_sha sha=%s", target_sha[:12])
                 return DeployResult(
                     outcome="skipped_failed_sha",
@@ -317,7 +423,6 @@ def run_deploy_cycle(
                 release_dir=release_dir,
             )
 
-        # Save previous working target ONLY if the running instance was healthy.
         prior_target: Path | None = None
         if current_link.is_symlink():
             resolved_curr = current_link.resolve()
@@ -326,74 +431,103 @@ def run_deploy_cycle(
                 if answering_before is not None and resolved_curr != release_dir.resolve():
                     atomic_symlink_switch(previous_link, resolved_curr)
 
+        rollback_target = _select_rollback_target(
+            previous_link=previous_link,
+            prior_target=prior_target,
+            failed_release=release_dir,
+            prior_was_healthy=(answering_before is not None),
+        )
+
         atomic_symlink_switch(current_link, release_dir)
         try:
             service_restarter(service_name)
         except Exception as exc:
-            failed_sha_file.write_text(target_sha + "\n", encoding="utf-8")
-            if previous_link.is_symlink() and previous_link.resolve().exists():
-                atomic_symlink_switch(current_link, previous_link.resolve())
-                try:
-                    service_restarter(service_name)
-                except Exception:
-                    pass
-            raise DeployError(f"restart failed for {target_sha}, rolled back: {exc}") from exc
+            _rollback_and_verify(
+                reason=f"restart failed for {target_sha}: {exc}",
+                target_sha=target_sha,
+                failed_sha_file=failed_sha_file,
+                current_link=current_link,
+                rollback_target=rollback_target,
+                failed_release=release_dir,
+                service_name=service_name,
+                health_url=health_url,
+                health_timeout_sec=health_timeout_sec,
+                health_poll_interval_sec=health_poll_interval_sec,
+                service_restarter=service_restarter,
+                health_fetcher=health_fetcher,
+            )
 
-        deadline = time.monotonic() + health_timeout_sec
-        last_seen: str | None = None
-        while time.monotonic() < deadline:
-            last_seen = health_fetcher(health_url)
-            if last_seen == target_sha:
-                if failed_sha_file.exists():
-                    failed_sha_file.unlink()
-                bin_dir = app_root / "bin"
-                bin_dir.mkdir(parents=True, exist_ok=True)
-                self_src = release_dir / "ops" / "github_auto_deploy.py"
-                if self_src.exists():
-                    tmp_bin = bin_dir / ".github_auto_deploy.py.new"
-                    shutil.copy2(self_src, tmp_bin)
-                    os.chmod(tmp_bin, 0o755)
-                    tmp_bin.replace(bin_dir / "github_auto_deploy.py")
-
-                keep = {release_dir.resolve()}
-                if previous_link.is_symlink():
-                    keep.add(previous_link.resolve())
-                if prior_target is not None:
-                    keep.add(prior_target)
-                _prune_old_releases(releases_dir, keep_paths=keep)
-                LOGGER.info(
-                    "deploy_succeeded sha=%s previous=%s",
-                    target_sha[:12],
-                    (answering_before or "none")[:12],
-                )
-                return DeployResult(
-                    outcome="deployed",
-                    target_sha=target_sha,
-                    previous_sha=answering_before,
-                )
-            time.sleep(health_poll_interval_sec)
-
-        # Health check timed out: record failed SHA and roll back to previous healthy release.
-        failed_sha_file.write_text(target_sha + "\n", encoding="utf-8")
-        rollback_target = previous_link.resolve() if previous_link.is_symlink() else prior_target
-        if rollback_target is not None and rollback_target.exists():
-            atomic_symlink_switch(current_link, rollback_target)
-            try:
-                service_restarter(service_name)
-            except Exception as rb_exc:
-                raise DeployError(
-                    f"release {target_sha} failed health check (answering={last_seen!r}) and rollback restart failed: {rb_exc}"
-                ) from rb_exc
-        raise DeployError(
-            f"release {target_sha} did not answer health check within {health_timeout_sec}s (answering={last_seen!r}); rolled back"
+        ok, last_seen = _wait_for_health_version(
+            expected_sha=target_sha,
+            health_url=health_url,
+            timeout_sec=health_timeout_sec,
+            poll_interval_sec=health_poll_interval_sec,
+            health_fetcher=health_fetcher,
         )
+        if ok:
+            if failed_sha_file.exists():
+                failed_sha_file.unlink()
+            bin_dir = app_root / "bin"
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            self_src = release_dir / "ops" / "github_auto_deploy.py"
+            if self_src.exists():
+                tmp_bin = bin_dir / ".github_auto_deploy.py.new"
+                shutil.copy2(self_src, tmp_bin)
+                os.chmod(tmp_bin, 0o755)
+                tmp_bin.replace(bin_dir / "github_auto_deploy.py")
+
+            keep = {release_dir.resolve()}
+            if previous_link.is_symlink():
+                keep.add(previous_link.resolve())
+            if prior_target is not None:
+                keep.add(prior_target)
+            _prune_old_releases(releases_dir, keep_paths=keep)
+            LOGGER.info(
+                "deploy_succeeded sha=%s previous=%s",
+                target_sha[:12],
+                (answering_before or "none")[:12],
+            )
+            return DeployResult(
+                outcome="deployed",
+                target_sha=target_sha,
+                previous_sha=answering_before,
+            )
+
+        _rollback_and_verify(
+            reason=(
+                f"release {target_sha} did not answer health check within "
+                f"{health_timeout_sec}s (answering={last_seen!r})"
+            ),
+            target_sha=target_sha,
+            failed_sha_file=failed_sha_file,
+            current_link=current_link,
+            rollback_target=rollback_target,
+            failed_release=release_dir,
+            service_name=service_name,
+            health_url=health_url,
+            health_timeout_sec=health_timeout_sec,
+            health_poll_interval_sec=health_poll_interval_sec,
+            service_restarter=service_restarter,
+            health_fetcher=health_fetcher,
+        )
+        raise AssertionError("unreachable")
+
+
+def default_app_root() -> str:
+    env_val = os.environ.get("XREVIEW_APP_ROOT", "").strip()
+    if env_val:
+        return env_val
+    here = Path(__file__).resolve().parent
+    if here.name == "bin":
+        return str(here.parent)
+    return "/opt/cross-review"
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Pull and deploy latest CI-green GitHub release")
     parser.add_argument(
         "--app-root",
-        default=os.environ.get("XREVIEW_APP_ROOT", "/opt/cross-review"),
+        default=default_app_root(),
     )
     parser.add_argument(
         "--github-repo",

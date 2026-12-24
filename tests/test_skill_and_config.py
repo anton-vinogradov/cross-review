@@ -135,6 +135,42 @@ class SkillAndConfigTest(unittest.TestCase):
             self.assertIn("standalone Git clone", res_copied["reason"])
             self.assertEqual(run_git(parent_repo, "rev-parse", "HEAD"), parent_sha)
 
+    def test_update_script_ignores_generated_pycache_but_preserves_other_ignored_user_files(self) -> None:
+        """Scenario 13: Python bytecode cache inside the skill clone must not block updates, while user ignored files stay protected."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            upstream, clone = _setup_skill_clone_and_upstream(tmp)
+
+            update_src = (clone / "scripts" / "update.py").read_text(encoding="utf-8")
+            commit_files(
+                upstream,
+                {
+                    ".gitignore": "__pycache__/\n*.py[cod]\n*.local\n",
+                    "scripts/update.py": update_src,
+                },
+                "Add gitignore",
+            )
+            run_git(clone, "pull", "--ff-only")
+            _run_updater(clone, "--enable")
+
+            # Simulate bytecode created by running `python3 -m xreview.cli ...` without -B
+            pycache = clone / "xreview" / "__pycache__"
+            pycache.mkdir(parents=True, exist_ok=True)
+            (pycache / "cli.cpython-312.pyc").write_bytes(b"\x00\x01bytecode")
+
+            sha_v2 = commit_files(upstream, {"SKILL.md": "# Cross-Review v2\n"}, "v2")
+            res_with_pycache = _run_updater(clone, "--force")
+            self.assertEqual(res_with_pycache["status"], "updated")
+            self.assertEqual(res_with_pycache["new"], sha_v2)
+
+            # Now create a user-owned ignored file (`notes.local`) -> must skip update and preserve file!
+            (clone / "notes.local").write_text("my local config", encoding="utf-8")
+            commit_files(upstream, {"SKILL.md": "# Cross-Review v3\n"}, "v3")
+            res_with_user_ignored = _run_updater(clone, "--force")
+            self.assertEqual(res_with_user_ignored["status"], "skipped")
+            self.assertEqual((clone / "notes.local").read_text(encoding="utf-8"), "my local config")
+            self.assertEqual((clone / "SKILL.md").read_text(encoding="utf-8"), "# Cross-Review v2\n")
+
     def test_cli_configure_and_show_config_persist_server_url_without_exposing_token(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
             cfg_dir = Path(tmp_str) / "xreview-cfg"

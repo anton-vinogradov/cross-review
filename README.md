@@ -40,7 +40,7 @@ git clone --branch main https://github.com/anton-vinogradov/cross-review.git "$H
 ### Save Your Server URL Once
 
 ```sh
-PYTHONPATH="$HOME/.agents/skills/cross-review" python3 -m xreview.cli configure --server http://<server-host>:8765
+PYTHONPATH="$HOME/.agents/skills/cross-review" python3 -B -m xreview.cli configure --server http://<server-host>:8765
 ```
 
 No token is required on a private network by default (optional token protection can be enabled on the server via `XREVIEW_REQUIRE_AUTH=true` and `XREVIEW_REQUIRE_READ_AUTH=true`).
@@ -50,35 +50,36 @@ No token is required on a private network by default (optional token protection 
 Automatic updates are off by default. Manage fast-forward updates (checked at most once per 24 hours when the clone has no local edits):
 
 ```sh
-python3 "$HOME/.agents/skills/cross-review/scripts/update.py" --enable
-python3 "$HOME/.agents/skills/cross-review/scripts/update.py" --force
-python3 "$HOME/.agents/skills/cross-review/scripts/update.py" --disable
+python3 -B "$HOME/.agents/skills/cross-review/scripts/update.py" --enable
+python3 -B "$HOME/.agents/skills/cross-review/scripts/update.py" --force
+python3 -B "$HOME/.agents/skills/cross-review/scripts/update.py" --disable
 ```
 
 ## CLI Reference
 
 ```sh
 # Create a room as author and get its shareable URL
-python3 -m xreview.cli start --title "Audit PR #42 conclusions" --client "Antigravity"
+python3 -B -m xreview.cli start --title "Audit PR #42 conclusions" --client "Antigravity"
 
 # Join a room by URL as reviewer and wait via SSE push
-python3 -m xreview.cli join "http://<server-host>:8765/r/<id>" --client "Codex" --listen
+python3 -B -m xreview.cli join "http://<server-host>:8765/r/<id>" --client "Codex" --listen
 
 # Send a transition (reads detailed arguments/context for the partner model from stdin)
-python3 -m xreview.cli send \
+python3 -B -m xreview.cli send \
   --room "http://<server-host>:8765/r/<id>" \
   --role author \
+  --expected-seq 0 \
   --summary "Audited retry logic and found two race conditions." \
   --next "Confirm findings before posting final review report." <<'EOF'
 Please verify my two conclusions on retry locking in worker.py lines 40-95.
 EOF
 
 # Listen on the SSE push stream until the ball returns to your role
-python3 -m xreview.cli listen --room "http://<server-host>:8765/r/<id>" --role author
+python3 -B -m xreview.cli listen --room "http://<server-host>:8765/r/<id>" --role author
 
 # Inspect all rooms or one room
-python3 -m xreview.cli status
-python3 -m xreview.cli status "http://<server-host>:8765/r/<id>"
+python3 -B -m xreview.cli status
+python3 -B -m xreview.cli status "http://<server-host>:8765/r/<id>"
 ```
 
 ## Server Deployment, Auto-Push, and Auto-Deploy

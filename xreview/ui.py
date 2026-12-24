@@ -8,7 +8,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="xreview-hint" content="Cross-Review room. Connect as reviewer with the cross-review skill: python3 -m xreview.cli join <room-url> --client <your-name> --listen" />
+  <meta name="xreview-hint" content="Cross-Review room. Connect as reviewer with the cross-review skill: python3 -B -m xreview.cli join <room-url> --client <your-name> --listen" />
   <title>Cross-Review — Чаты и переходы</title>
   <style>
     * { box-sizing: border-box; }
@@ -198,6 +198,15 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       border-radius: 14px;
       padding: 22px;
       color: #9fb0c7;
+    }
+    .history-warn {
+      background: #261619;
+      border: 1px solid #6e2c35;
+      color: #ffb3ad;
+      border-radius: 10px;
+      padding: 10px 14px;
+      font-size: 12.5px;
+      margin-bottom: 14px;
     }
     .auth-card {
       max-width: 500px;
@@ -545,6 +554,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     let rooms = [];
     let activeRoomDetail = null;
     let activeRoomMissing = false;
+    let historyLoadError = "";
+    let detailReqCounter = 0;
     let needsLogin = false;
     let eventSource = null;
     const openDetailsKeys = new Set();
@@ -554,29 +565,29 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       return m ? m[1] : null;
     }
 
+    function applyRouteChange(roomId) {
+      detailReqCounter += 1;
+      activeRoomMissing = false;
+      historyLoadError = "";
+      if (!roomId || !activeRoomDetail || activeRoomDetail.room_id !== roomId) {
+        activeRoomDetail = null;
+      }
+      render();
+      if (roomId) {
+        loadRoomDetail(roomId);
+      }
+    }
+
     function navigateTo(roomId) {
       const targetPath = roomId ? ("/r/" + encodeURIComponent(roomId)) : "/";
       if (window.location.pathname !== targetPath) {
         window.history.pushState(null, "", targetPath);
       }
-      activeRoomMissing = false;
-      if (roomId) {
-        loadRoomDetail(roomId);
-      } else {
-        activeRoomDetail = null;
-        render();
-      }
+      applyRouteChange(roomId);
     }
 
     window.addEventListener("popstate", () => {
-      const rid = currentRouteRoomId();
-      activeRoomMissing = false;
-      if (rid) {
-        loadRoomDetail(rid);
-      } else {
-        activeRoomDetail = null;
-        render();
-      }
+      applyRouteChange(currentRouteRoomId());
     });
 
     function formatClock(tsSec) {
@@ -617,6 +628,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       onDone();
     }
 
+    function isReviewerApprovedDone(room) {
+      const t = room && room.latest_turn;
+      return Boolean(room && room.ball === "done" && t && t.actor === "reviewer" && t.action === "done");
+    }
+
     function describeBall(room) {
       const dev = room.developer_client || "Автор";
       const rev = room.reviewer_client || "Ревьюер";
@@ -627,7 +643,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           chip: who,
           badge: room.reviewer_client ? ("Мяч у " + rev + " · делает ревью") : "Ждёт подключения ревьюера по ссылке",
           hint: room.reviewer_client
-            ? (dev + " передал этап на проверку; сейчас ход за " + rev + ".")
+            ? (dev + " передал шаг на проверку; сейчас ход за " + rev + ".")
             : "Передай ссылку этой страницы во второй чат — он подключится ревьюером."
         };
       }
@@ -648,11 +664,19 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         };
       }
       if (room.ball === "done") {
+        if (isReviewerApprovedDone(room)) {
+          return {
+            tone: "tone-done",
+            chip: "Завершено",
+            badge: "Завершено · замечаний нет",
+            hint: "Ревьюер подтвердил завершение проверки."
+          };
+        }
         return {
-          tone: "tone-done",
-          chip: "Завершено",
-          badge: "Завершено · замечаний нет",
-          hint: "Ревью закрыто."
+          tone: "tone-op",
+          chip: "Закрыто автором",
+          badge: "Закрыто автором без подтверждения ревьюера",
+          hint: "Автор закрыл комнату самостоятельно без итогового подтверждения ревьюера."
         };
       }
       return {
@@ -668,7 +692,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       if (!t) {
         return {
           leftLabel: "Старт комнаты",
-          leftText: "Комната создана. Передай ссылку этого чата второй модели — когда разработчик отправит первый этап, ревью пойдёт автоматически.",
+          leftText: "Комната создана. Передай ссылку этого чата второй модели — когда автор отправит первый шаг, ревью пойдёт автоматически.",
           rightLabel: "",
           rightText: ""
         };
@@ -685,7 +709,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         return {
           leftLabel: "Что сделано (" + t.client_name + ")",
           leftText: t.summary_primary,
-          rightLabel: "Что осталось",
+          rightLabel: t.action === "done" ? "Статус закрытия" : "Что осталось",
           rightText: t.summary_next
         };
       }
@@ -711,13 +735,23 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         };
       }
       if (t.action === "done") {
+        if (t.actor === "reviewer") {
+          return {
+            cardClass: "turn-done",
+            pillClass: "role-done",
+            arrow: t.client_name + " → Завершение",
+            badge: "Ревью закрыто без замечаний",
+            leftLabel: "Что пересмотрено",
+            rightLabel: "Итог"
+          };
+        }
         return {
-          cardClass: "turn-done",
-          pillClass: "role-done",
-          arrow: t.client_name + " → Завершение",
-          badge: "Ревью закрыто",
-          leftLabel: t.actor === "reviewer" ? "Что пересмотрено" : "Что сделано",
-          rightLabel: "Итог"
+          cardClass: "turn-op",
+          pillClass: "role-op",
+          arrow: t.client_name + " → Закрытие автором",
+          badge: "Закрыто автором без подтверждения ревьюера",
+          leftLabel: "Что сделано",
+          rightLabel: "Статус закрытия"
         };
       }
       if (t.actor === "developer") {
@@ -750,13 +784,48 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
 
     function upsertRoomSummary(updated) {
+      if (!updated || !updated.room_id) return;
       const idx = rooms.findIndex((r) => r.room_id === updated.room_id);
       if (idx >= 0) {
-        rooms[idx] = Object.assign({}, rooms[idx], updated);
+        const prev = rooms[idx];
+        const prevSeq = Number(prev.event_seq || 0);
+        const nextSeq = Number(updated.event_seq || 0);
+        if (nextSeq < prevSeq) {
+          return;
+        }
+        const merged = Object.assign({}, prev, updated);
+        if (!updated.turns && prev.turns) {
+          merged.turns = prev.turns;
+        }
+        rooms[idx] = merged;
       } else {
         rooms.push(updated);
       }
       rooms = sortRooms(rooms);
+    }
+
+    function mergeRoomForDetailView(roomId) {
+      const sumRoom = rooms.find((r) => r.room_id === roomId) || null;
+      const detRoom = (activeRoomDetail && activeRoomDetail.room_id === roomId) ? activeRoomDetail : null;
+      if (!sumRoom && !detRoom) return null;
+      if (!sumRoom) return detRoom;
+      if (!detRoom) {
+        const fallbackTurns = sumRoom.turns
+          ? sumRoom.turns
+          : (sumRoom.latest_turn ? [sumRoom.latest_turn] : []);
+        return Object.assign({}, sumRoom, { turns: fallbackTurns });
+      }
+
+      const sumSeq = Number(sumRoom.event_seq || 0);
+      const detSeq = Number(detRoom.event_seq || 0);
+      const fresher = sumSeq >= detSeq ? sumRoom : detRoom;
+      const baseTurns = (detRoom.turns || []).slice();
+      const latest = fresher.latest_turn;
+      if (latest && !baseTurns.some((t) => t.seq === latest.seq)) {
+        baseTurns.push(latest);
+        baseTurns.sort((a, b) => a.seq - b.seq);
+      }
+      return Object.assign({}, detRoom, fresher, { turns: baseTurns });
     }
 
     function makeSummaryGrid(leftLabel, leftText, rightLabel, rightText) {
@@ -894,7 +963,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       if (rooms.length === 0) {
         const empty = document.createElement("div");
         empty.className = "empty-card";
-        empty.textContent = "Чатов пока нет. Попроси модель в чате вести разработку через кросс-ревью — она создаст комнату и даст ссылку для второй модели.";
+        empty.textContent = "Чатов пока нет. Попроси модель вести задачу через кросс-ревью — она создаст комнату и даст ссылку для второй модели.";
         root.appendChild(empty);
         return;
       }
@@ -907,7 +976,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         const sum = describeOverviewSummary(room);
 
         const card = document.createElement("div");
-        card.className = "room-card" + (info.tone === "tone-op" ? " is-op" : "");
+        card.className = "room-card" + (info.tone === "tone-op" && room.ball !== "done" ? " is-op" : "");
         card.addEventListener("click", () => navigateTo(room.room_id));
 
         const top = document.createElement("div");
@@ -998,11 +1067,15 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         return;
       }
 
-      const room = (activeRoomDetail && activeRoomDetail.room_id === roomId)
-        ? activeRoomDetail
-        : rooms.find((r) => r.room_id === roomId);
-
+      const room = mergeRoomForDetailView(roomId);
       if (!room) {
+        if (historyLoadError) {
+          const errBox = document.createElement("div");
+          errBox.className = "history-warn";
+          errBox.textContent = "Не удалось загрузить комнату «" + roomId + "» (" + historyLoadError + ").";
+          root.appendChild(errBox);
+          return;
+        }
         const loading = document.createElement("div");
         loading.className = "empty-card";
         loading.textContent = "Загрузка переписки...";
@@ -1054,6 +1127,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       banner.append(bLeft, bRight);
       headerCard.append(h1, roles, banner);
       root.appendChild(headerCard);
+
+      if (historyLoadError) {
+        const warn = document.createElement("div");
+        warn.className = "history-warn";
+        warn.textContent = "Не удалось догрузить полную историю переходов (" + historyLoadError + "). Показана актуальная сводка из потока событий.";
+        root.appendChild(warn);
+      }
 
       const secHead = document.createElement("div");
       secHead.className = "section-head";
@@ -1151,24 +1231,58 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
 
     async function loadRoomDetail(roomId) {
+      const reqId = ++detailReqCounter;
       try {
         const resp = await fetch("/api/rooms/" + encodeURIComponent(roomId));
+        if (currentRouteRoomId() !== roomId || reqId !== detailReqCounter) {
+          return;
+        }
         if (resp.status === 401) {
           needsLogin = true;
           render();
           return;
         }
         if (resp.status === 404) {
-          activeRoomMissing = true;
+          if (!rooms.some((r) => r.room_id === roomId)) {
+            activeRoomMissing = true;
+          } else {
+            historyLoadError = "HTTP 404";
+          }
           render();
           return;
         }
-        if (!resp.ok) return;
+        if (!resp.ok) {
+          historyLoadError = "HTTP " + resp.status;
+          render();
+          return;
+        }
         const data = await resp.json();
-        activeRoomDetail = data.room;
-        upsertRoomSummary(data.room);
+        if (currentRouteRoomId() !== roomId || reqId !== detailReqCounter) {
+          return;
+        }
+        if (data && data.room) {
+          upsertRoomSummary(data.room);
+          const curSeq = activeRoomDetail && activeRoomDetail.room_id === roomId
+            ? Number(activeRoomDetail.event_seq || 0)
+            : 0;
+          const gotSeq = Number(data.room.event_seq || 0);
+          if (!activeRoomDetail || activeRoomDetail.room_id !== roomId || gotSeq >= curSeq) {
+            activeRoomDetail = data.room;
+          }
+          const latestKnown = rooms.find((r) => r.room_id === roomId);
+          if (!latestKnown || gotSeq >= Number(latestKnown.event_seq || 0)) {
+            historyLoadError = "";
+          }
+          activeRoomMissing = false;
+          render();
+        }
+      } catch (e) {
+        if (currentRouteRoomId() !== roomId || reqId !== detailReqCounter) {
+          return;
+        }
+        historyLoadError = "ошибка сети";
         render();
-      } catch (e) {}
+      }
     }
 
     function setSseIndicator(online) {
@@ -1198,7 +1312,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         setSseIndicator(true);
         try {
           const payload = JSON.parse(ev.data);
-          rooms = sortRooms(payload.rooms || []);
+          (payload.rooms || []).forEach((item) => upsertRoomSummary(item));
           render();
           const rid = currentRouteRoomId();
           if (rid) loadRoomDetail(rid);
@@ -1211,12 +1325,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           const payload = JSON.parse(ev.data);
           if (payload.room) {
             upsertRoomSummary(payload.room);
+            render();
             const rid = currentRouteRoomId();
             if (rid && rid === payload.room.room_id) {
               loadRoomDetail(rid);
-              return;
             }
-            render();
           }
         } catch (e) {}
       });

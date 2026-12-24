@@ -33,6 +33,7 @@ chmod 0640 "$ETC_DIR/admin.token"
 
 if [ ! -f "$ETC_DIR/env" ]; then
     cat > "$ETC_DIR/env" <<EOF
+XREVIEW_APP_ROOT=$APP_ROOT
 XREVIEW_DB=$DATA_DIR/xreview.db
 XREVIEW_HOST=$BIND_HOST
 XREVIEW_PORT=$BIND_PORT
@@ -43,6 +44,10 @@ XREVIEW_GITHUB_REPO=$GITHUB_REPO
 XREVIEW_GITHUB_BRANCH=$GITHUB_BRANCH
 XREVIEW_HEALTH_URL=http://127.0.0.1:$BIND_PORT/api/health
 EOF
+elif grep -q '^XREVIEW_APP_ROOT=' "$ETC_DIR/env"; then
+    sed -i "s|^XREVIEW_APP_ROOT=.*|XREVIEW_APP_ROOT=$APP_ROOT|" "$ETC_DIR/env"
+else
+    printf 'XREVIEW_APP_ROOT=%s\n' "$APP_ROOT" >> "$ETC_DIR/env"
 fi
 chown root:xreview "$ETC_DIR/env"
 chmod 0640 "$ETC_DIR/env"
@@ -83,7 +88,7 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 EnvironmentFile=$ETC_DIR/env
-ExecStart=/usr/bin/python3 $APP_ROOT/bin/github_auto_deploy.py
+ExecStart=/usr/bin/python3 $APP_ROOT/bin/github_auto_deploy.py --app-root $APP_ROOT
 TimeoutStartSec=5min
 EOF
 
@@ -106,5 +111,5 @@ deploy_flags=()
 if [ "$SKIP_CI_BOOTSTRAP" = "true" ]; then
     deploy_flags+=(--skip-ci-check)
 fi
-/usr/bin/python3 "$APP_ROOT/bin/github_auto_deploy.py" "${deploy_flags[@]}"
+/usr/bin/python3 "$APP_ROOT/bin/github_auto_deploy.py" --app-root "$APP_ROOT" "${deploy_flags[@]}"
 systemctl enable --now cross-review-deploy.timer

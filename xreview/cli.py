@@ -1,19 +1,21 @@
-"""CLI helper for creating Cross-Review chat rooms, joining by link, sending turns, and listening via SSE."""
+"""CLI helper for creating Cross-Review rooms, joining by link, sending turns safely, and listening via SSE."""
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 from typing import Any
 from urllib.parse import urlparse
 import uuid
 
-from .client import ReviewClient
-from .store import ROLE_CHOICES, normalize_role
+from .client import ListenTimeoutError, RemoteAPIError, ReviewClient
+from .store import ROLE_CHOICES, actionable_balls_for_role, normalize_role
 
 ROOM_URL_PATH_RE = re.compile(r"^/(?:r|api/rooms)/([A-Za-z0-9._-]{2,64})/?$")
 
@@ -21,6 +23,27 @@ ROOM_URL_PATH_RE = re.compile(r"^/(?:r|api/rooms)/([A-Za-z0-9._-]{2,64})/?$")
 def default_config_dir() -> Path:
     raw = os.environ.get("XREVIEW_CONFIG_DIR", "~/.config/xreview")
     return Path(raw).expanduser().resolve()
+
+
+def _resolve_state_dir(config_dir: Path | None = None) -> Path:
+    explicit = os.environ.get("XREVIEW_STATE_DIR", "").strip()
+    if explicit:
+        path = Path(explicit).expanduser().resolve()
+        path.mkdir(parents=True, exist_ok=True)
+        os.chmod(path, 0o700)
+        return path
+
+    candidate = (config_dir or default_config_dir()) / "state"
+    try:
+        candidate.mkdir(parents=True, exist_ok=True)
+        os.chmod(candidate, 0o700)
+        return candidate
+    except PermissionError:
+        uid = getattr(os, "getuid", lambda: 0)()
+        fallback = Path(tempfile.gettempdir()) / f"xreview-state-{uid}"
+        fallback.mkdir(parents=True, exist_ok=True)
+        os.chmod(fallback, 0o700)
+        return fallback
 
 
 def load_saved_server_url(config_dir: Path | None = None) -> str | None:
@@ -95,11 +118,99 @@ def load_auth_token(
 def _write_private_json(path: Path, payload: dict[str, Any]) -> None:
     resolved = path.resolve()
     resolved.parent.mkdir(parents=True, exist_ok=True)
-    resolved.write_text(
+    tmp_path = resolved.parent / f".{resolved.name}.tmp.{os.getpid()}"
+    tmp_path.write_text(
         json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
-    os.chmod(resolved, 0o600)
+    os.chmod(tmp_path, 0o600)
+    tmp_path.replace(resolved)
+
+
+def _read_private_json(path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _room_state_key(server_url: str, room_id: str, canonical_role: str) -> str:
+    raw = f"{server_url.rstrip('/')}|{room_id}|{canonical_role}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
+def record_observed_turn_seq(
+    server_url: str,
+    room_id: str,
+    canonical_role: str,
+    turn_count: int,
+    config_dir: Path | None = None,
+) -> None:
+    state_dir = _resolve_state_dir(config_dir)
+    key = _room_state_key(server_url, room_id, canonical_role)
+    _write_private_json(
+        state_dir / f"cursor-{key}.json",
+        {
+            "server": server_url.rstrip("/"),
+            "room_id": room_id,
+            "role": canonical_role,
+            "observed_turn_seq": int(turn_count),
+        },
+    )
+
+
+def load_observed_turn_seq(
+    server_url: str,
+    room_id: str,
+    canonical_role: str,
+    config_dir: Path | None = None,
+) -> int | None:
+    state_dir = _resolve_state_dir(config_dir)
+    key = _room_state_key(server_url, room_id, canonical_role)
+    data = _read_private_json(state_dir / f"cursor-{key}.json")
+    seq = data.get("observed_turn_seq")
+    return int(seq) if isinstance(seq, int) and not isinstance(seq, bool) and seq >= 0 else None
+
+
+def _intent_digest(intent: dict[str, Any]) -> str:
+    canonical = json.dumps(intent, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def acquire_durable_request_id(
+    slot_name: str,
+    intent: dict[str, Any],
+    explicit_request_id: str | None,
+    prefix: str,
+    config_dir: Path | None = None,
+) -> tuple[str, Path]:
+    """Persist request_id + payload digest BEFORE network I/O so interrupted retries reuse it."""
+    state_dir = _resolve_state_dir(config_dir)
+    slot_hash = hashlib.sha256(slot_name.encode("utf-8")).hexdigest()[:24]
+    journal_path = state_dir / f"pending-{slot_hash}.json"
+    digest = _intent_digest(intent)
+
+    if explicit_request_id:
+        return explicit_request_id, journal_path
+
+    existing = _read_private_json(journal_path)
+    if existing.get("intent_digest") == digest and isinstance(existing.get("request_id"), str):
+        return existing["request_id"], journal_path
+
+    req_id = f"{prefix}-{uuid.uuid4().hex}"
+    _write_private_json(
+        journal_path,
+        {"intent_digest": digest, "request_id": req_id, "intent": intent},
+    )
+    return req_id, journal_path
+
+
+def clear_durable_request_id(journal_path: Path) -> None:
+    try:
+        journal_path.unlink()
+    except OSError:
+        pass
 
 
 def _read_details(args: argparse.Namespace) -> str:
@@ -110,6 +221,19 @@ def _read_details(args: argparse.Namespace) -> str:
     if getattr(args, "read_stdin", False) or not sys.stdin.isatty():
         return sys.stdin.read()
     return ""
+
+
+def _print_listen_timeout(room_url: str, role: str, exc: ListenTimeoutError) -> int:
+    payload: dict[str, Any] = {
+        "event": "listen_timeout",
+        "role": role,
+        "room_url": room_url,
+    }
+    if exc.room is not None:
+        payload["ball"] = exc.room.get("ball")
+        payload["turn_count"] = exc.room.get("turn_count")
+    print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
+    return 2
 
 
 def cmd_configure(args: argparse.Namespace) -> int:
@@ -155,6 +279,7 @@ def cmd_start(args: argparse.Namespace) -> int:
     token = load_auth_token(args.token_file, cfg_dir)
     client = ReviewClient(base_url=server_url, token=token)
 
+    details_text = _read_details(args) if (args.summary or args.next) else ""
     initial_turn: dict[str, Any] | None = None
     if args.summary or args.next:
         if not (args.summary and args.next):
@@ -163,9 +288,27 @@ def cmd_start(args: argparse.Namespace) -> int:
             "action": args.action or "review",
             "summary_primary": args.summary,
             "summary_next": args.next,
-            "details": _read_details(args),
-            "request_id": args.request_id or f"init-{uuid.uuid4().hex}",
+            "details": details_text,
         }
+
+    intent = {
+        "op": "start",
+        "server": server_url,
+        "title": args.title,
+        "client": args.client,
+        "reviewer": args.reviewer or "",
+        "room_id": args.room_id,
+        "initial_turn": initial_turn,
+    }
+    req_id, journal_path = acquire_durable_request_id(
+        slot_name=f"start|{server_url}|{args.title}|{args.room_id or ''}",
+        intent=intent,
+        explicit_request_id=args.request_id,
+        prefix="start",
+        config_dir=cfg_dir,
+    )
+    if initial_turn is not None:
+        initial_turn["request_id"] = req_id
 
     room = client.create_room(
         title=args.title,
@@ -173,7 +316,11 @@ def cmd_start(args: argparse.Namespace) -> int:
         reviewer_client=args.reviewer or "",
         room_id=args.room_id,
         initial_turn=initial_turn,
+        request_id=req_id,
     )
+    clear_durable_request_id(journal_path)
+    record_observed_turn_seq(server_url, room["room_id"], "developer", room["turn_count"], cfg_dir)
+
     room_url = f"{server_url}/r/{room['room_id']}"
     print(
         json.dumps(
@@ -182,6 +329,7 @@ def cmd_start(args: argparse.Namespace) -> int:
                 "room_id": room["room_id"],
                 "room_url": room_url,
                 "ball": room["ball"],
+                "request_id": req_id,
                 "room": room,
             },
             ensure_ascii=False,
@@ -190,20 +338,33 @@ def cmd_start(args: argparse.Namespace) -> int:
         flush=True,
     )
 
-    if args.listen and room["ball"] == "reviewer":
+    if not args.listen:
+        return 0
+
+    actionable = actionable_balls_for_role("developer")
+    if room["ball"] in actionable:
+        return 0
+
+    try:
         ready_room = client.listen_for_ball(
             room["room_id"],
             role="developer",
             overall_timeout_sec=args.timeout,
         )
-        print(
-            json.dumps(
-                {"event": "ball_ready", "room_url": room_url, "room": ready_room},
-                ensure_ascii=False,
-                indent=2,
-            ),
-            flush=True,
-        )
+    except ListenTimeoutError as exc:
+        return _print_listen_timeout(room_url, "author", exc)
+
+    record_observed_turn_seq(
+        server_url, room["room_id"], "developer", ready_room["turn_count"], cfg_dir
+    )
+    print(
+        json.dumps(
+            {"event": "ball_ready", "room_url": room_url, "room": ready_room},
+            ensure_ascii=False,
+            indent=2,
+        ),
+        flush=True,
+    )
     return 0
 
 
@@ -218,9 +379,11 @@ def cmd_join(args: argparse.Namespace) -> int:
     room = joined["room"]
     role = joined["role"]
     room_url = f"{server_url}/r/{room_id}"
-    actionable = {role, "done", "operator_dev", "operator_rev"}
+    actionable = actionable_balls_for_role(canonical_role)
 
     if not args.listen or room["ball"] in actionable:
+        if room["ball"] in actionable:
+            record_observed_turn_seq(server_url, room_id, canonical_role, room["turn_count"], cfg_dir)
         print(
             json.dumps(
                 {
@@ -251,10 +414,17 @@ def cmd_join(args: argparse.Namespace) -> int:
         ),
         flush=True,
     )
-    ready_room = client.listen_for_ball(
-        room_id,
-        role=role,
-        overall_timeout_sec=args.timeout,
+    try:
+        ready_room = client.listen_for_ball(
+            room_id,
+            role=canonical_role,
+            overall_timeout_sec=args.timeout,
+        )
+    except ListenTimeoutError as exc:
+        return _print_listen_timeout(room_url, args.role, exc)
+
+    record_observed_turn_seq(
+        server_url, room_id, canonical_role, ready_room["turn_count"], cfg_dir
     )
     print(
         json.dumps(
@@ -275,22 +445,61 @@ def cmd_send(args: argparse.Namespace) -> int:
 
     canonical_role = normalize_role(args.role, "role")
     details = _read_details(args)
-    req_id = args.request_id or f"cli-{uuid.uuid4().hex}"
-    res = client.send_turn(
-        room_id=room_id,
-        actor=canonical_role,
-        summary_primary=args.summary,
-        summary_next=args.next,
-        details=details,
-        action=args.action,
-        client_name=args.client,
-        request_id=req_id,
+
+    expected_seq = args.expected_seq
+    if expected_seq is None:
+        expected_seq = load_observed_turn_seq(server_url, room_id, canonical_role, cfg_dir)
+    if expected_seq is None:
+        raise ValueError(
+            "expected turn sequence is unknown; read the room first via `join`, `listen`, or `status <room>`, "
+            "or pass `--expected-seq <turn_count>` explicitly"
+        )
+
+    intent = {
+        "op": "send",
+        "server": server_url,
+        "room_id": room_id,
+        "role": canonical_role,
+        "expected_turn_seq": expected_seq,
+        "action": args.action or ("review" if canonical_role == "developer" else "return"),
+        "summary": args.summary,
+        "next": args.next,
+        "details": details,
+    }
+    req_id, journal_path = acquire_durable_request_id(
+        slot_name=f"send|{server_url}|{room_id}|{canonical_role}",
+        intent=intent,
+        explicit_request_id=args.request_id,
+        prefix="cli",
+        config_dir=cfg_dir,
     )
+
+    try:
+        res = client.send_turn(
+            room_id=room_id,
+            actor=canonical_role,
+            expected_turn_seq=expected_seq,
+            summary_primary=args.summary,
+            summary_next=args.next,
+            details=details,
+            action=args.action,
+            client_name=args.client,
+            request_id=req_id,
+        )
+    except RemoteAPIError as exc:
+        if 400 <= exc.status < 500:
+            clear_durable_request_id(journal_path)
+        raise
+
+    clear_durable_request_id(journal_path)
     room = res["room"]
     turn = res["turn"]
+    replayed = bool(res.get("replayed", False))
     room_url = f"{server_url}/r/{room_id}"
+    actionable = actionable_balls_for_role(canonical_role)
+    if room["ball"] in actionable:
+        record_observed_turn_seq(server_url, room_id, canonical_role, room["turn_count"], cfg_dir)
 
-    # Confirm turn durability BEFORE entering optional SSE wait.
     print(
         json.dumps(
             {
@@ -300,6 +509,7 @@ def cmd_send(args: argparse.Namespace) -> int:
                 "seq": turn["seq"],
                 "action": turn["action"],
                 "ball": room["ball"],
+                "replayed": replayed,
                 "request_id": req_id,
             },
             ensure_ascii=False,
@@ -307,14 +517,36 @@ def cmd_send(args: argparse.Namespace) -> int:
         flush=True,
     )
 
-    actionable_or_paused = {canonical_role, "done", "operator_dev", "operator_rev"}
-    if not args.listen or room["ball"] in actionable_or_paused:
+    if not args.listen:
         return 0
 
-    ready_room = client.listen_for_ball(
-        room_id,
-        role=canonical_role,
-        overall_timeout_sec=args.timeout,
+    # If this send paused for own operator or closed the room, do not wait for partner.
+    if turn["action"] in ("ask_operator", "done") and not replayed:
+        return 0
+
+    # On an idempotent replay where the partner already replied (or closed), emit ball_ready immediately!
+    if room["ball"] in actionable:
+        print(
+            json.dumps(
+                {"event": "ball_ready", "room_url": room_url, "room": room},
+                ensure_ascii=False,
+                indent=2,
+            ),
+            flush=True,
+        )
+        return 0
+
+    try:
+        ready_room = client.listen_for_ball(
+            room_id,
+            role=canonical_role,
+            overall_timeout_sec=args.timeout,
+        )
+    except ListenTimeoutError as exc:
+        return _print_listen_timeout(room_url, args.role, exc)
+
+    record_observed_turn_seq(
+        server_url, room_id, canonical_role, ready_room["turn_count"], cfg_dir
     )
     print(
         json.dumps(
@@ -333,11 +565,19 @@ def cmd_listen(args: argparse.Namespace) -> int:
     token = load_auth_token(args.token_file, cfg_dir)
     client = ReviewClient(base_url=server_url, token=token)
     room_url = f"{server_url}/r/{room_id}"
+    canonical_role = normalize_role(args.role, "role")
 
-    ready_room = client.listen_for_ball(
-        room_id,
-        role=args.role,
-        overall_timeout_sec=args.timeout,
+    try:
+        ready_room = client.listen_for_ball(
+            room_id,
+            role=canonical_role,
+            overall_timeout_sec=args.timeout,
+        )
+    except ListenTimeoutError as exc:
+        return _print_listen_timeout(room_url, args.role, exc)
+
+    record_observed_turn_seq(
+        server_url, room_id, canonical_role, ready_room["turn_count"], cfg_dir
     )
     print(
         json.dumps(
@@ -359,6 +599,11 @@ def cmd_status(args: argparse.Namespace) -> int:
         server_url, room_id = parse_room_target(target, args.server, cfg_dir)
         client = ReviewClient(base_url=server_url, token=token)
         room = client.get_room(room_id)
+        for candidate_role in ("developer", "reviewer"):
+            if room["ball"] in actionable_balls_for_role(candidate_role):
+                record_observed_turn_seq(
+                    server_url, room_id, candidate_role, room["turn_count"], cfg_dir
+                )
         print(
             json.dumps(
                 {"room_url": f"{server_url}/r/{room_id}", "room": room},
@@ -414,6 +659,7 @@ def main(argv: list[str] | None = None) -> int:
     p_send = sub.add_parser("send", parents=[common])
     p_send.add_argument("--room", required=True, help="Room URL or room_id")
     p_send.add_argument("--role", required=True, choices=ROLE_CHOICES)
+    p_send.add_argument("--expected-seq", type=int, default=None, help="Turn count this reply answers")
     p_send.add_argument("--summary", required=True, help="1-line human summary: what was done or reviewed")
     p_send.add_argument("--next", required=True, help="1-line human summary: what remains or next review point")
     p_send.add_argument("--action", choices=["review", "return", "ask_operator", "done"], default=None)

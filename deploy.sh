@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run tests locally, push main to GitHub, wait for CI, trigger deploy on the server, and verify health.
+# Run tests locally on clean main, push verified SHA to GitHub, wait for CI, deploy on server, and verify health.
 # Host name is read from XREVIEW_SSH_HOST or local `git config --get xreview.deployHost` (never committed).
 set -euo pipefail
 
@@ -18,18 +18,36 @@ for arg in "$@"; do
     esac
 done
 
-changes="$(git -C "$HERE" status --porcelain=v1 --untracked-files=all)"
-if [ -n "$changes" ]; then
-    printf 'ERROR: working tree is not clean:\n%s\n' "$changes" >&2
+require_clean_main() {
+    local branch
+    branch="$(git -C "$HERE" symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+    if [ "$branch" != "main" ]; then
+        echo "ERROR: deploy.sh requires checked-out branch 'main' (current: ${branch:-detached HEAD})." >&2
+        exit 1
+    fi
+    local changes
+    changes="$(git -C "$HERE" status --porcelain=v1 --untracked-files=all)"
+    if [ -n "$changes" ]; then
+        printf 'ERROR: working tree is not clean:\n%s\n' "$changes" >&2
+        exit 1
+    fi
+}
+
+require_clean_main
+HEAD_SHA="$(git -C "$HERE" rev-parse --verify HEAD)"
+
+echo ">> running local test suite on $HEAD_SHA ..."
+PYTHONPYCACHEPREFIX=/tmp/xreview-pycache python3 -B -m unittest discover -s "$HERE/tests" -t "$HERE" -q
+
+require_clean_main
+AFTER_TEST_SHA="$(git -C "$HERE" rev-parse --verify HEAD)"
+if [ "$AFTER_TEST_SHA" != "$HEAD_SHA" ]; then
+    echo "ERROR: HEAD changed during test execution ($HEAD_SHA -> $AFTER_TEST_SHA)." >&2
     exit 1
 fi
 
-echo ">> running local test suite ..."
-PYTHONPYCACHEPREFIX=/tmp/xreview-pycache python3 -m unittest discover -s "$HERE/tests" -t "$HERE" -q
-
-HEAD_SHA="$(git -C "$HERE" rev-parse HEAD)"
-echo ">> pushing $HEAD_SHA to origin/main ..."
-git -C "$HERE" push origin HEAD:main
+echo ">> pushing verified $HEAD_SHA to origin/main ..."
+git -C "$HERE" push origin "${HEAD_SHA}:refs/heads/main"
 
 if [ "$skip_ci" = true ]; then
     echo ">> triggering immediate deploy (--skip-ci) on $SSH_HOST ..."

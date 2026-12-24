@@ -348,14 +348,11 @@ class ReviewHTTPApp:
 
         initial_room: dict[str, Any] | None = None
         initial_rooms: list[dict[str, Any]] | None = None
-        seq_floor = self.store.current_event_seq()
 
         if room_id is not None:
-            initial_room = self.store.get_room(room_id)
-            snapshot_seq = max(seq_floor, int(initial_room["event_seq"]))
+            snapshot_seq, initial_room = self.store.get_room_snapshot(room_id)
         else:
-            initial_rooms = self.store.list_rooms()
-            snapshot_seq = max([seq_floor] + [int(r["event_seq"]) for r in initial_rooms])
+            snapshot_seq, initial_rooms = self.store.list_rooms_snapshot()
 
         raw_after = _get_header(headers, "Last-Event-ID")
         if raw_after is None and "after_seq" in query:

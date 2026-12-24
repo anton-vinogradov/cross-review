@@ -1,7 +1,8 @@
-"""SQLite persistence and event stream notification store for cross-review rooms."""
+"""SQLite persistence, consistent snapshots, and SSE notification store for Cross-Review rooms."""
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import hmac
 import json
@@ -12,7 +13,7 @@ import secrets
 import sqlite3
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 import uuid
 
 LOGGER = logging.getLogger("xreview.store")
@@ -22,14 +23,6 @@ ROOM_ID_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"
 ROLES = frozenset({"developer", "reviewer"})
 ROLE_CHOICES = ("author", "developer", "reviewer")
 DEVELOPER_ACTIONS = frozenset({"review", "ask_operator", "done"})
-
-
-def normalize_role(value: Any, field_name: str = "role") -> str:
-    if value == "author" or value == "developer":
-        return "developer"
-    if value == "reviewer":
-        return "reviewer"
-    raise ValidationError(f"{field_name} must be 'author' ('developer') or 'reviewer'")
 REVIEWER_ACTIONS = frozenset({"return", "ask_operator", "done"})
 BALL_STATES = frozenset({"developer", "reviewer", "operator_dev", "operator_rev", "done"})
 
@@ -52,12 +45,32 @@ class NotFoundError(Exception):
 
 
 class ConflictError(Exception):
-    """Raised on turn ownership, closed room, or idempotency conflicts (HTTP 409)."""
+    """Raised on turn sequence, turn ownership, closed room, or idempotency conflicts (HTTP 409)."""
 
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
+
+
+def normalize_role(value: Any, field_name: str = "role") -> str:
+    if value == "author" or value == "developer":
+        return "developer"
+    if value == "reviewer":
+        return "reviewer"
+    raise ValidationError(f"{field_name} must be 'author' ('developer') or 'reviewer'")
+
+
+def own_pause_ball(canonical_role: str) -> str:
+    return "operator_dev" if canonical_role == "developer" else "operator_rev"
+
+
+def actionable_balls_for_role(canonical_role: str) -> frozenset[str]:
+    return frozenset({canonical_role, own_pause_ball(canonical_role), "done"})
+
+
+def _is_strict_non_negative_int(value: Any) -> bool:
+    return not isinstance(value, bool) and isinstance(value, int) and value >= 0
 
 
 def _hash_token(token: str) -> str:
@@ -86,14 +99,23 @@ def _clean_optional_text(value: Any, field_name: str, max_chars: int) -> str:
     return trimmed
 
 
-def _clean_request_id(value: Any) -> str:
+def _clean_optional_request_id(value: Any) -> str | None:
     if value is None:
-        return f"req-{uuid.uuid4().hex}"
+        return None
     if not isinstance(value, str):
         raise ValidationError("request_id must be a string")
     cleaned = value.strip()
-    if not cleaned or len(cleaned) > 128:
+    if not cleaned:
+        return None
+    if len(cleaned) > 128:
         raise ValidationError("request_id must be 1..128 characters")
+    return cleaned
+
+
+def _clean_request_id(value: Any) -> str:
+    cleaned = _clean_optional_request_id(value)
+    if cleaned is None:
+        return f"req-{uuid.uuid4().hex}"
     return cleaned
 
 
@@ -103,7 +125,7 @@ def _payload_digest(payload: dict[str, Any]) -> str:
 
 
 class ReviewStore:
-    """Thread-safe SQLite store for cross-review chat rooms, transitions, and SSE events."""
+    """Thread-safe SQLite store for cross-review rooms, transitions, and historical SSE events."""
 
     def __init__(
         self,
@@ -113,6 +135,7 @@ class ReviewStore:
     ) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._wal_path = Path(str(self.db_path) + "-wal")
         self._clock = clock
         self.admin_token = admin_token or secrets.token_hex(24)
         self._admin_token_hash = _hash_token(self.admin_token)
@@ -124,6 +147,7 @@ class ReviewStore:
         self._browser_read_token_hash = _hash_token(self.browser_read_token)
         self._lock = threading.RLock()
         self._cond = threading.Condition(self._lock)
+        self._write_gen = 0
         self._closed = False
         self._init_schema()
 
@@ -135,6 +159,27 @@ class ReviewStore:
     def notify_all(self) -> None:
         with self._cond:
             self._cond.notify_all()
+
+    def _bump_write_gen_and_notify(self) -> None:
+        with self._cond:
+            self._write_gen += 1
+            self._cond.notify_all()
+
+    def _db_file_signature(self) -> tuple[int, int, int, int]:
+        """Fast stat-only signature to spot writes made by other OS processes without SQL polling."""
+        db_mtime, db_size = 0, 0
+        wal_mtime, wal_size = 0, 0
+        try:
+            st = self.db_path.stat()
+            db_mtime, db_size = st.st_mtime_ns, st.st_size
+        except OSError:
+            pass
+        try:
+            wst = self._wal_path.stat()
+            wal_mtime, wal_size = wst.st_mtime_ns, wst.st_size
+        except OSError:
+            pass
+        return (db_mtime, db_size, wal_mtime, wal_size)
 
     def verify_token(self, token: str | None) -> None:
         if not token or not secrets.compare_digest(_hash_token(token), self._admin_token_hash):
@@ -157,6 +202,21 @@ class ReviewStore:
         conn.execute("PRAGMA foreign_keys = ON")
         return conn
 
+    @contextmanager
+    def _read_tx(self) -> Iterator[sqlite3.Connection]:
+        """Pin a single MVCC read snapshot across multiple SELECT statements in WAL mode."""
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN")
+            yield conn
+            conn.execute("COMMIT")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
     def _init_schema(self) -> None:
         conn = self._connect()
         try:
@@ -170,6 +230,8 @@ class ReviewStore:
                     ball TEXT NOT NULL,
                     turn_count INTEGER NOT NULL DEFAULT 0,
                     event_seq INTEGER NOT NULL DEFAULT 0,
+                    create_request_id TEXT,
+                    create_payload_hash TEXT,
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL,
                     ball_updated_at REAL NOT NULL
@@ -200,6 +262,8 @@ class ReviewStore:
                     event_seq INTEGER PRIMARY KEY AUTOINCREMENT,
                     room_id TEXT NOT NULL REFERENCES rooms(room_id),
                     event_type TEXT NOT NULL,
+                    turn_seq INTEGER,
+                    snapshot_json TEXT,
                     created_at REAL NOT NULL
                 );
 
@@ -207,6 +271,31 @@ class ReviewStore:
                     ON room_events(room_id, event_seq);
                 """
             )
+
+            room_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(rooms)").fetchall()
+            }
+            if "create_request_id" not in room_cols:
+                conn.execute("ALTER TABLE rooms ADD COLUMN create_request_id TEXT")
+            if "create_payload_hash" not in room_cols:
+                conn.execute("ALTER TABLE rooms ADD COLUMN create_payload_hash TEXT")
+            conn.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_rooms_create_request_id
+                    ON rooms(create_request_id)
+                    WHERE create_request_id IS NOT NULL
+                """
+            )
+
+            event_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(room_events)").fetchall()
+            }
+            if "turn_seq" not in event_cols:
+                conn.execute("ALTER TABLE room_events ADD COLUMN turn_seq INTEGER")
+            if "snapshot_json" not in event_cols:
+                conn.execute("ALTER TABLE room_events ADD COLUMN snapshot_json TEXT")
         finally:
             conn.close()
 
@@ -216,15 +305,28 @@ class ReviewStore:
         room_id: str,
         event_type: str,
         now: float,
+        turn_seq: int | None = None,
     ) -> int:
         cur = conn.execute(
-            "INSERT INTO room_events (room_id, event_type, created_at) VALUES (?, ?, ?)",
-            (room_id, event_type, now),
+            """
+            INSERT INTO room_events (room_id, event_type, turn_seq, snapshot_json, created_at)
+            VALUES (?, ?, ?, NULL, ?)
+            """,
+            (room_id, event_type, turn_seq, now),
         )
         event_seq = int(cur.lastrowid)
         conn.execute(
             "UPDATE rooms SET event_seq = ?, updated_at = ? WHERE room_id = ?",
             (event_seq, now, room_id),
+        )
+        room_row = conn.execute(
+            "SELECT * FROM rooms WHERE room_id = ?", (room_id,)
+        ).fetchone()
+        assert room_row is not None
+        overview_snapshot = self._build_room_view(conn, room_row, include_turns=False)
+        conn.execute(
+            "UPDATE room_events SET snapshot_json = ? WHERE event_seq = ?",
+            (json.dumps(overview_snapshot, ensure_ascii=False, separators=(",", ":")), event_seq),
         )
         return event_seq
 
@@ -263,9 +365,10 @@ class ReviewStore:
         include_turns: bool,
     ) -> dict[str, Any]:
         room_id = room_row["room_id"]
+        bound_turn_count = int(room_row["turn_count"])
         latest_row = conn.execute(
-            "SELECT * FROM turns WHERE room_id = ? ORDER BY seq DESC LIMIT 1",
-            (room_id,),
+            "SELECT * FROM turns WHERE room_id = ? AND seq <= ? ORDER BY seq DESC LIMIT 1",
+            (room_id, bound_turn_count),
         ).fetchone()
         latest_turn = (
             self._turn_row_to_dict(latest_row, include_details=include_turns)
@@ -278,7 +381,7 @@ class ReviewStore:
             "developer_client": room_row["developer_client"],
             "reviewer_client": room_row["reviewer_client"],
             "ball": room_row["ball"],
-            "turn_count": int(room_row["turn_count"]),
+            "turn_count": bound_turn_count,
             "event_seq": int(room_row["event_seq"]),
             "created_at": float(room_row["created_at"]),
             "updated_at": float(room_row["updated_at"]),
@@ -287,13 +390,33 @@ class ReviewStore:
         }
         if include_turns:
             turn_rows = conn.execute(
-                "SELECT * FROM turns WHERE room_id = ? ORDER BY seq ASC",
-                (room_id,),
+                "SELECT * FROM turns WHERE room_id = ? AND seq <= ? ORDER BY seq ASC",
+                (room_id, bound_turn_count),
             ).fetchall()
             view["turns"] = [
                 self._turn_row_to_dict(r, include_details=True) for r in turn_rows
             ]
         return view
+
+    def _hydrate_historical_snapshot(
+        self,
+        conn: sqlite3.Connection,
+        snapshot: dict[str, Any],
+        include_turns: bool,
+    ) -> dict[str, Any]:
+        if not include_turns:
+            return snapshot
+        room_id = snapshot["room_id"]
+        historical_turn_count = int(snapshot.get("turn_count", 0))
+        turn_rows = conn.execute(
+            "SELECT * FROM turns WHERE room_id = ? AND seq <= ? ORDER BY seq ASC",
+            (room_id, historical_turn_count),
+        ).fetchall()
+        turns_full = [self._turn_row_to_dict(r, include_details=True) for r in turn_rows]
+        hydrated = dict(snapshot)
+        hydrated["turns"] = turns_full
+        hydrated["latest_turn"] = turns_full[-1] if turns_full else None
+        return hydrated
 
     def create_room(
         self,
@@ -305,7 +428,7 @@ class ReviewStore:
             self.verify_token(token)
         title = _clean_required_line(payload.get("title"), "title", MAX_TITLE_CHARS)
         developer_client = _clean_required_line(
-            payload.get("developer_client") or "Developer",
+            payload.get("developer_client") or "Author",
             "developer_client",
             MAX_CLIENT_CHARS,
         )
@@ -320,11 +443,10 @@ class ReviewStore:
         explicit_id = payload.get("room_id")
         if explicit_id is not None:
             if not isinstance(explicit_id, str) or not ROOM_ID_RE.match(explicit_id.strip()):
-                raise ValidationError(
-                    "room_id must match [A-Za-z0-9._-]{2,64}"
-                )
+                raise ValidationError("room_id must match [A-Za-z0-9._-]{2,64}")
             explicit_id = explicit_id.strip()
 
+        create_req_id = _clean_optional_request_id(payload.get("request_id"))
         initial_turn = payload.get("initial_turn")
         parsed_initial: tuple[str, str, str, str, str] | None = None
         if initial_turn is not None:
@@ -333,7 +455,7 @@ class ReviewStore:
             action = str(initial_turn.get("action") or "review").strip()
             if action not in DEVELOPER_ACTIONS:
                 raise ValidationError(
-                    f"developer action must be one of {sorted(DEVELOPER_ACTIONS)}"
+                    f"author action must be one of {sorted(DEVELOPER_ACTIONS)}"
                 )
             s_primary = _clean_required_line(
                 initial_turn.get("summary_primary"),
@@ -350,14 +472,58 @@ class ReviewStore:
                 "details",
                 MAX_DETAILS_CHARS,
             )
-            req_id = _clean_request_id(initial_turn.get("request_id"))
-            parsed_initial = (action, s_primary, s_next, details, req_id)
+            init_req_id = _clean_optional_request_id(initial_turn.get("request_id"))
+            if create_req_id is None and init_req_id is not None:
+                create_req_id = init_req_id
+            parsed_initial = (
+                action,
+                s_primary,
+                s_next,
+                details,
+                init_req_id or create_req_id or f"init-{uuid.uuid4().hex}",
+            )
+
+        create_hash = _payload_digest(
+            {
+                "room_id": explicit_id,
+                "title": title,
+                "developer_client": developer_client,
+                "reviewer_client": reviewer_client,
+                "initial_turn": (
+                    {
+                        "action": parsed_initial[0],
+                        "summary_primary": parsed_initial[1],
+                        "summary_next": parsed_initial[2],
+                        "details": parsed_initial[3],
+                    }
+                    if parsed_initial is not None
+                    else None
+                ),
+            }
+        )
 
         now = self._clock()
+        replayed = False
         with self._cond:
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                if create_req_id is not None:
+                    prior_room = conn.execute(
+                        "SELECT * FROM rooms WHERE create_request_id = ?",
+                        (create_req_id,),
+                    ).fetchone()
+                    if prior_room is not None:
+                        if prior_room["create_payload_hash"] != create_hash:
+                            raise ConflictError(
+                                "idempotency_key_mismatch",
+                                "request_id was already used with different room creation parameters",
+                            )
+                        view = self._build_room_view(conn, prior_room, include_turns=True)
+                        conn.execute("COMMIT")
+                        replayed = True
+                        return view
+
                 if explicit_id is not None:
                     exists = conn.execute(
                         "SELECT 1 FROM rooms WHERE room_id = ?", (explicit_id,)
@@ -383,8 +549,9 @@ class ReviewStore:
                     """
                     INSERT INTO rooms (
                         room_id, title, developer_client, reviewer_client,
-                        ball, turn_count, event_seq, created_at, updated_at, ball_updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+                        ball, turn_count, event_seq, create_request_id, create_payload_hash,
+                        created_at, updated_at, ball_updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
                     """,
                     (
                         room_id,
@@ -393,6 +560,8 @@ class ReviewStore:
                         reviewer_client,
                         initial_ball,
                         turn_count,
+                        create_req_id,
+                        create_hash if create_req_id is not None else None,
                         now,
                         now,
                         now,
@@ -400,7 +569,7 @@ class ReviewStore:
                 )
 
                 if parsed_initial is not None:
-                    act, s_primary, s_next, details, req_id = parsed_initial
+                    act, s_primary, s_next, details, turn_req_id = parsed_initial
                     p_hash = _payload_digest(
                         {
                             "actor": "developer",
@@ -425,13 +594,19 @@ class ReviewStore:
                             s_primary,
                             s_next,
                             details,
-                            req_id,
+                            turn_req_id,
                             p_hash,
                             now,
                         ),
                     )
 
-                self._record_event(conn, room_id, "room_created", now)
+                self._record_event(
+                    conn,
+                    room_id,
+                    "room_created",
+                    now,
+                    turn_seq=1 if parsed_initial is not None else None,
+                )
                 row = conn.execute(
                     "SELECT * FROM rooms WHERE room_id = ?", (room_id,)
                 ).fetchone()
@@ -444,10 +619,11 @@ class ReviewStore:
                 raise
             finally:
                 conn.close()
-            self._cond.notify_all()
+            if not replayed:
+                self._bump_write_gen_and_notify()
 
         LOGGER.info(
-            "room_created room_id=%s developer=%s ball=%s",
+            "room_created room_id=%s author=%s ball=%s",
             view["room_id"],
             developer_client,
             view["ball"],
@@ -507,7 +683,7 @@ class ReviewStore:
             finally:
                 conn.close()
             if changed:
-                self._cond.notify_all()
+                self._bump_write_gen_and_notify()
 
         LOGGER.info(
             "room_joined room_id=%s role=%s client=%s ball=%s",
@@ -558,6 +734,10 @@ class ReviewStore:
             MAX_CLIENT_CHARS,
         )
         request_id = _clean_request_id(payload.get("request_id"))
+        raw_expected_seq = payload.get("expected_turn_seq")
+        if raw_expected_seq is not None and not _is_strict_non_negative_int(raw_expected_seq):
+            raise ValidationError("expected_turn_seq must be a non-negative integer")
+
         p_hash = _payload_digest(
             {
                 "actor": actor,
@@ -571,7 +751,7 @@ class ReviewStore:
         if action == "done":
             ball_after = "done"
         elif action == "ask_operator":
-            ball_after = "operator_dev" if actor == "developer" else "operator_rev"
+            ball_after = own_pause_ball(actor)
         elif actor == "developer":
             ball_after = "reviewer"
         else:
@@ -588,7 +768,7 @@ class ReviewStore:
                 if room_row is None:
                     raise NotFoundError(f"room not found: {room_id}")
 
-                # Idempotency check BEFORE checking current ball ownership so retries succeed cleanly.
+                # 1. Idempotency check BEFORE checking expected_turn_seq or current ball ownership.
                 existing_turn = conn.execute(
                     "SELECT * FROM turns WHERE room_id = ? AND actor = ? AND request_id = ?",
                     (room_id, actor, request_id),
@@ -604,25 +784,44 @@ class ReviewStore:
                     conn.execute("COMMIT")
                     return {"turn": turn_dict, "room": view, "replayed": True}
 
+                # 2. Verify expected_turn_seq so a stale client cannot answer or close a newer turn.
+                if raw_expected_seq is None:
+                    raise ValidationError("expected_turn_seq is required")
+                current_turn_count = int(room_row["turn_count"])
+                if current_turn_count != raw_expected_seq:
+                    raise ConflictError(
+                        "turn_seq_mismatch",
+                        f"expected turn_seq {raw_expected_seq}, current room turn_count is {current_turn_count}",
+                    )
+
+                # 3. Verify ball ownership, including strict role-scoped operator pause.
                 current_ball = room_row["ball"]
                 if current_ball == "done":
                     raise ConflictError("room_closed", "review room is already completed")
+                if current_ball == "operator_dev" and actor != "developer":
+                    raise ConflictError(
+                        "paused_for_operator",
+                        "room is paused waiting for operator answer in author chat",
+                    )
+                if current_ball == "operator_rev" and actor != "reviewer":
+                    raise ConflictError(
+                        "paused_for_operator",
+                        "room is paused waiting for operator answer in reviewer chat",
+                    )
                 if current_ball == "developer" and actor != "developer":
-                    raise ConflictError("not_your_turn", "ball is currently with developer")
+                    raise ConflictError("not_your_turn", "ball is currently with author")
                 if current_ball == "reviewer" and actor != "reviewer":
                     raise ConflictError("not_your_turn", "ball is currently with reviewer")
-                # Note: when ball is operator_dev or operator_rev, either role may resume
-                # once the human answers in that model's chat.
 
                 role_col = "developer_client" if actor == "developer" else "reviewer_client"
                 stored_client = room_row[role_col]
                 client_name = (
                     " ".join(explicit_client.split())
                     if explicit_client
-                    else (stored_client or ("Developer" if actor == "developer" else "Reviewer"))
+                    else (stored_client or ("Author" if actor == "developer" else "Reviewer"))
                 )
 
-                next_seq = int(room_row["turn_count"]) + 1
+                next_seq = current_turn_count + 1
                 conn.execute(
                     """
                     INSERT INTO turns (
@@ -665,7 +864,7 @@ class ReviewStore:
                         (ball_after, next_seq, now, now, room_id),
                     )
 
-                self._record_event(conn, room_id, f"turn_{action}", now)
+                self._record_event(conn, room_id, f"turn_{action}", now, turn_seq=next_seq)
                 updated_room = conn.execute(
                     "SELECT * FROM rooms WHERE room_id = ?", (room_id,)
                 ).fetchone()
@@ -683,7 +882,7 @@ class ReviewStore:
                 raise
             finally:
                 conn.close()
-            self._cond.notify_all()
+            self._bump_write_gen_and_notify()
 
         LOGGER.info(
             "turn_added room_id=%s seq=%d actor=%s action=%s ball=%s",
@@ -702,8 +901,7 @@ class ReviewStore:
     ) -> list[dict[str, Any]]:
         if require_auth:
             self.verify_read_token(token)
-        conn = self._connect()
-        try:
+        with self._read_tx() as conn:
             rows = conn.execute(
                 """
                 SELECT * FROM rooms
@@ -712,8 +910,29 @@ class ReviewStore:
                 """
             ).fetchall()
             return [self._build_room_view(conn, row, include_turns=False) for row in rows]
-        finally:
-            conn.close()
+
+    def list_rooms_snapshot(
+        self,
+        token: str | None = None,
+        require_auth: bool = False,
+    ) -> tuple[int, list[dict[str, Any]]]:
+        """Read global event_seq and all room summaries in one consistent read transaction."""
+        if require_auth:
+            self.verify_read_token(token)
+        with self._read_tx() as conn:
+            seq_row = conn.execute(
+                "SELECT COALESCE(MAX(event_seq), 0) AS m FROM room_events"
+            ).fetchone()
+            seq = int(seq_row["m"]) if seq_row is not None else 0
+            rows = conn.execute(
+                """
+                SELECT * FROM rooms
+                ORDER BY CASE WHEN ball = 'done' THEN 1 ELSE 0 END ASC,
+                         updated_at DESC
+                """
+            ).fetchall()
+            views = [self._build_room_view(conn, row, include_turns=False) for row in rows]
+            return seq, views
 
     def get_room(
         self,
@@ -723,24 +942,40 @@ class ReviewStore:
     ) -> dict[str, Any]:
         if require_auth:
             self.verify_read_token(token)
-        conn = self._connect()
-        try:
+        with self._read_tx() as conn:
             row = conn.execute(
                 "SELECT * FROM rooms WHERE room_id = ?", (room_id,)
             ).fetchone()
             if row is None:
                 raise NotFoundError(f"room not found: {room_id}")
             return self._build_room_view(conn, row, include_turns=True)
-        finally:
-            conn.close()
+
+    def get_room_snapshot(
+        self,
+        room_id: str,
+        token: str | None = None,
+        require_auth: bool = False,
+    ) -> tuple[int, dict[str, Any]]:
+        """Read global event_seq and a full room view in one consistent read transaction."""
+        if require_auth:
+            self.verify_read_token(token)
+        with self._read_tx() as conn:
+            seq_row = conn.execute(
+                "SELECT COALESCE(MAX(event_seq), 0) AS m FROM room_events"
+            ).fetchone()
+            seq = int(seq_row["m"]) if seq_row is not None else 0
+            row = conn.execute(
+                "SELECT * FROM rooms WHERE room_id = ?", (room_id,)
+            ).fetchone()
+            if row is None:
+                raise NotFoundError(f"room not found: {room_id}")
+            view = self._build_room_view(conn, row, include_turns=True)
+            return max(seq, int(view["event_seq"])), view
 
     def current_event_seq(self) -> int:
-        conn = self._connect()
-        try:
+        with self._read_tx() as conn:
             row = conn.execute("SELECT COALESCE(MAX(event_seq), 0) AS m FROM room_events").fetchone()
             return int(row["m"]) if row is not None else 0
-        finally:
-            conn.close()
 
     def events_since(
         self,
@@ -748,13 +983,12 @@ class ReviewStore:
         room_id: str | None = None,
         include_turns: bool = False,
     ) -> list[dict[str, Any]]:
-        """Return deduplicated room update events strictly after after_seq."""
-        conn = self._connect()
-        try:
+        """Return historical room update events strictly after after_seq."""
+        with self._read_tx() as conn:
             if room_id is not None:
                 rows = conn.execute(
                     """
-                    SELECT event_seq, room_id, event_type
+                    SELECT event_seq, room_id, event_type, snapshot_json
                     FROM room_events
                     WHERE room_id = ? AND event_seq > ?
                     ORDER BY event_seq ASC
@@ -764,7 +998,7 @@ class ReviewStore:
             else:
                 rows = conn.execute(
                     """
-                    SELECT event_seq, room_id, event_type
+                    SELECT event_seq, room_id, event_type, snapshot_json
                     FROM room_events
                     WHERE event_seq > ?
                     ORDER BY event_seq ASC
@@ -774,23 +1008,29 @@ class ReviewStore:
 
             results: list[dict[str, Any]] = []
             for ev in rows:
-                r_row = conn.execute(
-                    "SELECT * FROM rooms WHERE room_id = ?", (ev["room_id"],)
-                ).fetchone()
-                if r_row is None:
-                    continue
+                raw_snap = ev["snapshot_json"]
+                if raw_snap:
+                    snap_obj = json.loads(raw_snap)
+                    room_view = self._hydrate_historical_snapshot(
+                        conn, snap_obj, include_turns=include_turns
+                    )
+                else:
+                    r_row = conn.execute(
+                        "SELECT * FROM rooms WHERE room_id = ?", (ev["room_id"],)
+                    ).fetchone()
+                    if r_row is None:
+                        continue
+                    room_view = self._build_room_view(
+                        conn, r_row, include_turns=include_turns
+                    )
                 results.append(
                     {
                         "event_seq": int(ev["event_seq"]),
                         "event_type": ev["event_type"],
-                        "room": self._build_room_view(
-                            conn, r_row, include_turns=include_turns
-                        ),
+                        "room": room_view,
                     }
                 )
             return results
-        finally:
-            conn.close()
 
     def wait_for_events(
         self,
@@ -799,11 +1039,15 @@ class ReviewStore:
         room_id: str | None = None,
         include_turns: bool = False,
         stop_event: threading.Event | None = None,
-         abort_check: Callable[[], bool] | None = None,
+        abort_check: Callable[[], bool] | None = None,
     ) -> list[dict[str, Any]]:
-        """Block until at least one new event > after_seq arrives or timeout/shutdown occurs."""
+        """Block until new events > after_seq arrive without polling SQLite on idle ticks."""
         if self._closed or (stop_event and stop_event.is_set()) or (abort_check and abort_check()):
             return []
+
+        with self._cond:
+            seen_gen = self._write_gen
+        seen_sig = self._db_file_signature()
         immediate = self.events_since(
             after_seq, room_id=room_id, include_turns=include_turns
         )
@@ -817,11 +1061,16 @@ class ReviewStore:
                 and not (stop_event and stop_event.is_set())
                 and not (abort_check and abort_check())
             ):
-                found = self.events_since(
-                    after_seq, room_id=room_id, include_turns=include_turns
-                )
-                if found:
-                    return found
+                curr_sig = self._db_file_signature()
+                if self._write_gen != seen_gen or curr_sig != seen_sig:
+                    seen_gen = self._write_gen
+                    seen_sig = curr_sig
+                    found = self.events_since(
+                        after_seq, room_id=room_id, include_turns=include_turns
+                    )
+                    if found:
+                        return found
+
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return []

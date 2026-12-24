@@ -1,0 +1,623 @@
+"""Tests for web UI JS state machine (Scenarios 5, 6, 12) and deployment scripts (Scenarios 13, 14, 15, 16)."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+from typing import Any
+import unittest
+
+from ops.github_auto_deploy import DeployError, default_app_root, run_deploy_cycle
+from tests.helpers import commit_files, run_git
+from xreview.ui import DASHBOARD_HTML
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+class UiAndOpsTest(unittest.TestCase):
+    def test_dashboard_js_handles_stale_gets_503_errors_navigation_races_and_author_close(self) -> None:
+        """Scenarios 5, 6, 12: run actual DASHBOARD_HTML script in Node.js against simulated SSE & HTTP races."""
+        node_bin = shutil.which("node")
+        if node_bin is None:
+            self.skipTest("node is not installed")
+
+        script_start = DASHBOARD_HTML.index("<script>") + len("<script>")
+        script_end = DASHBOARD_HTML.rindex("</script>")
+        ui_js = DASHBOARD_HTML[script_start:script_end]
+
+        harness_js = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const uiCode = fs.readFileSync(process.argv[2], "utf8");
+
+class Element {
+  constructor(tag) {
+    this.tagName = tag.toUpperCase();
+    this.className = "";
+    this._text = "";
+    this.children = [];
+    this.dataset = {};
+    this.style = {};
+    this.listeners = {};
+    this.open = false;
+    this.value = "";
+    const self = this;
+    this.classList = {
+      add(c) {
+        const parts = new Set(self.className.split(/\s+/).filter(Boolean));
+        parts.add(c);
+        self.className = Array.from(parts).join(" ");
+      },
+      remove(c) {
+        self.className = self.className.split(/\s+/).filter(x => x && x !== c).join(" ");
+      }
+    };
+  }
+  set textContent(v) {
+    this._text = String(v ?? "");
+    this.children = [];
+  }
+  get textContent() {
+    if (this.children.length === 0) return this._text;
+    return this._text + this.children.map(c => c.textContent).join(" ");
+  }
+  append(...nodes) {
+    for (const n of nodes) this.children.push(n);
+  }
+  appendChild(n) {
+    this.children.push(n);
+    return n;
+  }
+  replaceChildren(...nodes) {
+    this.children = [...nodes];
+    this._text = "";
+  }
+  addEventListener(ev, fn) {
+    (this.listeners[ev] = this.listeners[ev] || []).push(fn);
+  }
+  click() {
+    for (const fn of (this.listeners.click || [])) fn({ preventDefault() {} });
+  }
+  focus() {}
+  select() {}
+}
+
+const byId = {
+  homeBtn: new Element("button"),
+  topCountTag: new Element("span"),
+  ssePill: new Element("span"),
+  sseText: new Element("span"),
+  ballsStrip: new Element("div"),
+  appRoot: new Element("main"),
+};
+
+let copiedText = "";
+let activeES = null;
+const pendingFetches = [];
+
+class FakeEventSource {
+  constructor(url) {
+    this.url = url;
+    this.handlers = {};
+    activeES = this;
+  }
+  addEventListener(type, fn) {
+    (this.handlers[type] = this.handlers[type] || []).push(fn);
+  }
+  emit(type, obj) {
+    for (const fn of (this.handlers[type] || [])) {
+      fn({ data: JSON.stringify(obj) });
+    }
+  }
+  close() {}
+}
+
+const windowObj = {
+  location: { pathname: "/", origin: "http://example.test:8765" },
+  history: {
+    pushState(_s, _t, url) {
+      windowObj.location.pathname = url;
+    }
+  },
+  listeners: {},
+  addEventListener(ev, fn) {
+    (this.listeners[ev] = this.listeners[ev] || []).push(fn);
+  }
+};
+
+const documentObj = {
+  body: new Element("body"),
+  createElement(tag) { return new Element(tag); },
+  getElementById(id) { return byId[id]; },
+  querySelectorAll() { return []; },
+  execCommand() {}
+};
+documentObj.body.removeChild = function() {};
+
+let fetchHandler = async (url) => {
+  if (url === "/api/auth") {
+    return { ok: true, status: 200, async json() { return { require_read_auth: false, authenticated: true }; } };
+  }
+  throw new Error("unexpected fetch: " + url);
+};
+
+const sandbox = {
+  window: windowObj,
+  document: documentObj,
+  navigator: {
+    clipboard: {
+      async writeText(t) { copiedText = t; }
+    }
+  },
+  EventSource: FakeEventSource,
+  fetch: (url, opts) => fetchHandler(url, opts),
+  setInterval: () => 1,
+  setTimeout: () => 1,
+  Date,
+  Number,
+  String,
+  Boolean,
+  Object,
+  Array,
+  Set,
+  Math,
+  JSON,
+  encodeURIComponent,
+};
+
+vm.createContext(sandbox);
+vm.runInContext(uiCode, sandbox);
+
+(async () => {
+  await new Promise(r => setTimeout(r, 10));
+  assert(activeES, "EventSource should connect");
+
+  // 1. Check empty room text ('автор', not 'разработчик') + author-closed vs reviewer-closed (Scenarios 6 & 12)
+  activeES.emit("snapshot", {
+    event_seq: 3,
+    rooms: [
+      {
+        room_id: "empty-1",
+        title: "Empty room",
+        developer_client: "Antigravity",
+        reviewer_client: "",
+        ball: "developer",
+        turn_count: 0,
+        event_seq: 1,
+        updated_at: 100,
+        ball_updated_at: 100,
+        latest_turn: null
+      },
+      {
+        room_id: "author-done",
+        title: "Closed by author",
+        developer_client: "Antigravity",
+        reviewer_client: "",
+        ball: "done",
+        turn_count: 1,
+        event_seq: 2,
+        updated_at: 110,
+        ball_updated_at: 110,
+        latest_turn: {
+          seq: 1,
+          actor: "developer",
+          client_name: "Antigravity",
+          action: "done",
+          ball_after: "done",
+          summary_primary: "Cancelled task",
+          summary_next: "No review requested",
+          created_at: 110
+        }
+      },
+      {
+        room_id: "author-done-after-rev",
+        title: "Closed by author after remarks",
+        developer_client: "Antigravity",
+        reviewer_client: "Codex",
+        ball: "done",
+        turn_count: 3,
+        event_seq: 4,
+        updated_at: 115,
+        ball_updated_at: 115,
+        latest_turn: {
+          seq: 3,
+          actor: "developer",
+          client_name: "Antigravity",
+          action: "done",
+          ball_after: "done",
+          summary_primary: "Stopped task after remarks",
+          summary_next: "Deferred to next sprint",
+          created_at: 115
+        }
+      },
+      {
+        room_id: "rev-done",
+        title: "Approved by reviewer",
+        developer_client: "Antigravity",
+        reviewer_client: "Codex",
+        ball: "done",
+        turn_count: 2,
+        event_seq: 3,
+        updated_at: 120,
+        ball_updated_at: 120,
+        latest_turn: {
+          seq: 2,
+          actor: "reviewer",
+          client_name: "Codex",
+          action: "done",
+          ball_after: "done",
+          summary_primary: "Checked everything",
+          summary_next: "Clean",
+          created_at: 120
+        }
+      }
+    ]
+  });
+
+  const overviewText = byId.appRoot.textContent;
+  assert(overviewText.includes("когда автор отправит первый шаг"), "empty room should say автор");
+  assert(!overviewText.includes("когда разработчик"), "empty room must not say разработчик");
+  assert(overviewText.includes("Закрыто автором без подтверждения ревьюера"), "author close must warn no reviewer confirmation");
+  assert(overviewText.includes("Завершено · замечаний нет"), "reviewer close must show no findings");
+  const authorCloseMatches = overviewText.split("Закрыто автором без подтверждения ревьюера").length - 1;
+  assert.strictEqual(authorCloseMatches, 2, "both turn-1 and post-remarks author closes must warn no reviewer confirmation");
+
+  // 2. Scenario 5a: SSE ask_operator (event_seq=10) must NOT be overwritten by late GET (event_seq=9),
+  //    AND Scenario 5b: if GET returns HTTP 503 after SSE update, new SSE summary is STILL displayed with a warning!
+  let resolveStaleGet;
+  const stalePromise = new Promise(res => { resolveStaleGet = res; });
+  fetchHandler = (url) => {
+    if (url === "/api/rooms/r-race") return stalePromise;
+    return Promise.resolve({ ok: false, status: 503 });
+  };
+
+  activeES.emit("room_update", {
+    event_seq: 9,
+    event_type: "turn_review",
+    room: {
+      room_id: "r-race",
+      title: "Race test",
+      developer_client: "Antigravity",
+      reviewer_client: "Codex",
+      ball: "reviewer",
+      turn_count: 1,
+      event_seq: 9,
+      updated_at: 200,
+      ball_updated_at: 200,
+      latest_turn: {
+        seq: 1,
+        actor: "developer",
+        client_name: "Antigravity",
+        action: "review",
+        ball_after: "reviewer",
+        summary_primary: "Old turn 1",
+        summary_next: "Wait",
+        created_at: 200
+      }
+    }
+  });
+
+  sandbox.navigateTo("r-race");
+
+  // Now SSE delivers event_seq=10 (ask_operator), and its follow-up GET fails with 503!
+  fetchHandler = async () => ({ ok: false, status: 503 });
+  activeES.emit("room_update", {
+    event_seq: 10,
+    event_type: "turn_ask_operator",
+    room: {
+      room_id: "r-race",
+      title: "Race test",
+      developer_client: "Antigravity",
+      reviewer_client: "Codex",
+      ball: "operator_rev",
+      turn_count: 2,
+      event_seq: 10,
+      updated_at: 210,
+      ball_updated_at: 210,
+      latest_turn: {
+        seq: 2,
+        actor: "reviewer",
+        client_name: "Codex",
+        action: "ask_operator",
+        ball_after: "operator_rev",
+        summary_primary: "Need human decision on retry cap",
+        summary_next: "Answer in Codex chat",
+        created_at: 210
+      }
+    }
+  });
+  await new Promise(r => setTimeout(r, 10));
+
+  // Resolve the earlier stale GET with event_seq=9 AFTER event_seq=10 was already rendered!
+  resolveStaleGet({
+    ok: true,
+    status: 200,
+    async json() {
+      return {
+        room: {
+          room_id: "r-race",
+          title: "Race test",
+          developer_client: "Antigravity",
+          reviewer_client: "Codex",
+          ball: "reviewer",
+          turn_count: 1,
+          event_seq: 9,
+          updated_at: 200,
+          ball_updated_at: 200,
+          latest_turn: {
+            seq: 1,
+            actor: "developer",
+            client_name: "Antigravity",
+            action: "review",
+            ball_after: "reviewer",
+            summary_primary: "Old turn 1",
+            summary_next: "Wait",
+            created_at: 200
+          },
+          turns: []
+        }
+      };
+    }
+  });
+  await new Promise(r => setTimeout(r, 10));
+
+  const raceText = byId.appRoot.textContent;
+  assert(raceText.includes("Ждёт тебя в чате Codex"), "operator banner must stay visible");
+  assert(raceText.includes("Need human decision on retry cap"), "new SSE summary must render despite 503");
+  assert(raceText.includes("HTTP 503"), "503 history fetch warning must be shown separately");
+
+  // 3. Scenario 5c: Navigating A -> B updates link immediately even if B fails, and late 404 from B after returning to A is ignored.
+  let resolveLate404B;
+  fetchHandler = (url) => {
+    if (url === "/api/rooms/room-b") {
+      return new Promise(res => { resolveLate404B = res; });
+    }
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          room: {
+            room_id: "empty-1",
+            title: "Empty room",
+            developer_client: "Antigravity",
+            reviewer_client: "",
+            ball: "developer",
+            turn_count: 0,
+            event_seq: 1,
+            updated_at: 100,
+            ball_updated_at: 100,
+            latest_turn: null,
+            turns: []
+          }
+        };
+      }
+    });
+  };
+
+  sandbox.navigateTo("room-b");
+  assert(byId.appRoot.textContent.includes("http://example.test:8765/r/room-b"), "URL box must immediately show room-b");
+
+  // Navigate back to empty-1 BEFORE room-b returns 404!
+  sandbox.navigateTo("empty-1");
+  resolveLate404B({ ok: false, status: 404 });
+  await new Promise(r => setTimeout(r, 10));
+
+  assert(!byId.appRoot.textContent.includes("не найден"), "late 404 from room-b must be ignored on empty-1");
+  assert(byId.appRoot.textContent.includes("Empty room"), "empty-1 must remain rendered");
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            ui_js_file = tmp / "ui.js"
+            harness_file = tmp / "test_ui.js"
+            ui_js_file.write_text(ui_js, encoding="utf-8")
+            harness_file.write_text(harness_js, encoding="utf-8")
+
+            proc = subprocess.run(
+                [node_bin, str(harness_file), str(ui_js_file)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
+
+    def test_deploy_sh_refuses_topic_branch_and_detached_head_without_moving_origin_main(self) -> None:
+        """Scenario 14: deploy.sh must stop before pushing when run from a topic branch or detached HEAD."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            origin = tmp / "origin.git"
+            origin.mkdir()
+            run_git(origin, "init", "--bare", "-b", "main")
+
+            work = tmp / "checkout"
+            work.mkdir()
+            run_git(work, "init", "-b", "main")
+            run_git(work, "config", "user.name", "Deployer")
+            run_git(work, "config", "user.email", "deployer@example.local")
+
+            deploy_script = (REPO_ROOT / "deploy.sh").read_text(encoding="utf-8")
+            main_sha = commit_files(
+                work,
+                {
+                    "deploy.sh": deploy_script,
+                    "tests/__init__.py": "",
+                    "tests/test_ok.py": (
+                        "import unittest\n"
+                        "class T(unittest.TestCase):\n"
+                        "    def test_ok(self):\n"
+                        "        self.assertTrue(True)\n"
+                    ),
+                },
+                "Initial main",
+            )
+            os.chmod(work / "deploy.sh", 0o755)
+            run_git(work, "remote", "add", "origin", str(origin))
+            run_git(work, "push", "origin", "main")
+
+            # 1. Checked-out clean topic branch
+            run_git(work, "checkout", "-b", "topic")
+            commit_files(work, {"topic.txt": "do not push to main\n"}, "Topic work")
+
+            env = dict(os.environ, XREVIEW_SSH_HOST="192.0.2.250")
+            proc_topic = subprocess.run(
+                [str(work / "deploy.sh"), "--skip-ci"],
+                cwd=str(work),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc_topic.returncode, 0)
+            self.assertIn("requires checked-out branch 'main'", proc_topic.stderr)
+            self.assertEqual(run_git(origin, "rev-parse", "refs/heads/main"), main_sha)
+
+            # 2. Detached HEAD
+            run_git(work, "switch", "--detach", "HEAD")
+            proc_detached = subprocess.run(
+                [str(work / "deploy.sh"), "--skip-ci"],
+                cwd=str(work),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc_detached.returncode, 0)
+            self.assertIn("detached HEAD", proc_detached.stderr)
+            self.assertEqual(run_git(origin, "rev-parse", "refs/heads/main"), main_sha)
+
+    def test_auto_deploy_rolls_back_to_prior_target_when_previous_absent_and_health_transiently_down(self) -> None:
+        """Scenario 15: even without `previous` symlink and with transient health blip, restart failure on B restores A and verifies A."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            upstream = tmp / "upstream"
+            upstream.mkdir()
+            run_git(upstream, "init", "-b", "main")
+            run_git(upstream, "config", "user.name", "Builder")
+            run_git(upstream, "config", "user.email", "builder@example.local")
+
+            sha_a = commit_files(
+                upstream,
+                {
+                    "tests/__init__.py": "",
+                    "tests/test_ok.py": (
+                        "import unittest\n"
+                        "class T(unittest.TestCase):\n"
+                        "    def test_ok(self):\n"
+                        "        self.assertTrue(True)\n"
+                    ),
+                    "app.txt": "A\n",
+                },
+                "Release A",
+            )
+            app_root = tmp / "srv-xreview"
+            live_version: dict[str, str | None] = {"v": None}
+
+            def _green_ci(url: str, token: str | None) -> dict[str, Any]:
+                return {"check_runs": [{"name": "tests", "status": "completed", "conclusion": "success"}]}
+
+            def _restart_a_ok(service_name: str) -> None:
+                live_version["v"] = (app_root / "current" / "BUILD_COMMIT").read_text(encoding="utf-8").strip()
+
+            res_a = run_deploy_cycle(
+                app_root=app_root,
+                github_repo="owner/cross-review",
+                clone_url=str(upstream),
+                github_fetcher=_green_ci,
+                health_fetcher=lambda _: live_version["v"],
+                service_restarter=_restart_a_ok,
+            )
+            self.assertEqual(res_a.outcome, "deployed")
+            self.assertFalse((app_root / "previous").exists())
+
+            sha_b = commit_files(upstream, {"app.txt": "B\n"}, "Release B")
+
+            # Simulate transient health blip right when cycle B starts (`live_version["v"] = None`),
+            # and `systemctl restart` failing on B while succeeding when rolled back to A!
+            live_version["v"] = None
+
+            def _restart_b_fails_a_recovers(service_name: str) -> None:
+                curr_sha = (app_root / "current" / "BUILD_COMMIT").read_text(encoding="utf-8").strip()
+                if curr_sha == sha_b:
+                    raise RuntimeError("unit B failed to start")
+                live_version["v"] = curr_sha
+
+            with self.assertRaises(DeployError) as err:
+                run_deploy_cycle(
+                    app_root=app_root,
+                    github_repo="owner/cross-review",
+                    clone_url=str(upstream),
+                    health_timeout_sec=0.5,
+                    health_poll_interval_sec=0.05,
+                    github_fetcher=_green_ci,
+                    health_fetcher=lambda _: live_version["v"],
+                    service_restarter=_restart_b_fails_a_recovers,
+                )
+
+            self.assertIn("rolled back and verified", str(err.exception))
+            self.assertEqual(
+                (app_root / "current" / "BUILD_COMMIT").read_text(encoding="utf-8").strip(),
+                sha_a,
+            )
+            self.assertEqual(live_version["v"], sha_a)
+
+            res_next = run_deploy_cycle(
+                app_root=app_root,
+                github_repo="owner/cross-review",
+                clone_url=str(upstream),
+                github_fetcher=_green_ci,
+                health_fetcher=lambda _: live_version["v"],
+                service_restarter=_restart_b_fails_a_recovers,
+            )
+            self.assertEqual(res_next.outcome, "skipped_failed_sha")
+            self.assertEqual(
+                (app_root / "current" / "BUILD_COMMIT").read_text(encoding="utf-8").strip(),
+                sha_a,
+            )
+
+    def test_custom_app_root_is_inferred_from_installed_bin_location_and_installer(self) -> None:
+        """Scenario 16: github_auto_deploy.py inside <root>/bin defaults --app-root to <root>, and install-server.sh passes it."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            custom_root = Path(tmp_str) / "srv" / "xreview-custom"
+            bin_dir = custom_root / "bin"
+            bin_dir.mkdir(parents=True)
+            copied = bin_dir / "github_auto_deploy.py"
+            shutil.copy2(REPO_ROOT / "ops" / "github_auto_deploy.py", copied)
+
+            env = dict(os.environ)
+            env.pop("XREVIEW_APP_ROOT", None)
+            probe = subprocess.run(
+                [
+                    "python3",
+                    "-B",
+                    "-c",
+                    (
+                        "import importlib.util, sys; "
+                        f"spec = importlib.util.spec_from_file_location('gad', {str(copied)!r}); "
+                        "mod = importlib.util.module_from_spec(spec); sys.modules['gad'] = mod; "
+                        "spec.loader.exec_module(mod); "
+                        "print(mod.default_app_root())"
+                    ),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(Path(probe.stdout.strip()).resolve(), custom_root.resolve())
+
+            installer_text = (REPO_ROOT / "ops" / "install-server.sh").read_text(encoding="utf-8")
+            self.assertIn("XREVIEW_APP_ROOT=$APP_ROOT", installer_text)
+            self.assertIn("--app-root $APP_ROOT", installer_text)
+
+
+if __name__ == "__main__":
+    unittest.main()

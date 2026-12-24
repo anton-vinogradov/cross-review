@@ -40,7 +40,7 @@ git clone --branch main https://github.com/anton-vinogradov/cross-review.git "$H
 ### Разовая привязка адреса сервера
 
 ```sh
-PYTHONPATH="$HOME/.agents/skills/cross-review" python3 -m xreview.cli configure --server http://<адрес-сервера>:8765
+PYTHONPATH="$HOME/.agents/skills/cross-review" python3 -B -m xreview.cli configure --server http://<адрес-сервера>:8765
 ```
 
 В закрытой сети токен по умолчанию не требуется (для публичной сети защиту токеном можно включить на сервере через `XREVIEW_REQUIRE_AUTH=true` и `XREVIEW_REQUIRE_READ_AUTH=true`).
@@ -50,35 +50,36 @@ PYTHONPATH="$HOME/.agents/skills/cross-review" python3 -m xreview.cli configure 
 По умолчанию автообновление выключено. Включить или выключить fast-forward обновление (проверка не чаще раза в сутки при отсутствии локальных правок):
 
 ```sh
-python3 "$HOME/.agents/skills/cross-review/scripts/update.py" --enable
-python3 "$HOME/.agents/skills/cross-review/scripts/update.py" --force
-python3 "$HOME/.agents/skills/cross-review/scripts/update.py" --disable
+python3 -B "$HOME/.agents/skills/cross-review/scripts/update.py" --enable
+python3 -B "$HOME/.agents/skills/cross-review/scripts/update.py" --force
+python3 -B "$HOME/.agents/skills/cross-review/scripts/update.py" --disable
 ```
 
 ## Основные команды CLI
 
 ```sh
 # Создать комнату в роли автора задачи и получить ссылку
-python3 -m xreview.cli start --title "Проверка выводов по PR #42" --client "Antigravity"
+python3 -B -m xreview.cli start --title "Проверка выводов по PR #42" --client "Antigravity"
 
 # Подключиться по ссылке в роли ревьюера и ждать ход через SSE push
-python3 -m xreview.cli join "http://<адрес-сервера>:8765/r/<id>" --client "Codex" --listen
+python3 -B -m xreview.cli join "http://<адрес-сервера>:8765/r/<id>" --client "Codex" --listen
 
 # Передать мяч (подробности для второй модели читаются из stdin)
-python3 -m xreview.cli send \
+python3 -B -m xreview.cli send \
   --room "http://<адрес-сервера>:8765/r/<id>" \
   --role author \
+  --expected-seq 0 \
   --summary "Разобрал логику ретраев и нашёл две гонки." \
   --next "Сверить выводы перед отправкой итогового ревью." <<'EOF'
 Проверь мои два вывода по блокировкам в worker.py (строки 40-95).
 EOF
 
 # Ждать переход мяча на свою сторону через push-поток SSE
-python3 -m xreview.cli listen --room "http://<адрес-сервера>:8765/r/<id>" --role author
+python3 -B -m xreview.cli listen --room "http://<адрес-сервера>:8765/r/<id>" --role author
 
 # Посмотреть список всех чатов или конкретную комнату
-python3 -m xreview.cli status
-python3 -m xreview.cli status "http://<адрес-сервера>:8765/r/<id>"
+python3 -B -m xreview.cli status
+python3 -B -m xreview.cli status "http://<адрес-сервера>:8765/r/<id>"
 ```
 
 ## Развёртывание на сервере, автопуш и автодеплой

@@ -1,10 +1,12 @@
-"""Unit and wire tests for room lifecycle, mandatory human summaries, anti-looping pause, and idempotency."""
+"""Tests for room lifecycle, expected_turn_seq fencing, role-scoped pause, idempotency, and DB migration."""
 
 from __future__ import annotations
 
 from pathlib import Path
 import sqlite3
 import tempfile
+import threading
+import time
 import unittest
 
 from tests.helpers import SwappableServerHarness
@@ -15,6 +17,7 @@ class RoomsAndTurnsTest(unittest.TestCase):
     def test_start_room_and_join_registers_reviewer_without_stealing_ball(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
             harness = SwappableServerHarness(Path(tmp_str) / "xreview.db")
+            self.addCleanup(harness.close)
             client = harness.client(harness.admin_token)
 
             created = client.create_room(
@@ -35,18 +38,21 @@ class RoomsAndTurnsTest(unittest.TestCase):
     def test_multi_turn_rally_passes_ball_with_summaries_and_sorts_done_rooms_last(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
             harness = SwappableServerHarness(Path(tmp_str) / "xreview.db")
+            self.addCleanup(harness.close)
             client = harness.client(harness.admin_token)
 
             client.create_room(title="Finished task", developer_client="Antigravity", room_id="done-room")
             client.send_turn(
                 room_id="done-room",
                 actor="developer",
+                expected_turn_seq=0,
                 summary_primary="Built feature.",
                 summary_next="Final review.",
             )
             client.send_turn(
                 room_id="done-room",
                 actor="reviewer",
+                expected_turn_seq=1,
                 action="done",
                 client_name="Codex",
                 summary_primary="Reviewed all endpoints.",
@@ -59,6 +65,7 @@ class RoomsAndTurnsTest(unittest.TestCase):
             t1 = client.send_turn(
                 room_id="active-room",
                 actor="developer",
+                expected_turn_seq=0,
                 summary_primary="Created SQLite schema.",
                 summary_next="Write HTTP handlers after schema check.",
                 details="Check xreview/store.py commit 88b56dd.",
@@ -69,6 +76,7 @@ class RoomsAndTurnsTest(unittest.TestCase):
             t2 = client.send_turn(
                 room_id="active-room",
                 actor="reviewer",
+                expected_turn_seq=1,
                 summary_primary="Checked tables and concurrent writes; 1 index remark.",
                 summary_next="Send next review once HTTP handlers and tests are ready.",
                 details="Add UNIQUE(room_id, seq) on turns.",
@@ -85,9 +93,143 @@ class RoomsAndTurnsTest(unittest.TestCase):
             self.assertEqual(len(full_active["turns"]), 2)
             self.assertEqual(full_active["turns"][1]["details"], "Add UNIQUE(room_id, seq) on turns.")
 
+    def test_stale_reviewer_reply_to_old_turn_is_rejected_and_preserves_new_turn(self) -> None:
+        """Scenario 1: late `done` answering Turn A must fail with 409 and leave Turn B open for review."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            harness = SwappableServerHarness(Path(tmp_str) / "xreview.db")
+            self.addCleanup(harness.close)
+            client = harness.client(harness.admin_token)
+            client.create_room(title="Fenced turns", developer_client="Antigravity", room_id="fence")
+            client.join_room("fence", client_name="Codex")
+
+            # Author submits version A (seq=1). Two reviewer instances observe seq=1.
+            client.send_turn(
+                room_id="fence",
+                actor="author",
+                expected_turn_seq=0,
+                summary_primary="Submitted version A.",
+                summary_next="Await review of A.",
+            )
+            observed_by_both_reviewers = client.get_room("fence")["turn_count"]
+            self.assertEqual(observed_by_both_reviewers, 1)
+
+            # Reviewer 1 returns findings (seq=2), and Author submits version B (seq=3).
+            client.send_turn(
+                room_id="fence",
+                actor="reviewer",
+                expected_turn_seq=observed_by_both_reviewers,
+                action="return",
+                summary_primary="Found issue in A.",
+                summary_next="Fix issue and send B.",
+            )
+            client.send_turn(
+                room_id="fence",
+                actor="author",
+                expected_turn_seq=2,
+                summary_primary="Fixed issue in version B.",
+                summary_next="Verify B.",
+            )
+
+            # Reviewer 2 now tries to send a late `done` answering seq=1 ("Verified A").
+            with self.assertRaises(RemoteAPIError) as stale_err:
+                client.send_turn(
+                    room_id="fence",
+                    actor="reviewer",
+                    expected_turn_seq=observed_by_both_reviewers,
+                    action="done",
+                    summary_primary="Verified A.",
+                    summary_next="Closed.",
+                )
+            self.assertEqual(stale_err.exception.status, 409)
+            self.assertEqual(stale_err.exception.code, "turn_seq_mismatch")
+
+            after = client.get_room("fence")
+            self.assertEqual(after["ball"], "reviewer")
+            self.assertEqual(after["turn_count"], 3)
+            self.assertEqual(after["latest_turn"]["summary_primary"], "Fixed issue in version B.")
+
+    def test_role_scoped_operator_pause_blocks_partner_writes_and_keeps_partner_listening(self) -> None:
+        """Scenario 2: reviewer's ask_operator does not wake author early or allow author to close room."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            harness = SwappableServerHarness(Path(tmp_str) / "xreview.db")
+            self.addCleanup(harness.close)
+            client = harness.client(harness.admin_token)
+            client.create_room(title="Webhook retries", developer_client="Antigravity", room_id="pay")
+            client.join_room("pay", client_name="Codex")
+
+            client.send_turn(
+                room_id="pay",
+                actor="author",
+                expected_turn_seq=0,
+                summary_primary="Implemented retry loop.",
+                summary_next="Add metrics.",
+            )
+
+            author_woke_room: dict[str, dict] = {}
+            listener_started = threading.Event()
+
+            def _author_listener() -> None:
+                listener_started.set()
+                author_woke_room["room"] = client.listen_for_ball(
+                    "pay", role="author", overall_timeout_sec=5.0
+                )
+
+            author_thread = threading.Thread(target=_author_listener, daemon=True)
+            author_thread.start()
+            self.assertTrue(listener_started.wait(timeout=2.0))
+            time.sleep(0.06)
+
+            # Reviewer pauses for human decision in reviewer's chat (ball -> operator_rev).
+            paused = client.send_turn(
+                room_id="pay",
+                actor="reviewer",
+                expected_turn_seq=1,
+                action="ask_operator",
+                summary_primary="Unsure whether to cap retries at 5.",
+                summary_next="Waiting for answer in Codex chat.",
+            )
+            self.assertEqual(paused["room"]["ball"], "operator_rev")
+
+            # Author listener must keep listening while reviewer awaits human.
+            time.sleep(0.12)
+            self.assertTrue(author_thread.is_alive())
+
+            # Author cannot write or close the room during reviewer's operator pause.
+            with self.assertRaises(RemoteAPIError) as blocked_author:
+                client.send_turn(
+                    room_id="pay",
+                    actor="author",
+                    expected_turn_seq=2,
+                    action="done",
+                    summary_primary="Premature close.",
+                    summary_next="Closed.",
+                )
+            self.assertEqual(blocked_author.exception.status, 409)
+            self.assertEqual(blocked_author.exception.code, "paused_for_operator")
+
+            # Reconnecting reviewer sees its own paused ball immediately without hanging.
+            rev_snap = client.listen_for_ball("pay", role="reviewer", overall_timeout_sec=1.0)
+            self.assertEqual(rev_snap["ball"], "operator_rev")
+
+            # Reviewer receives human answer in chat and returns ball to author.
+            client.send_turn(
+                room_id="pay",
+                actor="reviewer",
+                expected_turn_seq=2,
+                action="return",
+                summary_primary="Operator confirmed 24-hour retry TTL.",
+                summary_next="Implement 24-hour cutoff.",
+            )
+
+            author_thread.join(timeout=3.0)
+            self.assertFalse(author_thread.is_alive())
+            self.assertEqual(author_woke_room["room"]["ball"], "developer")
+            self.assertEqual(author_woke_room["room"]["turn_count"], 3)
+
     def test_empty_human_summary_is_rejected_with_400(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
             harness = SwappableServerHarness(Path(tmp_str) / "xreview.db")
+            self.addCleanup(harness.close)
             client = harness.client(harness.admin_token)
             client.create_room(title="Parser", developer_client="Antigravity", room_id="csv")
 
@@ -95,6 +237,7 @@ class RoomsAndTurnsTest(unittest.TestCase):
                 client.send_turn(
                     room_id="csv",
                     actor="developer",
+                    expected_turn_seq=0,
                     summary_primary="   ",
                     summary_next="Write tests.",
                 )
@@ -103,6 +246,7 @@ class RoomsAndTurnsTest(unittest.TestCase):
     def test_sending_out_of_turn_or_after_done_is_rejected_with_409(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
             harness = SwappableServerHarness(Path(tmp_str) / "xreview.db")
+            self.addCleanup(harness.close)
             client = harness.client(harness.admin_token)
             client.create_room(title="Auth", developer_client="Antigravity", room_id="auth")
 
@@ -110,6 +254,7 @@ class RoomsAndTurnsTest(unittest.TestCase):
                 client.send_turn(
                     room_id="auth",
                     actor="reviewer",
+                    expected_turn_seq=0,
                     summary_primary="Premature review.",
                     summary_next="Wait.",
                 )
@@ -119,6 +264,7 @@ class RoomsAndTurnsTest(unittest.TestCase):
             client.send_turn(
                 room_id="auth",
                 actor="developer",
+                expected_turn_seq=0,
                 summary_primary="Ready for review.",
                 summary_next="Close if clean.",
             )
@@ -127,6 +273,7 @@ class RoomsAndTurnsTest(unittest.TestCase):
                 client.send_turn(
                     room_id="auth",
                     actor="developer",
+                    expected_turn_seq=1,
                     summary_primary="Second send while reviewer holds ball.",
                     summary_next="Close.",
                 )
@@ -136,6 +283,7 @@ class RoomsAndTurnsTest(unittest.TestCase):
             client.send_turn(
                 room_id="auth",
                 actor="reviewer",
+                expected_turn_seq=1,
                 action="done",
                 summary_primary="Verified.",
                 summary_next="Closed.",
@@ -145,60 +293,46 @@ class RoomsAndTurnsTest(unittest.TestCase):
                 client.send_turn(
                     room_id="auth",
                     actor="developer",
+                    expected_turn_seq=2,
                     summary_primary="Late message.",
                     summary_next="None.",
                 )
             self.assertEqual(after_done.exception.status, 409)
             self.assertEqual(after_done.exception.code, "room_closed")
 
-    def test_ask_operator_pauses_rally_and_resumes_after_chat_decision(self) -> None:
+    def test_duplicate_request_id_replays_receipt_across_restart_for_room_and_turn(self) -> None:
+        """Scenarios 3 & 7: exact retries on create_room and send_turn return saved receipts."""
         with tempfile.TemporaryDirectory() as tmp_str:
             harness = SwappableServerHarness(Path(tmp_str) / "xreview.db")
+            self.addCleanup(harness.close)
             client = harness.client(harness.admin_token)
-            client.create_room(title="Webhook retries", developer_client="Antigravity", room_id="pay")
-            client.join_room("pay", client_name="Codex")
 
-            client.send_turn(
-                room_id="pay",
-                actor="developer",
-                summary_primary="Implemented exponential retry loop.",
-                summary_next="Add metrics.",
+            r1 = client.create_room(
+                title="Idempotent create",
+                developer_client="Antigravity",
+                request_id="create-key-1",
             )
-            client.send_turn(
-                room_id="pay",
-                actor="reviewer",
-                summary_primary="Missing timeout test and question on retry cap.",
-                summary_next="Add timeout test and cap at 5 attempts.",
+            r2 = client.create_room(
+                title="Idempotent create",
+                developer_client="Antigravity",
+                request_id="create-key-1",
             )
+            self.assertEqual(r1["room_id"], r2["room_id"])
 
-            paused = client.send_turn(
-                room_id="pay",
-                actor="developer",
-                action="ask_operator",
-                summary_primary="Added timeout test; disagree on 5-attempt cap during bank outage.",
-                summary_next="Waiting for decision in Antigravity chat.",
-            )
-            self.assertEqual(paused["room"]["ball"], "operator_dev")
+            with self.assertRaises(RemoteAPIError) as create_mismatch:
+                client.create_room(
+                    title="Different title under same key",
+                    developer_client="Antigravity",
+                    request_id="create-key-1",
+                )
+            self.assertEqual(create_mismatch.exception.status, 409)
+            self.assertEqual(create_mismatch.exception.code, "idempotency_key_mismatch")
 
-            resumed = client.send_turn(
-                room_id="pay",
-                actor="developer",
-                action="review",
-                summary_primary="User chose 24-hour retry window; implemented TTL cutoff.",
-                summary_next="Final review by Codex.",
-            )
-            self.assertEqual(resumed["room"]["ball"], "reviewer")
-            self.assertEqual(resumed["turn"]["seq"], 4)
-
-    def test_duplicate_request_id_replays_receipt_across_restart_and_rejects_mismatched_payload(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp_str:
-            harness = SwappableServerHarness(Path(tmp_str) / "xreview.db")
-            client = harness.client(harness.admin_token)
-            client.create_room(title="Idempotency", developer_client="Antigravity", room_id="idem")
-
+            rid = r1["room_id"]
             first = client.send_turn(
-                room_id="idem",
+                room_id=rid,
                 actor="developer",
+                expected_turn_seq=0,
                 summary_primary="Step 1 done.",
                 summary_next="Step 2 left.",
                 request_id="req-fixed-1",
@@ -209,9 +343,11 @@ class RoomsAndTurnsTest(unittest.TestCase):
             harness.restart()
             client = harness.client(harness.admin_token)
 
+            # Even though room is now at turn_count=1 and ball=reviewer, exact retry with expected_turn_seq=0 replays!
             replayed = client.send_turn(
-                room_id="idem",
+                room_id=rid,
                 actor="developer",
+                expected_turn_seq=0,
                 summary_primary="Step 1 done.",
                 summary_next="Step 2 left.",
                 request_id="req-fixed-1",
@@ -222,8 +358,9 @@ class RoomsAndTurnsTest(unittest.TestCase):
 
             with self.assertRaises(RemoteAPIError) as mismatch:
                 client.send_turn(
-                    room_id="idem",
+                    room_id=rid,
                     actor="developer",
+                    expected_turn_seq=0,
                     summary_primary="Different text under same request_id.",
                     summary_next="Step 2 left.",
                     request_id="req-fixed-1",
@@ -231,21 +368,121 @@ class RoomsAndTurnsTest(unittest.TestCase):
             self.assertEqual(mismatch.exception.status, 409)
             self.assertEqual(mismatch.exception.code, "idempotency_key_mismatch")
 
-    def test_existing_legacy_sqlite_file_accepts_new_rooms_table_cleanly(self) -> None:
+    def test_in_place_upgrade_of_pre_snapshot_v2_database_preserves_active_room(self) -> None:
+        """Scenario 8 & live server upgrade: upgrading an existing DB without new columns keeps live rooms intact."""
         with tempfile.TemporaryDirectory() as tmp_str:
             db_path = Path(tmp_str) / "xreview.db"
             conn = sqlite3.connect(str(db_path))
-            conn.execute("CREATE TABLE sessions (session_id TEXT PRIMARY KEY, title TEXT NOT NULL)")
-            conn.execute("INSERT INTO sessions VALUES ('old-1', 'Legacy session')")
+            conn.executescript(
+                """
+                CREATE TABLE sessions (session_id TEXT PRIMARY KEY, title TEXT NOT NULL);
+                CREATE TABLE rooms (
+                    room_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    developer_client TEXT NOT NULL,
+                    reviewer_client TEXT NOT NULL DEFAULT '',
+                    ball TEXT NOT NULL,
+                    turn_count INTEGER NOT NULL DEFAULT 0,
+                    event_seq INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    ball_updated_at REAL NOT NULL
+                );
+                CREATE TABLE turns (
+                    turn_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    room_id TEXT NOT NULL REFERENCES rooms(room_id),
+                    seq INTEGER NOT NULL,
+                    actor TEXT NOT NULL,
+                    client_name TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    ball_after TEXT NOT NULL,
+                    summary_primary TEXT NOT NULL,
+                    summary_next TEXT NOT NULL,
+                    details TEXT NOT NULL DEFAULT '',
+                    request_id TEXT NOT NULL,
+                    payload_hash TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    UNIQUE (room_id, seq),
+                    UNIQUE (room_id, actor, request_id)
+                );
+                CREATE TABLE room_events (
+                    event_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    room_id TEXT NOT NULL REFERENCES rooms(room_id),
+                    event_type TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
+                INSERT INTO rooms VALUES ('room-mig', 'Live room', 'Antigravity', 'Codex', 'developer', 2, 3, 100.0, 200.0, 200.0);
+                INSERT INTO turns VALUES (1, 'room-mig', 1, 'developer', 'Antigravity', 'review', 'reviewer', 'S1', 'N1', 'D1', 'r1', 'h1', 100.0);
+                INSERT INTO turns VALUES (2, 'room-mig', 2, 'reviewer', 'Codex', 'return', 'developer', 'S2', 'N2', 'D2', 'r2', 'h2', 200.0);
+                INSERT INTO room_events VALUES (1, 'room-mig', 'room_created', 100.0);
+                INSERT INTO room_events VALUES (2, 'room-mig', 'reviewer_joined', 150.0);
+                INSERT INTO room_events VALUES (3, 'room-mig', 'turn_return', 200.0);
+                """
+            )
             conn.commit()
             conn.close()
 
             harness = SwappableServerHarness(db_path)
-            room = harness.client(harness.admin_token).create_room(
-                title="Coexists with legacy tables",
-                developer_client="Antigravity",
+            self.addCleanup(harness.close)
+            client = harness.client(harness.admin_token)
+
+            loaded = client.get_room("room-mig")
+            self.assertEqual(loaded["turn_count"], 2)
+            self.assertEqual(loaded["ball"], "developer")
+
+            sent = client.send_turn(
+                room_id="room-mig",
+                actor="author",
+                expected_turn_seq=2,
+                summary_primary="Addressed all 16 findings.",
+                summary_next="Re-review updated commit.",
             )
-            self.assertEqual(room["ball"], "developer")
+            self.assertEqual(sent["turn"]["seq"], 3)
+            self.assertEqual(sent["room"]["ball"], "reviewer")
+
+    def test_consistent_read_snapshot_under_concurrent_turn_appends(self) -> None:
+        """Scenario 8: concurrent get_room calls never mix turn_count=N with turns of length N+1."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            harness = SwappableServerHarness(Path(tmp_str) / "xreview.db")
+            self.addCleanup(harness.close)
+            store = harness.store
+            store.create_room({"title": "MVCC consistency", "room_id": "mvcc"})
+
+            inconsistencies: list[str] = []
+            stop_readers = threading.Event()
+
+            def _reader() -> None:
+                while not stop_readers.is_set():
+                    view = store.get_room("mvcc")
+                    turns = view["turns"]
+                    latest = view["latest_turn"]
+                    if view["turn_count"] != len(turns):
+                        inconsistencies.append(f"turn_count={view['turn_count']} vs len={len(turns)}")
+                    if latest is not None and view["ball"] != latest["ball_after"]:
+                        inconsistencies.append(f"ball={view['ball']} vs latest={latest['ball_after']}")
+
+            readers = [threading.Thread(target=_reader, daemon=True) for _ in range(3)]
+            for t in readers:
+                t.start()
+
+            try:
+                for step in range(24):
+                    actor = "developer" if step % 2 == 0 else "reviewer"
+                    store.add_turn(
+                        "mvcc",
+                        {
+                            "actor": actor,
+                            "expected_turn_seq": step,
+                            "summary_primary": f"Step {step + 1}",
+                            "summary_next": "Next",
+                        },
+                    )
+            finally:
+                stop_readers.set()
+                for t in readers:
+                    t.join(timeout=2.0)
+
+            self.assertEqual(inconsistencies, [])
 
 
 if __name__ == "__main__":

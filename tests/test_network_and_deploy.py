@@ -36,6 +36,7 @@ class NetworkAndDeployTest(unittest.TestCase):
                 turn = anon.send_turn(
                     room_id=room["room_id"],
                     actor="author",
+                    expected_turn_seq=0,
                     summary_primary="Prepared findings.",
                     summary_next="Check conclusions.",
                 )

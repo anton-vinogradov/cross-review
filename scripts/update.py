@@ -77,8 +77,39 @@ def check_source() -> None:
         raise ValueError("updates require the main branch")
 
 
+def _is_generated_bytecode_path(rel_path: str) -> bool:
+    cleaned = rel_path.strip("/")
+    if not cleaned:
+        return False
+    parts = Path(cleaned).parts
+    if "__pycache__" in parts:
+        return True
+    return cleaned.endswith((".pyc", ".pyo"))
+
+
 def check_clean() -> None:
-    if git("status", "--porcelain", "--untracked-files=all", "--ignored").stdout:
+    raw = git(
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+        "--ignored",
+    ).stdout
+    if not raw:
+        return
+    tokens = raw.split("\0")
+    idx = 0
+    while idx < len(tokens):
+        entry = tokens[idx]
+        idx += 1
+        if not entry:
+            continue
+        status = entry[:2]
+        rel_path = entry[3:]
+        if status[0] in ("R", "C") and idx < len(tokens):
+            idx += 1
+        if status == "!!" and _is_generated_bytecode_path(rel_path):
+            continue
         raise ValueError("local changes or extra files preserved; update skipped")
 
 

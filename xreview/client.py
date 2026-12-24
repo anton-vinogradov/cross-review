@@ -17,7 +17,7 @@ from urllib.request import Request, urlopen
 import uuid
 
 from .server import ReviewHTTPApp, make_handler_class
-from .store import normalize_role
+from .store import actionable_balls_for_role, normalize_role
 
 
 class RemoteAPIError(Exception):
@@ -34,6 +34,14 @@ class NetworkTransportError(Exception):
     """Raised when a connection failure prevents receiving a response."""
 
 
+class ListenTimeoutError(Exception):
+    """Raised when `listen_for_ball` reaches `overall_timeout_sec` before an actionable ball arrives."""
+
+    def __init__(self, message: str, room: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.room = room
+
+
 @dataclass(frozen=True)
 class SseEvent:
     event: str
@@ -47,9 +55,17 @@ TransportCallable = Callable[
 ]
 
 SseOpenerCallable = Callable[
-    [str, dict[str, str], float],
+    [str, dict[str, str], float, float | None],
     Any,  # context manager yielding Iterator[bytes] (raw lines)
 ]
+
+
+def _unwrap_permission_error(exc: BaseException) -> PermissionError | None:
+    if isinstance(exc, PermissionError):
+        return exc
+    if isinstance(exc, URLError) and isinstance(exc.reason, PermissionError):
+        return exc.reason
+    return None
 
 
 def urllib_transport(base_url: str) -> TransportCallable:
@@ -69,6 +85,11 @@ def urllib_transport(base_url: str) -> TransportCallable:
         except HTTPError as exc:
             return exc.code, exc.read()
         except (URLError, TimeoutError, OSError) as exc:
+            perm = _unwrap_permission_error(exc)
+            if perm is not None:
+                raise PermissionError(
+                    "sandbox blocked outbound HTTP connection; run xreview.cli outside the sandbox"
+                ) from perm
             raise NetworkTransportError(str(exc)) from exc
 
     return _send
@@ -87,14 +108,53 @@ def _raise_for_non_200_response(resp: http.client.HTTPResponse) -> None:
     )
 
 
-def _iter_response_lines(resp: http.client.HTTPResponse) -> Iterator[bytes]:
+def _close_http_response_immediately(resp: http.client.HTTPResponse | None) -> None:
+    if resp is None:
+        return
+    fp = getattr(resp, "fp", None)
+    raw = getattr(fp, "raw", None) if fp is not None else None
+    sock = getattr(raw, "_sock", None) if raw is not None else None
+    if sock is not None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+    try:
+        resp.close()
+    except OSError:
+        pass
+
+
+def _iter_response_lines(
+    resp: http.client.HTTPResponse,
+    raw_sock: socket.socket | None,
+    read_timeout: float,
+    deadline: float | None,
+) -> Iterator[bytes]:
     while True:
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ListenTimeoutError("listen timeout elapsed")
+            if raw_sock is not None:
+                try:
+                    raw_sock.settimeout(min(read_timeout, max(0.005, remaining)))
+                except OSError:
+                    pass
         try:
             line = resp.fp.readline()  # type: ignore[union-attr]
+        except TimeoutError as exc:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise ListenTimeoutError("listen timeout elapsed") from exc
+            raise NetworkTransportError(str(exc)) from exc
         except (OSError, http.client.HTTPException) as exc:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise ListenTimeoutError("listen timeout elapsed") from exc
             raise NetworkTransportError(str(exc)) from exc
         if not line:
             return
+        if deadline is not None and time.monotonic() >= deadline:
+            raise ListenTimeoutError("listen timeout elapsed")
         yield line
 
 
@@ -106,27 +166,54 @@ def http_sse_opener(base_url: str) -> SseOpenerCallable:
     base_prefix = parsed.path.rstrip("/")
 
     @contextmanager
-    def _open(path: str, headers: dict[str, str], read_timeout: float) -> Iterator[Iterator[bytes]]:
+    def _open(
+        path: str,
+        headers: dict[str, str],
+        read_timeout: float,
+        deadline: float | None = None,
+    ) -> Iterator[Iterator[bytes]]:
+        eff_connect_timeout = read_timeout
+        if deadline is not None:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise ListenTimeoutError("listen timeout elapsed")
+            eff_connect_timeout = min(read_timeout, max(0.01, rem))
+
         conn: http.client.HTTPConnection
         if use_tls:
             conn = http.client.HTTPSConnection(
-                host, port, timeout=read_timeout, context=ssl.create_default_context()
+                host, port, timeout=eff_connect_timeout, context=ssl.create_default_context()
             )
         else:
-            conn = http.client.HTTPConnection(host, port, timeout=read_timeout)
+            conn = http.client.HTTPConnection(host, port, timeout=eff_connect_timeout)
+        resp: http.client.HTTPResponse | None = None
+        raw_sock: socket.socket | None = None
         try:
             req_headers = dict(headers)
             req_headers.setdefault("Accept", "text/event-stream")
             conn.request("GET", base_prefix + path, headers=req_headers)
+            raw_sock = conn.sock
             resp = conn.getresponse()
             if resp.status != 200:
                 _raise_for_non_200_response(resp)
-            yield _iter_response_lines(resp)
-        except RemoteAPIError:
+            yield _iter_response_lines(resp, raw_sock, read_timeout, deadline)
+        except (RemoteAPIError, ListenTimeoutError):
             raise
+        except PermissionError as exc:
+            raise PermissionError(
+                "sandbox blocked outbound HTTP connection; run xreview.cli outside the sandbox"
+            ) from exc
         except (OSError, http.client.HTTPException) as exc:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise ListenTimeoutError("listen timeout elapsed") from exc
             raise NetworkTransportError(str(exc)) from exc
         finally:
+            _close_http_response_immediately(resp)
+            if raw_sock is not None:
+                try:
+                    raw_sock.close()
+                except OSError:
+                    pass
             conn.close()
 
     return _open
@@ -184,7 +271,15 @@ def socketpair_sse_opener(app_getter: Callable[[], ReviewHTTPApp]) -> SseOpenerC
         server_port = 8765
 
     @contextmanager
-    def _open(path: str, headers: dict[str, str], read_timeout: float) -> Iterator[Iterator[bytes]]:
+    def _open(
+        path: str,
+        headers: dict[str, str],
+        read_timeout: float,
+        deadline: float | None = None,
+    ) -> Iterator[Iterator[bytes]]:
+        if deadline is not None and (deadline - time.monotonic()) <= 0:
+            raise ListenTimeoutError("listen timeout elapsed")
+
         client_sock, server_sock = socket.socketpair()
         client_sock.settimeout(read_timeout)
         handler_cls = make_handler_class(app_getter())
@@ -203,6 +298,7 @@ def socketpair_sse_opener(app_getter: Callable[[], ReviewHTTPApp]) -> SseOpenerC
 
         conn = http.client.HTTPConnection("127.0.0.1", 8765, timeout=read_timeout)
         conn.sock = client_sock
+        resp: http.client.HTTPResponse | None = None
         try:
             req_headers = dict(headers)
             req_headers.setdefault("Host", "127.0.0.1:8765")
@@ -211,12 +307,15 @@ def socketpair_sse_opener(app_getter: Callable[[], ReviewHTTPApp]) -> SseOpenerC
             resp = conn.getresponse()
             if resp.status != 200:
                 _raise_for_non_200_response(resp)
-            yield _iter_response_lines(resp)
-        except RemoteAPIError:
+            yield _iter_response_lines(resp, client_sock, read_timeout, deadline)
+        except (RemoteAPIError, ListenTimeoutError):
             raise
         except (OSError, http.client.HTTPException) as exc:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise ListenTimeoutError("listen timeout elapsed") from exc
             raise NetworkTransportError(str(exc)) from exc
         finally:
+            _close_http_response_immediately(resp)
             try:
                 client_sock.shutdown(socket.SHUT_RDWR)
             except OSError:
@@ -327,6 +426,7 @@ class ReviewClient:
         reviewer_client: str = "",
         room_id: str | None = None,
         initial_turn: dict[str, Any] | None = None,
+        request_id: str | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "title": title,
@@ -338,6 +438,8 @@ class ReviewClient:
             payload["room_id"] = room_id
         if initial_turn is not None:
             payload["initial_turn"] = initial_turn
+        if request_id is not None:
+            payload["request_id"] = request_id
         return self._request("POST", "/api/rooms", payload=payload)["room"]
 
     def join_room(
@@ -356,6 +458,7 @@ class ReviewClient:
         self,
         room_id: str,
         actor: str,
+        expected_turn_seq: int,
         summary_primary: str,
         summary_next: str,
         details: str = "",
@@ -365,6 +468,7 @@ class ReviewClient:
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "actor": actor,
+            "expected_turn_seq": expected_turn_seq,
             "summary_primary": summary_primary,
             "summary_next": summary_next,
             "details": details,
@@ -383,6 +487,7 @@ class ReviewClient:
         after_seq: int | None = None,
         max_events: int | None = None,
         read_timeout: float = 45.0,
+        deadline: float | None = None,
     ) -> Iterator[Iterator[SseEvent]]:
         path = f"/api/rooms/{room_id}/events" if room_id else "/api/events"
         params: dict[str, Any] = {}
@@ -397,7 +502,7 @@ class ReviewClient:
         if after_seq is not None:
             headers["Last-Event-ID"] = str(after_seq)
 
-        with self._sse_opener(path, headers, read_timeout) as raw_lines:
+        with self._sse_opener(path, headers, read_timeout, deadline) as raw_lines:
             yield parse_sse_frames(raw_lines)
 
     def listen_for_ball(
@@ -408,10 +513,21 @@ class ReviewClient:
         read_timeout_sec: float = 45.0,
         reconnect_delay_sec: float = 1.0,
     ) -> dict[str, Any]:
-        """Listen on SSE push stream until ball reaches `role`, `operator_*`, or `done`."""
+        """Listen on SSE push stream until ball reaches `role`, own operator pause, or `done`."""
         canonical_role = normalize_role(role, "role")
-        target_balls = {canonical_role, "done", "operator_dev", "operator_rev"}
+        target_balls = actionable_balls_for_role(canonical_role)
         last_seq: int | None = None
+        last_seen_room: dict[str, Any] | None = None
+
+        if overall_timeout_sec is not None and overall_timeout_sec <= 0:
+            snap = self.get_room(room_id)
+            if snap.get("ball") in target_balls:
+                return snap
+            raise ListenTimeoutError(
+                f"ball is {snap.get('ball')!r}, not actionable for {canonical_role}",
+                room=snap,
+            )
+
         deadline = (
             (time.monotonic() + overall_timeout_sec)
             if overall_timeout_sec is not None
@@ -423,22 +539,39 @@ class ReviewClient:
             if deadline is not None:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    return self.get_room(room_id)
-                eff_read_timeout = min(read_timeout_sec, max(0.5, remaining))
+                    raise ListenTimeoutError(
+                        f"timed out waiting for ball ({canonical_role})",
+                        room=last_seen_room,
+                    )
+                eff_read_timeout = min(read_timeout_sec, max(0.01, remaining))
 
             try:
                 with self.stream_events(
                     room_id=room_id,
                     after_seq=last_seq,
                     read_timeout=eff_read_timeout,
+                    deadline=deadline,
                 ) as events:
                     for ev in events:
                         if ev.event_id is not None:
                             last_seq = ev.event_id
                         room = ev.data.get("room")
-                        if isinstance(room, dict) and room.get("ball") in target_balls:
-                            return room
+                        if isinstance(room, dict):
+                            last_seen_room = room
+                            if room.get("ball") in target_balls:
+                                return room
+            except ListenTimeoutError as exc:
+                if exc.room is None and last_seen_room is not None:
+                    raise ListenTimeoutError(str(exc), room=last_seen_room) from exc
+                raise
             except NetworkTransportError:
-                if deadline is not None and time.monotonic() >= deadline:
-                    raise
-                time.sleep(reconnect_delay_sec)
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise ListenTimeoutError(
+                            f"timed out waiting for ball ({canonical_role})",
+                            room=last_seen_room,
+                        )
+                    time.sleep(min(reconnect_delay_sec, remaining))
+                else:
+                    time.sleep(reconnect_delay_sec)
