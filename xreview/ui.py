@@ -116,9 +116,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       z-index: 20;
     }
     .topbar-inner {
-      max-width: 1120px;
-      margin: 0 auto;
-      padding: 12px 20px;
+      width: 100%;
+      padding: 10px clamp(16px, 2.4vw, 36px);
       display: flex;
       flex-direction: column;
       gap: 8px;
@@ -127,10 +126,17 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 12px;
+      gap: 14px;
       flex-wrap: wrap;
     }
     .brand-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      min-width: 0;
+    }
+    .brand-right {
       display: flex;
       align-items: center;
       gap: 10px;
@@ -286,16 +292,21 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     .tone-done .ball-chip-who { color: #aff5b4; }
 
     .page {
-      max-width: 1120px;
-      margin: 0 auto;
-      padding: 22px 20px 48px;
+      width: 100%;
+      padding: 20px clamp(16px, 2.4vw, 36px) 52px;
     }
 
     .section-head {
       display: flex;
-      align-items: baseline;
+      align-items: center;
       justify-content: space-between;
       margin-bottom: 14px;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .section-head-right {
+      display: inline-flex;
+      align-items: center;
       gap: 12px;
       flex-wrap: wrap;
     }
@@ -308,6 +319,29 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     .section-sub {
       font-size: 12px;
       color: #8b949e;
+    }
+    .overview-stats {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .stat-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 550;
+      background: #131b29;
+      border: 1px solid #243247;
+      color: #b7c5d8;
+    }
+    .stat-pill.is-alert {
+      background: #291c0d;
+      border-color: #b87908;
+      color: #fde2a3;
     }
 
     .empty-card, .auth-card {
@@ -388,18 +422,22 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       background: #171514;
     }
     .room-top {
-      display: flex;
-      align-items: flex-start;
-      justify-content: space-between;
-      gap: 14px;
-      flex-wrap: wrap;
-      margin-bottom: 11px;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      align-items: start;
+      gap: 16px;
+      margin-bottom: 12px;
+    }
+    .room-title-wrap {
+      min-width: 0;
     }
     .room-title {
       font-size: 16px;
       font-weight: 650;
       color: #f0f6fc;
-      margin: 0 0 3px 0;
+      margin: 0 0 6px 0;
+      line-height: 1.38;
+      word-break: break-word;
     }
     .subtask-sep {
       color: #586982;
@@ -410,6 +448,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       font-weight: 550;
     }
     .room-meta {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
       font-size: 12px;
       color: #8b949e;
     }
@@ -417,12 +459,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       display: inline-flex;
       align-items: center;
       gap: 8px;
-      padding: 6px 12px;
+      padding: 6px 13px;
       border-radius: 999px;
-      font-size: 12px;
+      font-size: 12.5px;
       font-weight: 600;
       border: 1px solid transparent;
       white-space: nowrap;
+      flex-shrink: 0;
     }
     .ball-badge-time {
       font-weight: 400;
@@ -431,25 +474,32 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     .summary-grid {
       display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 10px;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+      gap: 16px;
       background: #0d121c;
-      border: 1px solid #1c2534;
+      border: 1px solid #1c2636;
       border-radius: 10px;
-      padding: 11px 13px;
+      padding: 12px 15px;
     }
     .summary-grid.single {
       grid-template-columns: 1fr;
     }
+    .summary-col + .summary-col {
+      border-left: 1px solid #1b2535;
+      padding-left: 16px;
+    }
     .sum-item-label {
-      font-size: 12px;
-      font-weight: 600;
-      color: #8b949e;
-      margin-bottom: 2px;
+      font-size: 11.5px;
+      font-weight: 650;
+      letter-spacing: 0.01em;
+      color: #8b9bb0;
+      margin-bottom: 4px;
     }
     .sum-item-text {
-      font-size: 13px;
-      color: #dce4ee;
+      font-size: 13.8px;
+      line-height: 1.5;
+      color: #e6eef8;
+      word-break: break-word;
     }
     .room-foot {
       display: flex;
@@ -484,18 +534,25 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       margin-bottom: 14px;
       flex-wrap: wrap;
     }
+    .back-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
     .back-btn {
       background: #161e2d;
       border: 1px solid #283548;
       color: #c9d1d9;
-      padding: 6px 12px;
+      padding: 6px 13px;
       border-radius: 8px;
-      font-size: 12px;
-      font-weight: 500;
+      font-size: 12.5px;
+      font-weight: 550;
       cursor: pointer;
     }
     .back-btn:hover {
       border-color: #465a78;
+      color: #f0f6fc;
     }
     .link-box {
       display: flex;
@@ -507,6 +564,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       border-radius: 9px;
       font-size: 12px;
       color: #9fb0c7;
+      max-width: 100%;
+      min-width: 0;
+    }
+    .link-url {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
     }
     .copy-btn {
       background: #1d283a;
@@ -516,51 +581,109 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       border-radius: 6px;
       font-size: 12px;
       cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .copy-btn:hover {
+      border-color: #4e678c;
     }
 
+    .room-workspace {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 400px;
+      grid-template-areas:
+        "header side"
+        "feed   side";
+      gap: 16px 20px;
+      align-items: start;
+    }
+    .room-workspace.is-done {
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-areas:
+        "header"
+        "feed";
+    }
+    .room-header-area {
+      grid-area: header;
+      min-width: 0;
+    }
+    .room-feed-area {
+      grid-area: feed;
+      min-width: 0;
+    }
+    .room-side-col {
+      grid-area: side;
+      min-width: 0;
+      position: sticky;
+      top: 64px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
     .room-header-card {
       background: #121824;
       border: 1px solid #232f42;
       border-radius: 14px;
       padding: 16px 18px;
-      margin-bottom: 18px;
+    }
+    .room-header-top {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 12px;
     }
     .room-header-title {
       font-size: 19px;
       font-weight: 700;
       color: #f0f6fc;
-      margin: 0 0 4px 0;
+      margin: 0;
+      line-height: 1.35;
+      word-break: break-word;
+      flex: 1 1 360px;
+      min-width: 0;
     }
     .room-header-roles {
-      display: flex;
+      display: inline-flex;
       align-items: center;
-      gap: 8px;
+      gap: 6px;
       flex-wrap: wrap;
-      margin: 8px 0 14px 0;
+      flex-shrink: 0;
     }
     .banner-now {
       border-radius: 11px;
-      padding: 12px 15px;
+      padding: 11px 15px;
       border: 1px solid transparent;
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 12px;
+      gap: 14px;
       flex-wrap: wrap;
     }
     .banner-left {
       display: flex;
       align-items: center;
-      gap: 10px;
+      gap: 11px;
+      min-width: 0;
+      flex: 1 1 260px;
     }
     .banner-title {
       font-size: 14px;
       font-weight: 650;
     }
     .banner-hint {
-      font-size: 12px;
+      font-size: 12.5px;
       opacity: 0.9;
       margin-top: 2px;
+    }
+    .banner-timer {
+      font-size: 14px;
+      font-weight: 650;
+      padding: 3px 10px;
+      border-radius: 8px;
+      background: rgba(0, 0, 0, 0.24);
+      flex-shrink: 0;
     }
 
     .timeline {
@@ -573,7 +696,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       border: 1px solid #283548;
       border-radius: 13px;
       padding: 14px 16px;
-      margin-bottom: 18px;
+      margin-bottom: 0;
       position: relative;
     }
     .composer-input-wrap {
@@ -811,16 +934,87 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       border-bottom: 1px solid #1b2332;
     }
     .raw-body {
-      font-size: 12.5px;
-      color: #c9d1d9;
-      white-space: pre-wrap;
+      font-size: 13px;
+      color: #d0d8e4;
+      line-height: 1.56;
       word-break: break-word;
-      line-height: 1.5;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .raw-h {
+      font-size: 13.8px;
+      font-weight: 700;
+      color: #f0f6fc;
+      margin: 6px 0 2px 0;
+    }
+    .raw-p {
+      margin: 0;
+      white-space: pre-wrap;
+    }
+    .raw-li {
+      margin: 0;
+      padding-left: 14px;
+      position: relative;
+      white-space: pre-wrap;
+    }
+    .raw-li::before {
+      content: "•";
+      position: absolute;
+      left: 2px;
+      color: #58a6ff;
+    }
+    .raw-pre {
+      margin: 4px 0;
+      padding: 10px 12px;
+      background: #080c12;
+      border: 1px solid #1e293b;
+      border-radius: 8px;
+      overflow-x: auto;
+      font-size: 12px;
+      line-height: 1.48;
+      color: #dbe6f5;
+      white-space: pre;
+    }
+    .raw-inline-code {
+      background: #161f2e;
+      border: 1px solid #27354c;
+      border-radius: 5px;
+      padding: 1px 5px;
+      font-size: 12px;
+      color: #cae8ff;
+    }
+    .raw-strong {
+      color: #f0f6fc;
+      font-weight: 650;
     }
 
-    @media (max-width: 680px) {
+    @media (max-width: 1120px) {
+      .room-workspace {
+        grid-template-columns: 1fr;
+        grid-template-areas:
+          "header"
+          "side"
+          "feed";
+      }
+      .room-side-col {
+        position: static;
+      }
+    }
+    @media (max-width: 740px) {
+      .room-top {
+        grid-template-columns: 1fr;
+        gap: 10px;
+      }
       .summary-grid {
         grid-template-columns: 1fr;
+        gap: 10px;
+      }
+      .summary-col + .summary-col {
+        border-left: none;
+        padding-left: 0;
+        border-top: 1px solid #1b2535;
+        padding-top: 10px;
       }
     }
   </style>
@@ -841,12 +1035,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <span>Cross-Review</span>
           </button>
           <span class="brand-tag" id="topCountTag">загрузка...</span>
-          <span class="top-room-roles" id="topRoomRoles"></span>
         </div>
-        <span class="live-pill offline" id="ssePill">
-          <span class="live-dot"></span>
-          <span id="sseText">подключение...</span>
-        </span>
+        <div class="brand-right">
+          <span class="top-room-roles" id="topRoomRoles"></span>
+          <span class="live-pill offline" id="ssePill">
+            <span class="live-dot"></span>
+            <span id="sseText">подключение...</span>
+          </span>
+        </div>
       </div>
     </div>
   </header>
@@ -863,6 +1059,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     let eventSource = null;
     let overviewFilter = "active";
     let mentionMenuIndex = 0;
+    let activeMentionRefreshFn = null;
     const openDetailsKeys = new Set();
     const draftMessages = new Map();
     const sendingMessageRooms = new Set();
@@ -1133,7 +1330,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const dev = room.developer_client || "Автор";
       const rev = room.reviewer_client || "Ревьюер";
       const ws = resolveWorkState(room);
-      const sub = String(room.subtask || "").trim();
+      const turnsCount = Number(room.turn_count || 0);
+      const turnNote = turnsCount > 0 ? ("Ход #" + turnsCount + " · ") : "";
 
       if (room.ball === "reviewer") {
         if (ws === "in_progress") {
@@ -1142,9 +1340,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             hollowDot: false,
             since: room.ball_claimed_at || room.ball_updated_at || room.updated_at,
             badge: "В работе · " + rev,
-            hint: sub
-              ? (rev + " сейчас решает: «" + sub + "».")
-              : (rev + " принял ход и выполняет проверку.")
+            hint: turnNote + rev + " принял ход и выполняет проверку."
           };
         }
         return {
@@ -1155,7 +1351,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             ? ("Передано · ожидает " + rev)
             : "Передано · ждёт подключения по ссылке",
           hint: room.reviewer_client
-            ? (dev + " передал ход; " + rev + " ещё не приступил к работе.")
+            ? (turnNote + dev + " передал ход; ожидает подхвата на стороне " + rev + ".")
             : "Передай ссылку этой страницы во второй чат — он подключится и заберёт ход в работу."
         };
       }
@@ -1165,7 +1361,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           hollowDot: false,
           since: room.ball_updated_at || room.updated_at,
           badge: "Ждёт тебя в чате " + dev,
-          hint: "Перекидывание мяча остановлено. Ответь в открытом чате " + dev + " — после этого модели продолжат сами."
+          hint: "Пауза без зацикливания. Ответь в открытом чате " + dev + " — после этого модели продолжат сами."
         };
       }
       if (room.ball === "operator_rev") {
@@ -1174,7 +1370,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           hollowDot: false,
           since: room.ball_updated_at || room.updated_at,
           badge: "Ждёт тебя в чате " + rev,
-          hint: "Перекидывание мяча остановлено. Ответь в открытом чате " + rev + " — после этого модели продолжат сами."
+          hint: "Пауза без зацикливания. Ответь в открытом чате " + rev + " — после этого модели продолжат сами."
         };
       }
       if (room.ball === "done") {
@@ -1201,9 +1397,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           hollowDot: false,
           since: room.ball_claimed_at || room.ball_updated_at || room.updated_at,
           badge: "В работе · " + dev,
-          hint: sub
-            ? (dev + " сейчас решает: «" + sub + "».")
-            : (dev + " принял ход и готовит следующий шаг.")
+          hint: turnNote + dev + " работает над текущим шагом задачи."
         };
       }
       return {
@@ -1211,7 +1405,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         hollowDot: true,
         since: room.ball_updated_at || room.updated_at,
         badge: "Передано · ожидает " + dev,
-        hint: rev + " вернул ход; " + dev + " ещё не приступил к работе."
+        hint: turnNote + rev + " вернул ход; ожидает подхвата на стороне " + dev + "."
       };
     }
 
@@ -1449,6 +1643,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       grid.className = "summary-grid" + (single ? " single" : "");
 
       const left = document.createElement("div");
+      left.className = "summary-col";
       const lLab = document.createElement("div");
       lLab.className = "sum-item-label";
       lLab.textContent = leftLabel;
@@ -1460,6 +1655,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
       if (!single) {
         const right = document.createElement("div");
+        right.className = "summary-col";
         const rLab = document.createElement("div");
         rLab.className = "sum-item-label";
         rLab.textContent = rightLabel;
@@ -1470,6 +1666,118 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         grid.appendChild(right);
       }
       return grid;
+    }
+
+    function appendBoldRuns(parent, segment) {
+      const re = /\\*\\*([^*]+)\\*\\*/g;
+      let lastIdx = 0;
+      let m;
+      while ((m = re.exec(segment)) !== null) {
+        if (m.index > lastIdx) {
+          const preSpan = document.createElement("span");
+          preSpan.textContent = segment.slice(lastIdx, m.index);
+          parent.appendChild(preSpan);
+        }
+        const strong = document.createElement("strong");
+        strong.className = "raw-strong";
+        strong.textContent = m[1];
+        parent.appendChild(strong);
+        lastIdx = m.index + m[0].length;
+      }
+      if (lastIdx < segment.length) {
+        const tailSpan = document.createElement("span");
+        tailSpan.textContent = segment.slice(lastIdx);
+        parent.appendChild(tailSpan);
+      }
+    }
+
+    function appendInlineCodeFormatted(parent, text) {
+      const str = String(text || "");
+      const re = /`([^`\\n]+)`/g;
+      let lastIdx = 0;
+      let m;
+      while ((m = re.exec(str)) !== null) {
+        if (m.index > lastIdx) {
+          appendBoldRuns(parent, str.slice(lastIdx, m.index));
+        }
+        const code = document.createElement("code");
+        code.className = "raw-inline-code mono";
+        code.textContent = m[1];
+        parent.appendChild(code);
+        lastIdx = m.index + m[0].length;
+      }
+      if (lastIdx < str.length) {
+        appendBoldRuns(parent, str.slice(lastIdx));
+      }
+    }
+
+    function renderStructuredDetails(container, rawText) {
+      const lines = String(rawText || "").split("\\n");
+      let inFence = false;
+      let fenceBuf = [];
+      let paraBuf = [];
+
+      function flushPara() {
+        if (paraBuf.length === 0) return;
+        const p = document.createElement("div");
+        p.className = "raw-p";
+        appendInlineCodeFormatted(p, paraBuf.join("\\n"));
+        container.appendChild(p);
+        paraBuf = [];
+      }
+
+      for (let i = 0; i < lines.length; i += 1) {
+        const line = lines[i];
+        const trimmed = line.trim();
+        if (trimmed.startsWith("```")) {
+          flushPara();
+          if (inFence) {
+            const pre = document.createElement("pre");
+            pre.className = "raw-pre mono";
+            pre.textContent = fenceBuf.join("\\n");
+            container.appendChild(pre);
+            fenceBuf = [];
+            inFence = false;
+          } else {
+            inFence = true;
+          }
+          continue;
+        }
+        if (inFence) {
+          fenceBuf.push(line);
+          continue;
+        }
+        if (!trimmed) {
+          flushPara();
+          continue;
+        }
+        const hMatch = trimmed.match(/^(#{1,4})\\s+(.+)$/);
+        if (hMatch) {
+          flushPara();
+          const h = document.createElement("div");
+          h.className = "raw-h";
+          appendInlineCodeFormatted(h, hMatch[2]);
+          container.appendChild(h);
+          continue;
+        }
+        const liMatch = line.match(/^\\s*(?:[-*]|\\d+\\.)\\s+(.+)$/);
+        if (liMatch) {
+          flushPara();
+          const li = document.createElement("div");
+          li.className = "raw-li";
+          appendInlineCodeFormatted(li, liMatch[1]);
+          container.appendChild(li);
+          continue;
+        }
+        paraBuf.push(line);
+      }
+      flushPara();
+      if (fenceBuf.length > 0) {
+        const pre = document.createElement("pre");
+        pre.className = "raw-pre mono";
+        pre.textContent = fenceBuf.join("\\n");
+        container.appendChild(pre);
+      }
     }
 
     function renderTopBar() {
@@ -1544,6 +1852,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     function renderOverview(root) {
       const activeRooms = rooms.filter((r) => r.ball !== "done");
       const doneCount = rooms.length - activeRooms.length;
+      const pausedCount = activeRooms.filter((r) => r.ball === "operator_dev" || r.ball === "operator_rev").length;
+      const inProgressCount = activeRooms.filter((r) => resolveWorkState(r) === "in_progress").length;
+      const waitingPickupCount = activeRooms.filter((r) => resolveWorkState(r) === "handed_off").length;
       const visibleRooms = overviewFilter === "active" ? activeRooms : rooms;
 
       const head = document.createElement("div");
@@ -1551,6 +1862,25 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const h1 = document.createElement("h1");
       h1.className = "section-title";
       h1.textContent = overviewFilter === "active" ? "Активные ревью" : "Все чаты кросс-ревью";
+
+      const headRight = document.createElement("div");
+      headRight.className = "section-head-right";
+
+      if (activeRooms.length > 0) {
+        const stats = document.createElement("div");
+        stats.className = "overview-stats";
+        if (pausedCount > 0) {
+          const pAlert = document.createElement("span");
+          pAlert.className = "stat-pill is-alert";
+          pAlert.textContent = "Нужен ответ человека: " + pausedCount;
+          stats.appendChild(pAlert);
+        }
+        const pWork = document.createElement("span");
+        pWork.className = "stat-pill";
+        pWork.textContent = "В работе: " + inProgressCount + " · ожидает подхвата: " + waitingPickupCount;
+        stats.appendChild(pWork);
+        headRight.appendChild(stats);
+      }
 
       const filterBar = document.createElement("div");
       filterBar.className = "filter-tabs";
@@ -1574,8 +1904,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         render();
       });
       filterBar.append(btnActive, btnAll);
+      headRight.appendChild(filterBar);
 
-      head.append(h1, filterBar);
+      head.append(h1, headRight);
       root.appendChild(head);
 
       if (rooms.length === 0) {
@@ -1619,13 +1950,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         top.className = "room-top";
 
         const titleWrap = document.createElement("div");
+        titleWrap.className = "room-title-wrap";
         const title = document.createElement("h2");
         title.className = "room-title";
         populateChatHeadingNode(title, room);
         const meta = document.createElement("div");
         meta.className = "room-meta";
-        const revLabel = room.reviewer_client || "ждёт открытия ссылки";
-        meta.textContent = "Автор: " + room.developer_client + " · Ревьюер: " + revLabel;
+        makeRoleBadgesNodes(room).forEach((b) => meta.appendChild(b));
         titleWrap.append(title, meta);
 
         const badge = document.createElement("div");
@@ -1676,20 +2007,35 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
 
     function renderRoom(root, roomId) {
+      activeMentionRefreshFn = null;
+      const room = mergeRoomForDetailView(roomId);
+
       const backRow = document.createElement("div");
       backRow.className = "back-row";
+
+      const backLeft = document.createElement("div");
+      backLeft.className = "back-left";
 
       const backBtn = document.createElement("button");
       backBtn.type = "button";
       backBtn.className = "back-btn";
       backBtn.textContent = "← Ко всем чатам";
       backBtn.addEventListener("click", () => navigateTo(null));
+      backLeft.appendChild(backBtn);
+
+      if (room) {
+        const opTotal = (room.operator_messages || []).length;
+        const statsTag = document.createElement("span");
+        statsTag.className = "stat-pill";
+        statsTag.textContent = "Переходов: " + room.turn_count + (opTotal > 0 ? (" · сообщений оператора: " + opTotal) : "");
+        backLeft.appendChild(statsTag);
+      }
 
       const fullUrl = window.location.origin + "/r/" + roomId;
       const linkBox = document.createElement("div");
       linkBox.className = "link-box";
       const urlSpan = document.createElement("span");
-      urlSpan.className = "mono";
+      urlSpan.className = "mono link-url";
       urlSpan.textContent = fullUrl;
       const copyBtn = document.createElement("button");
       copyBtn.type = "button";
@@ -1702,7 +2048,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         });
       });
       linkBox.append(urlSpan, copyBtn);
-      backRow.append(backBtn, linkBox);
+      backRow.append(backLeft, linkBox);
       root.appendChild(backRow);
 
       if (activeRoomMissing) {
@@ -1713,7 +2059,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         return;
       }
 
-      const room = mergeRoomForDetailView(roomId);
       if (!room) {
         if (historyLoadError) {
           const errBox = document.createElement("div");
@@ -1729,17 +2074,29 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         return;
       }
 
+      const isDone = room.ball === "done";
+      const workspace = document.createElement("div");
+      workspace.className = "room-workspace" + (isDone ? " is-done" : "");
+      const headerArea = document.createElement("div");
+      headerArea.className = "room-header-area";
+      const feedArea = document.createElement("div");
+      feedArea.className = "room-feed-area";
+      const sideCol = document.createElement("aside");
+      sideCol.className = "room-side-col";
+
       const info = describeBall(room);
       const headerCard = document.createElement("div");
       headerCard.className = "room-header-card";
 
+      const headerTop = document.createElement("div");
+      headerTop.className = "room-header-top";
       const h1 = document.createElement("h1");
       h1.className = "room-header-title";
       populateChatHeadingNode(h1, room);
-
       const roles = document.createElement("div");
       roles.className = "room-header-roles";
       makeRoleBadgesNodes(room).forEach((b) => roles.appendChild(b));
+      headerTop.append(h1, roles);
 
       const banner = document.createElement("div");
       banner.className = "banner-now " + info.tone;
@@ -1759,9 +2116,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       bLeft.append(bDot, bTexts);
 
       const bRight = document.createElement("span");
-      bRight.className = "mono ball-chip-who";
-      bRight.style.fontSize = "12px";
-      if (room.ball === "done") {
+      bRight.className = "mono ball-chip-who banner-timer";
+      if (isDone) {
         bRight.textContent = "переходов: " + room.turn_count;
       } else {
         bRight.classList.add("js-elapsed");
@@ -1771,17 +2127,19 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
 
       banner.append(bLeft, bRight);
-      headerCard.append(h1, roles, banner);
-      root.appendChild(headerCard);
+      headerCard.append(headerTop, banner);
+      headerArea.appendChild(headerCard);
 
       if (historyLoadError) {
         const warn = document.createElement("div");
         warn.className = "history-warn";
         warn.textContent = "Не удалось догрузить полную историю переходов (" + historyLoadError + "). Показана актуальная сводка из потока событий.";
-        root.appendChild(warn);
+        warn.style.marginTop = "14px";
+        warn.style.marginBottom = "0";
+        headerArea.appendChild(warn);
       }
 
-      if (room.ball !== "done") {
+      if (!isDone) {
         const comp = document.createElement("form");
         comp.className = "composer-card";
 
@@ -1790,14 +2148,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         const compTitle = document.createElement("h2");
         compTitle.className = "composer-title";
         compTitle.textContent = "Написать сообщение в комнату";
-        const compHint = document.createElement("span");
+        const compHint = document.createElement("div");
         compHint.className = "composer-hint";
         if (room.ball === "operator_dev") {
-          compHint.textContent = "Набери @ для выбора адресата · чтобы снять паузу, также ответь в чате " + (room.developer_client || "Автора");
+          compHint.textContent = "Набери @ для выбора адресата · для снятия паузы также ответь в чате " + (room.developer_client || "Автора");
         } else if (room.ball === "operator_rev") {
-          compHint.textContent = "Набери @ для выбора адресата · чтобы снять паузу, также ответь в чате " + (room.reviewer_client || "Ревьюера");
+          compHint.textContent = "Набери @ для выбора адресата · для снятия паузы также ответь в чате " + (room.reviewer_client || "Ревьюера");
         } else {
-          compHint.textContent = "Набери @ для автоподстановки (@автор / @ревьюер / @all) · закрыть ревью без учёта сообщения нельзя";
+          compHint.textContent = "Набери @ для автоподстановки · без прочтения твоего сообщения закрыть комнату нельзя";
         }
         compHead.append(compTitle, compHint);
 
@@ -1811,7 +2169,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         const ta = document.createElement("textarea");
         ta.id = "operatorMsgInput";
         ta.className = "composer-textarea";
-        ta.placeholder = "Поделиться мыслью или адресовать через @ конкретной модели... (⌘/Ctrl + Enter — отправить)";
+        ta.placeholder = "Мысль для обеих моделей или @адресат... (⌘/Ctrl + Enter — отправить)";
         const curDraft = draftMessages.get(room.room_id) || "";
         ta.value = curDraft;
         const isSending = sendingMessageRooms.has(room.room_id);
@@ -2002,9 +2360,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
         compFoot.append(leftFoot, sendBtn);
         comp.append(compHead, quickRow, inputWrap, compFoot);
-        comp._refreshMentionMenu = refreshMentionMenu;
-        root.appendChild(comp);
+        activeMentionRefreshFn = refreshMentionMenu;
+        sideCol.appendChild(comp);
       }
+
+      const turns = room.turns || [];
+      const opMsgs = room.operator_messages || [];
+      const detailTurns = turns.filter((t) => Boolean(t.details));
+      const allExpanded = detailTurns.length > 0 && detailTurns.every((t) => openDetailsKeys.has(room.room_id + ":" + t.seq));
 
       const secHead = document.createElement("div");
       secHead.className = "section-head";
@@ -2012,14 +2375,34 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       secTitle.className = "section-title";
       secTitle.style.fontSize = "15px";
       secTitle.textContent = "Переходы мяча и твои сообщения";
+
+      const secRight = document.createElement("div");
+      secRight.className = "section-head-right";
       const secSub = document.createElement("span");
       secSub.className = "section-sub";
-      secSub.textContent = "Свежие записи сверху · техническое сообщение для модели свёрнуто внутри шага";
-      secHead.append(secTitle, secSub);
-      root.appendChild(secHead);
+      secSub.textContent = "Свежие записи сверху";
+      secRight.appendChild(secSub);
 
-      const turns = room.turns || [];
-      const opMsgs = room.operator_messages || [];
+      if (detailTurns.length > 0) {
+        const toggleAllBtn = document.createElement("button");
+        toggleAllBtn.type = "button";
+        toggleAllBtn.id = "toggleAllDetailsBtn";
+        toggleAllBtn.className = "copy-btn";
+        toggleAllBtn.textContent = allExpanded ? "Свернуть все детали" : "Развернуть все детали";
+        toggleAllBtn.addEventListener("click", () => {
+          detailTurns.forEach((t) => {
+            const k = room.room_id + ":" + t.seq;
+            if (allExpanded) openDetailsKeys.delete(k);
+            else openDetailsKeys.add(k);
+          });
+          render();
+        });
+        secRight.appendChild(toggleAllBtn);
+      }
+
+      secHead.append(secTitle, secRight);
+      feedArea.appendChild(secHead);
+
       const entries = [];
       turns.forEach((t) => {
         entries.push({ kind: "turn", anchorSeq: Number(t.seq || 0), subOrder: 0, itemOrder: Number(t.seq || 0), turn: t });
@@ -2034,7 +2417,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         const waitCard = document.createElement("div");
         waitCard.className = "empty-card";
         waitCard.textContent = "Переходов пока не было. Передай ссылку выше во второй чат — здесь появятся короткие сводки каждого перехода.";
-        root.appendChild(waitCard);
+        feedArea.appendChild(waitCard);
+        if (isDone) workspace.append(headerArea, feedArea);
+        else workspace.append(headerArea, sideCol, feedArea);
+        root.appendChild(workspace);
         return;
       }
 
@@ -2129,7 +2515,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           sum.textContent = "Техническое сообщение для модели";
           const rawBody = document.createElement("div");
           rawBody.className = "raw-body";
-          rawBody.textContent = t.details;
+          renderStructuredDetails(rawBody, t.details);
           det.append(sum, rawBody);
           card.appendChild(det);
         }
@@ -2137,7 +2523,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         timeline.appendChild(card);
       });
 
-      root.appendChild(timeline);
+      feedArea.appendChild(timeline);
+      if (isDone) workspace.append(headerArea, feedArea);
+      else workspace.append(headerArea, sideCol, feedArea);
+      root.appendChild(workspace);
     }
 
     function render() {
@@ -2164,10 +2553,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             if (typeof nextInput.setSelectionRange === "function" && selStart !== null && selEnd !== null) {
               try { nextInput.setSelectionRange(selStart, selEnd); } catch (e) {}
             }
-            for (const ch of root.children) {
-              if (ch && typeof ch._refreshMentionMenu === "function") {
-                ch._refreshMentionMenu();
-              }
+            if (typeof activeMentionRefreshFn === "function") {
+              activeMentionRefreshFn();
             }
           }
         }

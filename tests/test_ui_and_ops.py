@@ -707,6 +707,18 @@ vm.runInContext(uiCode, sandbox);
     assert.strictEqual(sandbox.inferDraftTargetRole(fakeRoom, "@author проверь"), "author");
     assert.strictEqual(sandbox.inferDraftTargetRole(fakeRoom, "@reviewer проверь"), "reviewer");
   }
+
+  // 8. User Req 9: full-width layout CSS invariants, toggle-all details button, and XSS-safe structured details rendering!
+  const detContainer = documentObj.createElement("div");
+  sandbox.renderStructuredDetails(
+    detContainer,
+    "# Heading `code`\n- item <img src=x onerror=alert(1)>\n```sh\nbin/xreview status\n```"
+  );
+  assert.strictEqual(detContainer.children.length, 3, "structured details must render heading, bullet, and fenced block");
+  assert.strictEqual(detContainer.children[0].className, "raw-h");
+  assert.strictEqual(detContainer.children[1].className, "raw-li");
+  assert(detContainer.children[1].textContent.includes("<img src=x onerror=alert(1)>"), "raw HTML tags in details must stay literal text");
+  assert.strictEqual(detContainer.children[2].tagName, "PRE");
 })().catch(err => {
   console.error(err);
   process.exit(1);
