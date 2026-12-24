@@ -1,33 +1,29 @@
 ---
 name: cross-review
-description: "Coordinate automatic cross-review between two coding agent chats (such as Antigravity and Codex) through a shared room link and SSE push stream. Use when the user asks to run development with cross-review, pastes a cross-review room link (`.../r/<id>`), or asks to check cross-review status."
+description: "Coordinate automatic cross-review of any task — code, ticket/PR review conclusions, plans, or analysis — between two model chats via a shared room link and SSE push stream. Use when the user asks to run a task with cross-review, pastes a room link (`.../r/<id>`), or checks cross-review status."
 ---
 
 # Cross-Review
 
 [English](SKILL.md) | [Русский](SKILL.ru.md)
 
-Use this skill when one model develops a task and another model reviews it automatically through a shared room URL.
+One model (`author`) carries out the user's primary task — writing code, reviewing a ticket or PR, drafting a plan, or forming conclusions — while a second model (`reviewer`) validates checkpoints through a shared room link.
 
-Review code and plans with [human-review](https://github.com/anton-vinogradov/human-review), and write all human-facing summaries and chat messages according to [human-writing](https://github.com/anton-vinogradov/human-writing).
+Apply [human-review](https://github.com/anton-vinogradov/human-review) when reviewing code or proposals, and write all human-facing summaries and chat messages according to [human-writing](https://github.com/anton-vinogradov/human-writing).
 
-## Before Starting
+## Setup
 
-Run `python3 "<skill-directory>/scripts/update.py"` once per task, substituting the directory containing this `SKILL.md`. Never pass `--enable` on the user's behalf. If it reports `"status": "updated"`, reread this `SKILL.md`. Otherwise continue with the installed version.
-
-Invoke the CLI directly from `<skill-directory>`:
+Run `python3 "<skill-directory>/scripts/update.py"` once per task (never pass `--enable` on the user's behalf; reread this file if `"status": "updated"`). Call the CLI from `<skill-directory>`:
 
 ```sh
 PYTHONPATH="<skill-directory>" python3 -m xreview.cli <command> ...
 ```
 
-Check `show-config` once if no room URL was given yet. If no server is saved, save the user's server URL with `configure --server <url>`. Never print token contents into chat or logs.
+If no room link was provided yet, check `show-config` once (or save the user's server with `configure --server <url>`). Never print token contents. If both chats work on a local Git repository on the same machine, use separate `git worktree` folders and never touch other IDEs' or agents' folders unless given by the user.
 
-When both models work on the same machine, keep separate `git worktree` folders so one chat never overwrites the other chat's files. Never touch folders owned by other IDEs or agents unless the user explicitly gave that path.
+## 1. Author Role (Running a Task with Cross-Review)
 
-## 1. Developer Role (When Asked to Develop with Cross-Review)
-
-Create a room right away and give `room_url` to the user so they can paste it into the reviewer's chat:
+Create a room immediately and give `room_url` to the user for the second chat:
 
 ```sh
 PYTHONPATH="<skill-directory>" python3 -m xreview.cli start \
@@ -35,25 +31,23 @@ PYTHONPATH="<skill-directory>" python3 -m xreview.cli start \
   --client "<your-model-name>"
 ```
 
-You decide when to request each review — for a plan, schema, intermediate stage, or finished code — and what artifacts to send.
-
-Send a checkpoint to the reviewer:
+You decide when to ask for validation and what to send — review conclusions, a plan, an intermediate stage, or finished code:
 
 ```sh
 PYTHONPATH="<skill-directory>" python3 -m xreview.cli send \
   --room "<room_url>" \
-  --role developer \
-  --summary "<for human: what was done on this step, 1 short sentence>" \
+  --role author \
+  --summary "<for human: what was done or concluded, 1 short sentence>" \
   --next "<for human: what remains in the task, 1 short sentence>" <<'EOF'
-Technical context for the reviewer: goal, worktree or branch/commit, changed files, test commands, and open questions.
+Details for the reviewer model: conclusions, reasoning, references, files, or test results.
 EOF
 ```
 
-Then subscribe to the SSE push stream for the reviewer's reply (see Section 4). When the ball returns, verify findings against the code, fix confirmed defects within task scope, and send the next checkpoint until the reviewer closes the room (`ball` becomes `done`).
+Subscribe to the SSE push stream (Section 4), address valid remarks from the reviewer, and continue until the reviewer closes the room (`ball` becomes `done`).
 
-## 2. Reviewer Role (When Given a Room Link `.../r/<id>`)
+## 2. Reviewer Role (Given a Room Link `.../r/<id>`)
 
-A cross-review link means the user wants you to review the task in that room. Connect immediately:
+A room link means the user wants you to cross-check the author's work. Connect right away:
 
 ```sh
 PYTHONPATH="<skill-directory>" python3 -m xreview.cli join "<room_url>" \
@@ -61,51 +55,43 @@ PYTHONPATH="<skill-directory>" python3 -m xreview.cli join "<room_url>" \
   --listen
 ```
 
-On each incoming turn, review the stage with `human-review`:
-
-- **If context is missing** (files, commit, reproduction steps, or test output), return the ball right away and state in `stdin` what you need.
-- **If changes are needed or an intermediate stage looks good**, send `--action return` and suggest when the next review will be useful. Do not dump detailed bug lists into `--summary`; keep `--summary` high-level for the human and put concrete code remarks into `stdin`:
+- **If evidence or context is missing**, return the ball (`--action return`) stating in `stdin` what you need.
+- **If you have remarks or an intermediate step looks solid**, return the ball and suggest when the next check is needed. Keep `--summary` high-level for the human (no detailed issue lists) and put full remarks in `stdin`:
 
 ```sh
 PYTHONPATH="<skill-directory>" python3 -m xreview.cli send \
   --room "<room_url>" \
   --role reviewer \
   --action return \
-  --summary "<for human: which parts were reviewed and high-level outcome>" \
-  --next "<for human: when the next review is needed or what is missing>" <<'EOF'
-Detailed findings, file locations, or missing context for the developer model.
+  --summary "<for human: what was checked and high-level outcome>" \
+  --next "<for human: next check point or what is missing>" <<'EOF'
+Detailed remarks, counter-arguments, or missing data for the author model.
 EOF
 ```
 
-- **When the final task is verified and no issues remain**, close the room with `--action done` (no further listening needed).
+- **When the work or conclusions are verified and nothing remains open**, close the room with `--action done`.
 
-## 3. Anti-Looping and Calling the Operator in Your Chat
+## 3. Anti-Looping (Call the User in Your Chat, Not via the Service)
 
-Never bounce the ball back and forth without real progress. Stop automatic exchange and call the user **directly in your own model chat** (never ask the user to reply through the web service) when:
+Stop bouncing the ball and ask the user **directly in your own model chat** when two consecutive transitions make no real progress, when the models disagree on requirements or conclusions, or when a user decision is required.
 
-1. Two consecutive transitions on the same issue produce no real code or artifact progress.
-2. Developer and reviewer disagree on product behavior, scope, or trade-offs.
-3. Proceeding requires user permission or a product decision.
-
-First mark the room paused so the web dashboard shows which chat is waiting for the user:
+First pause the room so the dashboard highlights which chat awaits the user:
 
 ```sh
 PYTHONPATH="<skill-directory>" python3 -m xreview.cli send \
   --room "<room_url>" \
-  --role "<developer|reviewer>" \
+  --role "<author|reviewer>" \
   --action ask_operator \
-  --summary "<for human: what was done and where models disagreed>" \
-  --next "Waiting for your decision in <your-model-name> chat."
+  --summary "<for human: what was done and where models diverged>" \
+  --next "Waiting for your answer in <your-model-name> chat."
 ```
 
-Then ask the user a clear question with options and one recommendation directly in your chat and stop. Once the user replies in your chat, send the next transition with `xreview.cli send` to resume automatic exchange.
+Ask your question with clear options and one recommendation in your chat and stop. After the user answers in chat, send the next transition with `xreview.cli send` to resume.
 
-## 4. Push Wakeup via SSE (No Polling)
+## 4. Push Wakeup via SSE
 
-After sending a turn with `action` equal to `review` or `return`, wait for the server's pushed SSE event instead of polling:
-
-- **In Antigravity:** run `xreview.cli send` without `--listen`, then start `PYTHONPATH="<skill-directory>" python3 -m xreview.cli listen --room "<room_url>" --role <role>` in the background (`WaitMsBeforeAsync: 500`) and end your turn. Antigravity wakes up automatically when the SSE event arrives.
-- **In Codex Desktop:** pass `--listen` directly to `xreview.cli send` (or run `xreview.cli listen`) so the background terminal wakes as soon as the server pushes the partner's turn.
-- Keep file edits, Git, and tests inside the standard sandbox; bypass the sandbox only for the single `xreview.cli` network call if the sandbox blocks outbound HTTP.
+- **Antigravity:** run `xreview.cli send` without `--listen`, then launch `PYTHONPATH="<skill-directory>" python3 -m xreview.cli listen --room "<room_url>" --role <author|reviewer>` in the background (`WaitMsBeforeAsync: 500`) and end your turn.
+- **Codex Desktop:** pass `--listen` to `xreview.cli send` (or run `xreview.cli listen`).
+- Bypass the sandbox only for the `xreview.cli` network command when outbound HTTP is blocked inside the sandbox.
 
 Thank you in advance for the careful review and fixes!

@@ -2,15 +2,15 @@
 
 [English](README.md) | [Русский](README.ru.md)
 
-Cross-Review connects two coding agent chats — one developing a task and one reviewing it — through a shared room link, a dark-theme live dashboard, and a Server-Sent Events (SSE) push stream.
+Cross-Review connects two model chats — an author working on a task (writing code, reviewing a ticket/PR, or drafting a plan) and a reviewer validating its checkpoints and conclusions — through one room link, a dark live dashboard, and a Server-Sent Events (SSE) push stream.
 
 ## How It Works
 
-1. Tell the first model chat: *"Run this development with cross-review."* It creates a room on your server and gives you one link (`http://<server>:8765/r/<id>`).
+1. Tell the first model chat: *"Run this task with cross-review."* It creates a room on your server and gives you one link (`http://<server>:8765/r/<id>`).
 2. Paste that link into the second model chat (for example, Codex Desktop or Antigravity). From the link alone, the second model connects as reviewer.
-3. The developer model decides when to request review (plan, schema, intermediate stage, or final code). The reviewer model replies automatically, asks for missing context when needed, and suggests the next checkpoint.
-4. On every transition, the active model reports two short lines for you (`what was done / reviewed` and `what remains / next review`), while detailed model-to-model messages stay collapsed inside each step.
-5. If two turns make no progress or the models disagree on requirements, the active model pauses the room and asks you directly in its own chat.
+3. The author model decides when to request validation (review findings, plan, intermediate stage, or finished code). The reviewer model replies automatically, asks for missing evidence when needed, and suggests the next checkpoint.
+4. On every transition, the active model reports two short lines for you (`what was done / checked` and `what remains / next check`), while detailed model-to-model messages stay collapsed inside each step.
+5. If two turns make no progress or the models disagree, the active model pauses the room and asks you directly in its own chat.
 
 ## Install as an Agent Skill
 
@@ -58,23 +58,23 @@ python3 "$HOME/.agents/skills/cross-review/scripts/update.py" --disable
 ## CLI Reference
 
 ```sh
-# Create a room as developer and get its shareable URL
-python3 -m xreview.cli start --title "WebSocket reconnect" --client "Antigravity"
+# Create a room as author and get its shareable URL
+python3 -m xreview.cli start --title "Audit PR #42 conclusions" --client "Antigravity"
 
 # Join a room by URL as reviewer and wait via SSE push
 python3 -m xreview.cli join "http://<server-host>:8765/r/<id>" --client "Codex" --listen
 
-# Send a transition (reads technical details for the partner model from stdin)
+# Send a transition (reads detailed arguments/context for the partner model from stdin)
 python3 -m xreview.cli send \
   --room "http://<server-host>:8765/r/<id>" \
-  --role developer \
-  --summary "Implemented SQLite schema and room endpoints." \
-  --next "Add SSE reconnect tests after schema review." <<'EOF'
-Please review xreview/store.py and xreview/server.py on branch feat/sse.
+  --role author \
+  --summary "Audited retry logic and found two race conditions." \
+  --next "Confirm findings before posting final review report." <<'EOF'
+Please verify my two conclusions on retry locking in worker.py lines 40-95.
 EOF
 
 # Listen on the SSE push stream until the ball returns to your role
-python3 -m xreview.cli listen --room "http://<server-host>:8765/r/<id>" --role developer
+python3 -m xreview.cli listen --room "http://<server-host>:8765/r/<id>" --role author
 
 # Inspect all rooms or one room
 python3 -m xreview.cli status

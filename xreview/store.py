@@ -20,7 +20,16 @@ LOGGER = logging.getLogger("xreview.store")
 ROOM_ID_RE = re.compile(r"^[A-Za-z0-9._-]{2,64}$")
 ROOM_ID_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"
 ROLES = frozenset({"developer", "reviewer"})
+ROLE_CHOICES = ("author", "developer", "reviewer")
 DEVELOPER_ACTIONS = frozenset({"review", "ask_operator", "done"})
+
+
+def normalize_role(value: Any, field_name: str = "role") -> str:
+    if value == "author" or value == "developer":
+        return "developer"
+    if value == "reviewer":
+        return "reviewer"
+    raise ValidationError(f"{field_name} must be 'author' ('developer') or 'reviewer'")
 REVIEWER_ACTIONS = frozenset({"return", "ask_operator", "done"})
 BALL_STATES = frozenset({"developer", "reviewer", "operator_dev", "operator_rev", "done"})
 
@@ -453,8 +462,7 @@ class ReviewStore:
         )
         requested_role = payload.get("role")
         if requested_role is not None:
-            if requested_role not in ROLES:
-                raise ValidationError("role must be 'developer' or 'reviewer'")
+            requested_role = normalize_role(requested_role, "role")
         else:
             requested_role = "reviewer"
 
@@ -509,9 +517,7 @@ class ReviewStore:
         token: str | None,
     ) -> dict[str, Any]:
         self.verify_token(token)
-        actor = payload.get("actor")
-        if actor not in ROLES:
-            raise ValidationError("actor must be 'developer' or 'reviewer'")
+        actor = normalize_role(payload.get("actor"), "actor")
 
         default_action = "review" if actor == "developer" else "return"
         action = str(payload.get("action") or default_action).strip()
@@ -783,8 +789,11 @@ class ReviewStore:
         room_id: str | None = None,
         include_turns: bool = False,
         stop_event: threading.Event | None = None,
+         abort_check: Callable[[], bool] | None = None,
     ) -> list[dict[str, Any]]:
         """Block until at least one new event > after_seq arrives or timeout/shutdown occurs."""
+        if self._closed or (stop_event and stop_event.is_set()) or (abort_check and abort_check()):
+            return []
         immediate = self.events_since(
             after_seq, room_id=room_id, include_turns=include_turns
         )
@@ -793,7 +802,11 @@ class ReviewStore:
 
         deadline = time.monotonic() + timeout_sec
         with self._cond:
-            while not self._closed and not (stop_event and stop_event.is_set()):
+            while (
+                not self._closed
+                and not (stop_event and stop_event.is_set())
+                and not (abort_check and abort_check())
+            ):
                 found = self.events_since(
                     after_seq, room_id=room_id, include_turns=include_turns
                 )
@@ -802,5 +815,5 @@ class ReviewStore:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return []
-                self._cond.wait(timeout=min(remaining, 1.0))
+                self._cond.wait(timeout=min(remaining, 0.5))
         return []

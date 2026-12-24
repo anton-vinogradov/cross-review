@@ -618,7 +618,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
 
     function describeBall(room) {
-      const dev = room.developer_client || "Разработчик";
+      const dev = room.developer_client || "Автор";
       const rev = room.reviewer_client || "Ревьюер";
       if (room.ball === "reviewer") {
         const who = room.reviewer_client ? ("Мяч у " + rev + " · ревью") : "Ждёт ревьюера по ссылке";
@@ -657,9 +657,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
       return {
         tone: "tone-dev",
-        chip: "Мяч у " + dev + " · пишет код",
+        chip: "Мяч у " + dev + " · в работе",
         badge: "Мяч у " + dev + " · работает над задачей",
-        hint: dev + " готовит следующий этап для ревью."
+        hint: dev + " готовит следующий шаг для проверки."
       };
     }
 
@@ -698,7 +698,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
 
     function describeTurnCard(room, t) {
-      const dev = room.developer_client || "Разработчик";
+      const dev = room.developer_client || "Автор";
       const rev = room.reviewer_client || "Ревьюер";
       if (t.action === "ask_operator") {
         return {
@@ -725,7 +725,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           cardClass: "turn-dev",
           pillClass: "role-dev",
           arrow: t.client_name + " → " + rev,
-          badge: "Разработчик запросил ревью",
+          badge: "Запросил проверку",
           leftLabel: "Что сделано",
           rightLabel: "Что осталось"
         };
@@ -734,7 +734,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         cardClass: "turn-rev",
         pillClass: "role-rev",
         arrow: t.client_name + " → " + dev,
-        badge: "Ревьюер вернул мяч разработчику",
+        badge: "Ревьюер вернул мяч",
         leftLabel: "Что пересмотрено",
         rightLabel: "Следующее ревью / что нужно"
       };
@@ -920,7 +920,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         const meta = document.createElement("div");
         meta.className = "room-meta";
         const revLabel = room.reviewer_client || "ждёт открытия ссылки";
-        meta.textContent = "Разработчик: " + room.developer_client + " · Ревьюер: " + revLabel;
+        meta.textContent = "Автор: " + room.developer_client + " · Ревьюер: " + revLabel;
         titleWrap.append(title, meta);
 
         const badge = document.createElement("div");
@@ -1020,7 +1020,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
       const roles = document.createElement("div");
       roles.className = "room-header-roles";
-      roles.textContent = "Разработчик: " + room.developer_client + " · Ревьюер: " + (room.reviewer_client || "ждёт открытия ссылки");
+      roles.textContent = "Автор: " + room.developer_client + " · Ревьюер: " + (room.reviewer_client || "ждёт открытия ссылки");
 
       const banner = document.createElement("div");
       banner.className = "banner-now " + info.tone;

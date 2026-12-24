@@ -17,6 +17,7 @@ from urllib.request import Request, urlopen
 import uuid
 
 from .server import ReviewHTTPApp, make_handler_class
+from .store import normalize_role
 
 
 class RemoteAPIError(Exception):
@@ -221,6 +222,7 @@ def socketpair_sse_opener(app_getter: Callable[[], ReviewHTTPApp]) -> SseOpenerC
             except OSError:
                 pass
             conn.close()
+            app_getter().store.notify_all()
             worker.join(timeout=2.0)
 
     return _open
@@ -407,7 +409,8 @@ class ReviewClient:
         reconnect_delay_sec: float = 1.0,
     ) -> dict[str, Any]:
         """Listen on SSE push stream until ball reaches `role`, `operator_*`, or `done`."""
-        target_balls = {role, "done", "operator_dev", "operator_rev"}
+        canonical_role = normalize_role(role, "role")
+        target_balls = {canonical_role, "done", "operator_dev", "operator_rev"}
         last_seq: int | None = None
         deadline = (
             (time.monotonic() + overall_timeout_sec)

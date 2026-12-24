@@ -13,7 +13,7 @@ from urllib.parse import urlparse
 import uuid
 
 from .client import ReviewClient
-from .store import ROLES
+from .store import ROLE_CHOICES, normalize_role
 
 ROOM_URL_PATH_RE = re.compile(r"^/(?:r|api/rooms)/([A-Za-z0-9._-]{2,64})/?$")
 
@@ -197,7 +197,8 @@ def cmd_join(args: argparse.Namespace) -> int:
     token = load_auth_token(args.token_file, cfg_dir)
     client = ReviewClient(base_url=server_url, token=token)
 
-    joined = client.join_room(room_id, client_name=args.client, role=args.role)
+    canonical_role = normalize_role(args.role, "role")
+    joined = client.join_room(room_id, client_name=args.client, role=canonical_role)
     room = joined["room"]
     role = joined["role"]
     room_url = f"{server_url}/r/{room_id}"
@@ -256,11 +257,12 @@ def cmd_send(args: argparse.Namespace) -> int:
     token = load_auth_token(args.token_file, cfg_dir)
     client = ReviewClient(base_url=server_url, token=token)
 
+    canonical_role = normalize_role(args.role, "role")
     details = _read_details(args)
     req_id = args.request_id or f"cli-{uuid.uuid4().hex}"
     res = client.send_turn(
         room_id=room_id,
-        actor=args.role,
+        actor=canonical_role,
         summary_primary=args.summary,
         summary_next=args.next,
         details=details,
@@ -289,13 +291,13 @@ def cmd_send(args: argparse.Namespace) -> int:
         flush=True,
     )
 
-    actionable_or_paused = {args.role, "done", "operator_dev", "operator_rev"}
+    actionable_or_paused = {canonical_role, "done", "operator_dev", "operator_rev"}
     if not args.listen or room["ball"] in actionable_or_paused:
         return 0
 
     ready_room = client.listen_for_ball(
         room_id,
-        role=args.role,
+        role=canonical_role,
         overall_timeout_sec=args.timeout,
     )
     print(
@@ -373,7 +375,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_start = sub.add_parser("start", parents=[common])
     p_start.add_argument("--title", required=True, help="Short task title shown in the room list")
-    p_start.add_argument("--client", default="Antigravity", help="Developer model/chat name")
+    p_start.add_argument("--client", default="Antigravity", help="Author model/chat name")
     p_start.add_argument("--reviewer", default="", help="Optional reviewer name if already known")
     p_start.add_argument("--room-id", default=None, help="Optional custom room slug")
     p_start.add_argument("--summary", default=None, help="Optional 1-line summary of first step done")
@@ -389,13 +391,13 @@ def main(argv: list[str] | None = None) -> int:
     p_join = sub.add_parser("join", parents=[common])
     p_join.add_argument("room", help="Room URL (http://.../r/<id>) or room_id")
     p_join.add_argument("--client", default="Codex", help="Your model/chat name")
-    p_join.add_argument("--role", choices=sorted(ROLES), default="reviewer")
+    p_join.add_argument("--role", choices=ROLE_CHOICES, default="reviewer")
     p_join.add_argument("--listen", action="store_true", help="Wait via SSE if ball is still with partner")
     p_join.add_argument("--timeout", type=float, default=None)
 
     p_send = sub.add_parser("send", parents=[common])
     p_send.add_argument("--room", required=True, help="Room URL or room_id")
-    p_send.add_argument("--role", required=True, choices=sorted(ROLES))
+    p_send.add_argument("--role", required=True, choices=ROLE_CHOICES)
     p_send.add_argument("--summary", required=True, help="1-line human summary: what was done or reviewed")
     p_send.add_argument("--next", required=True, help="1-line human summary: what remains or next review point")
     p_send.add_argument("--action", choices=["review", "return", "ask_operator", "done"], default=None)
@@ -409,7 +411,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_listen = sub.add_parser("listen", parents=[common])
     p_listen.add_argument("--room", required=True, help="Room URL or room_id")
-    p_listen.add_argument("--role", required=True, choices=sorted(ROLES))
+    p_listen.add_argument("--role", required=True, choices=ROLE_CHOICES)
     p_listen.add_argument("--timeout", type=float, default=None)
 
     p_status = sub.add_parser("status", parents=[common])

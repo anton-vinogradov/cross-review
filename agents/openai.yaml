@@ -1,4 +1,4 @@
 interface:
   display_name: "Cross-Review"
-  short_description: "Automatic cross-review between two coding agent chats via a room link and SSE push"
-  default_prompt: "Use $cross-review to create a cross-review room for this task or join the provided room URL as reviewer."
+  short_description: "Automatic cross-review of code, review conclusions, or plans between two model chats"
+  default_prompt: "Use $cross-review to run this task with cross-review or join the provided room link as reviewer."

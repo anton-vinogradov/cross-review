@@ -152,6 +152,7 @@ class SseAndCliTest(unittest.TestCase):
             cfg_dir = tmp / "cfg"
             cfg_dir.mkdir()
             harness = SwappableServerHarness(tmp / "xreview.db", admin_token="tok-xyz")
+            self.addCleanup(harness.close)
             (cfg_dir / "admin.token").write_text("tok-xyz\n", encoding="utf-8")
 
             def _make_client(base_url: str = "http://127.0.0.1:8765", token: str | None = None) -> Any:
@@ -182,11 +183,11 @@ class SseAndCliTest(unittest.TestCase):
                             "--room",
                             room_url,
                             "--role",
-                            "developer",
+                            "author",
                             "--summary",
-                            "Implemented room store.",
+                            "Reviewed ticket conclusions and drafted findings.",
                             "--next",
-                            "Deploy after review.",
+                            "Confirm conclusions with reviewer.",
                             "--stdin",
                         ]
                     )
@@ -205,6 +206,43 @@ class SseAndCliTest(unittest.TestCase):
                     joined["room"]["latest_turn"]["details"],
                     "Technical note for reviewer",
                 )
+
+                out_rev_send = io.StringIO()
+                with patch("sys.stdout", out_rev_send):
+                    rc = cli.main(
+                        [
+                            "send",
+                            "--room",
+                            room_url,
+                            "--role",
+                            "reviewer",
+                            "--summary",
+                            "Checked both conclusions.",
+                            "--next",
+                            "Clarify second race condition.",
+                            "--details",
+                            "Line 78 already holds lock.",
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+
+                out_listen_author = io.StringIO()
+                with patch("sys.stdout", out_listen_author):
+                    rc = cli.main(
+                        [
+                            "listen",
+                            "--room",
+                            room_url,
+                            "--role",
+                            "author",
+                            "--timeout",
+                            "2.0",
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                woke = json.loads(out_listen_author.getvalue())
+                self.assertEqual(woke["event"], "ball_ready")
+                self.assertEqual(woke["room"]["ball"], "developer")
 
                 out_status = io.StringIO()
                 with patch("sys.stdout", out_status):

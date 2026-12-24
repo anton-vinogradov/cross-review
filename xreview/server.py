@@ -11,9 +11,11 @@ import logging
 import os
 from pathlib import Path
 import re
+import select
 import signal
+import socket
 import threading
-from typing import Any, Iterator, Mapping
+from typing import Any, Callable, Iterator, Mapping
 from urllib.parse import parse_qs, urlparse
 
 from .store import AuthError, ConflictError, NotFoundError, ReviewStore, ValidationError
@@ -113,6 +115,21 @@ def _format_sse_frame(event: str, data: dict[str, Any], event_id: int | None = N
     return ("\n".join(lines) + "\n\n").encode("utf-8")
 
 
+def _is_peer_disconnected(sock: Any) -> bool:
+    if sock is None:
+        return False
+    try:
+        readable, _, _ = select.select([sock], [], [], 0.0)
+        if not readable:
+            return False
+        peeked = sock.recv(1, socket.MSG_PEEK)
+        return len(peeked) == 0
+    except BlockingIOError:
+        return False
+    except OSError:
+        return True
+
+
 def resolve_app_version() -> str:
     env_ver = os.environ.get("XREVIEW_VERSION", "").strip()
     if env_ver:
@@ -150,6 +167,7 @@ class ReviewHTTPApp:
         raw_path: str,
         headers: Mapping[str, str],
         body: bytes = b"",
+        abort_check: Callable[[], bool] | None = None,
     ) -> HttpResponse | SseStreamResponse:
         parsed = urlparse(raw_path)
         path = parsed.path
@@ -210,7 +228,11 @@ class ReviewHTTPApp:
                 if method != "GET":
                     return _json_response(405, {"code": "method_not_allowed", "error": "Method not allowed"})
                 return self._open_sse_stream(
-                    headers=headers, query=query, token=read_token, room_id=None
+                    headers=headers,
+                    query=query,
+                    token=read_token,
+                    room_id=None,
+                    abort_check=abort_check,
                 )
 
             if path == "/api/rooms":
@@ -243,7 +265,11 @@ class ReviewHTTPApp:
                 if method != "GET":
                     return _json_response(405, {"code": "method_not_allowed", "error": "Method not allowed"})
                 return self._open_sse_stream(
-                    headers=headers, query=query, token=read_token, room_id=room_id
+                    headers=headers,
+                    query=query,
+                    token=read_token,
+                    room_id=room_id,
+                    abort_check=abort_check,
                 )
 
             if method != "POST":
@@ -293,6 +319,7 @@ class ReviewHTTPApp:
         query: dict[str, list[str]],
         token: str | None,
         room_id: str | None,
+        abort_check: Callable[[], bool] | None = None,
     ) -> SseStreamResponse:
         if self.require_read_auth:
             self.store.verify_read_token(token)
@@ -348,15 +375,16 @@ class ReviewHTTPApp:
             else:
                 cursor = resume_after
 
-            while not self.stop_event.is_set():
+            while not self.stop_event.is_set() and not (abort_check and abort_check()):
                 events = self.store.wait_for_events(
                     after_seq=cursor,
                     timeout_sec=self.sse_keepalive_sec,
                     room_id=room_id,
                     include_turns=include_turns,
                     stop_event=self.stop_event,
+                    abort_check=abort_check,
                 )
-                if self.stop_event.is_set():
+                if self.stop_event.is_set() or (abort_check and abort_check()):
                     return
                 if not events:
                     yield b": keepalive\n\n"
@@ -461,7 +489,14 @@ def make_handler_class(app: ReviewHTTPApp) -> type[BaseHTTPRequestHandler]:
                 )
             else:
                 body = self.rfile.read(length) if length > 0 else b""
-                result = app.dispatch(method, self.path, dict(self.headers.items()), body)
+                conn_sock = getattr(self, "connection", None)
+                result = app.dispatch(
+                    method,
+                    self.path,
+                    dict(self.headers.items()),
+                    body,
+                    abort_check=lambda: _is_peer_disconnected(conn_sock),
+                )
 
             if isinstance(result, SseStreamResponse):
                 self.send_response(200)
