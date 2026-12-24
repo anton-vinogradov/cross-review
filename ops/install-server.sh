@@ -111,5 +111,11 @@ deploy_flags=()
 if [ "$SKIP_CI_BOOTSTRAP" = "true" ]; then
     deploy_flags+=(--skip-ci-check)
 fi
-/usr/bin/python3 "$APP_ROOT/bin/github_auto_deploy.py" --app-root "$APP_ROOT" "${deploy_flags[@]}"
+(
+    set -a
+    # shellcheck disable=SC1090
+    . "$ETC_DIR/env"
+    set +a
+    exec /usr/bin/python3 "$APP_ROOT/bin/github_auto_deploy.py" --app-root "$APP_ROOT" "${deploy_flags[@]}"
+)
 systemctl enable --now cross-review-deploy.timer

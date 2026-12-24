@@ -1,6 +1,85 @@
-"""Dark-theme single-page web UI for Cross-Review rooms and live SSE updates."""
+"""Dark-theme single-page web UI and site icons for Cross-Review rooms and live SSE updates."""
 
 from __future__ import annotations
+
+import struct
+
+
+FAVICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none">
+  <rect width="32" height="32" rx="8" fill="#101827"/>
+  <rect x="1" y="1" width="30" height="30" rx="7" stroke="#283852" stroke-width="2"/>
+  <path d="M8 12h13m0 0-3.5-3.5M21 12l-3.5 3.5" stroke="#58a6ff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M24 20H11m0 0 3.5-3.5M11 20l3.5 3.5" stroke="#bc8cff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="24" cy="12" r="2.3" fill="#2dd4bf"/>
+</svg>
+"""
+
+
+def _build_favicon_ico() -> bytes:
+    """Build a valid 16x16 32-bit BGRA .ico binary matching the Cross-Review dark emblem."""
+    w, h = 16, 16
+    pixels = bytearray(w * h * 4)
+
+    def _set_px(x: int, y: int, r: int, g: int, b: int, a: int = 255) -> None:
+        if 0 <= x < w and 0 <= y < h:
+            # BMP DIB inside ICO stores rows bottom-up in BGRA byte order.
+            row = (h - 1) - y
+            off = (row * w + x) * 4
+            pixels[off : off + 4] = bytes((b, g, r, a))
+
+    for y in range(h):
+        for x in range(w):
+            if (x in (0, 15) and y in (0, 15)):
+                continue
+            border = x in (0, 15) or y in (0, 15)
+            if border:
+                _set_px(x, y, 40, 56, 82)
+            else:
+                _set_px(x, y, 16, 24, 39)
+
+    # Top blue right-pointing arrow (author -> reviewer) + teal ball dot
+    for x in range(3, 11):
+        _set_px(x, 5, 88, 166, 255)
+        _set_px(x, 6, 88, 166, 255)
+    _set_px(8, 3, 88, 166, 255)
+    _set_px(9, 4, 88, 166, 255)
+    _set_px(9, 7, 88, 166, 255)
+    _set_px(8, 8, 88, 166, 255)
+    for dx in (12, 13):
+        for dy in (5, 6):
+            _set_px(dx, dy, 45, 212, 191)
+
+    # Bottom purple left-pointing arrow (reviewer -> author)
+    for x in range(5, 13):
+        _set_px(x, 10, 188, 140, 255)
+        _set_px(x, 11, 188, 140, 255)
+    _set_px(7, 8, 188, 140, 255)
+    _set_px(6, 9, 188, 140, 255)
+    _set_px(6, 12, 188, 140, 255)
+    _set_px(7, 13, 188, 140, 255)
+
+    and_mask = bytes(4 * h)  # 16 bits padded to 32-bit DWORD per row
+    bih = struct.pack(
+        "<IIIHHIIIIII",
+        40,  # biSize
+        w,
+        h * 2,  # biHeight includes XOR + AND masks
+        1,  # biPlanes
+        32,  # biBitCount
+        0,  # BI_RGB
+        len(pixels) + len(and_mask),
+        0,
+        0,
+        0,
+        0,
+    )
+    img_data = bih + bytes(pixels) + and_mask
+    ico_header = struct.pack("<HHH", 0, 1, 1)
+    ico_entry = struct.pack("<BBBBHHII", w, h, 0, 0, 1, 32, len(img_data), 6 + 16)
+    return ico_header + ico_entry + img_data
+
+
+FAVICON_ICO_BYTES = _build_favicon_ico()
 
 
 DASHBOARD_HTML = """<!DOCTYPE html>
@@ -9,6 +88,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="xreview-hint" content="Cross-Review room. Connect as reviewer with the cross-review skill: <skill-dir>/bin/xreview join <room-url> --client <your-name> --listen" />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="alternate icon" href="/favicon.ico" />
   <title>Cross-Review — Чаты и переходы</title>
   <style>
     * { box-sizing: border-box; }
@@ -40,7 +121,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       padding: 12px 20px;
       display: flex;
       flex-direction: column;
-      gap: 10px;
+      gap: 8px;
     }
     .brand-row {
       display: flex;
@@ -64,7 +145,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       cursor: pointer;
       display: flex;
       align-items: center;
-      gap: 8px;
+      gap: 9px;
+    }
+    .brand-icon {
+      width: 22px;
+      height: 22px;
+      flex-shrink: 0;
+      display: inline-block;
     }
     .brand-tag {
       font-size: 12px;
@@ -101,69 +188,37 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       background: #d29922;
     }
 
-    .balls-strip {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      flex-wrap: wrap;
-    }
-    .balls-label {
-      font-size: 12px;
-      color: #8b949e;
-      margin-right: 2px;
-    }
-    .ball-chip {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      padding: 6px 11px;
-      border-radius: 10px;
-      font-size: 12px;
-      cursor: pointer;
-      border: 1px solid #263244;
-      background: #151d2c;
-      color: #dbe4ef;
-      transition: border-color 0.15s, background 0.15s;
-    }
-    .ball-chip:hover {
-      border-color: #4b5d78;
-    }
-    .ball-chip.active-room {
-      box-shadow: 0 0 0 2px #58a6ff55;
-    }
     .ball-chip-dot {
       width: 9px;
       height: 9px;
       border-radius: 50%;
       flex-shrink: 0;
     }
+    .ball-chip-dot.is-hollow {
+      background: transparent !important;
+      border: 2px solid currentColor;
+    }
     .ball-chip-who {
       font-weight: 600;
     }
-    .ball-chip-sep {
-      color: #556277;
-    }
-    .ball-chip-task {
-      color: #9fb0c7;
-      max-width: 170px;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
 
-    .tone-rev { background: #1c1530; border-color: #5a369e; }
+    .tone-rev { background: #1c1530; border-color: #5a369e; color: #e2c5ff; }
     .tone-rev .ball-chip-dot { background: #bc8cff; }
     .tone-rev .ball-chip-who { color: #e2c5ff; }
 
-    .tone-dev { background: #112138; border-color: #1f6feb; }
+    .tone-dev { background: #112138; border-color: #1f6feb; color: #cae8ff; }
     .tone-dev .ball-chip-dot { background: #58a6ff; }
     .tone-dev .ball-chip-who { color: #cae8ff; }
 
-    .tone-op { background: #291c0d; border-color: #b87908; }
+    .tone-wait { background: #151c28; border-color: #3b4c66; color: #c9d4e4; }
+    .tone-wait .ball-chip-dot { background: #8b9bb4; }
+    .tone-wait .ball-chip-who { color: #c9d4e4; }
+
+    .tone-op { background: #291c0d; border-color: #b87908; color: #fde2a3; }
     .tone-op .ball-chip-dot { background: #f2a93b; }
     .tone-op .ball-chip-who { color: #fde2a3; }
 
-    .tone-done { background: #0f2419; border-color: #238636; }
+    .tone-done { background: #0f2419; border-color: #238636; color: #aff5b4; }
     .tone-done .ball-chip-dot { background: #3fb950; }
     .tone-done .ball-chip-who { color: #aff5b4; }
 
@@ -282,6 +337,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       font-weight: 650;
       color: #f0f6fc;
       margin: 0 0 3px 0;
+    }
+    .subtask-sep {
+      color: #586982;
+      font-weight: 500;
+    }
+    .subtask-part {
+      color: #7ee7d8;
+      font-weight: 550;
     }
     .room-meta {
       font-size: 12px;
@@ -637,6 +700,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="brand-row">
         <div class="brand-left">
           <button type="button" class="brand-btn" id="homeBtn">
+            <svg class="brand-icon" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+              <rect width="32" height="32" rx="8" fill="#101827"/>
+              <rect x="1" y="1" width="30" height="30" rx="7" stroke="#283852" stroke-width="2"/>
+              <path d="M8 12h13m0 0-3.5-3.5M21 12l-3.5 3.5" stroke="#58a6ff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+              <path d="M24 20H11m0 0 3.5-3.5M11 20l3.5 3.5" stroke="#bc8cff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+              <circle cx="24" cy="12" r="2.3" fill="#2dd4bf"/>
+            </svg>
             <span>Cross-Review</span>
           </button>
           <span class="brand-tag" id="topCountTag">загрузка...</span>
@@ -646,7 +716,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <span id="sseText">подключение...</span>
         </span>
       </div>
-      <div class="balls-strip" id="ballsStrip"></div>
     </div>
   </header>
 
@@ -673,6 +742,52 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     function currentRouteRoomId() {
       const m = window.location.pathname.match(/^\\/r\\/([A-Za-z0-9._-]{2,64})\\/?$/);
       return m ? m[1] : null;
+    }
+
+    function formatChatHeading(room) {
+      if (!room) return "";
+      const base = String(room.title || "").trim();
+      const sub = String(room.subtask || "").trim();
+      return sub ? (base + " · " + sub) : base;
+    }
+
+    function populateChatHeadingNode(el, room) {
+      const base = String(room.title || "").trim();
+      const sub = String(room.subtask || "").trim();
+      if (!sub) {
+        el.textContent = base;
+        return;
+      }
+      const baseSpan = document.createElement("span");
+      baseSpan.textContent = base;
+      const sepSpan = document.createElement("span");
+      sepSpan.className = "subtask-sep";
+      sepSpan.textContent = " · ";
+      const subSpan = document.createElement("span");
+      subSpan.className = "subtask-part";
+      subSpan.textContent = sub;
+      el.append(baseSpan, sepSpan, subSpan);
+    }
+
+    function syncDocumentTitle() {
+      if (needsLogin) {
+        document.title = "Вход — Cross-Review";
+        return;
+      }
+      const routeId = currentRouteRoomId();
+      if (routeId) {
+        const room = mergeRoomForDetailView(routeId);
+        if (room) {
+          document.title = formatChatHeading(room) + " — Cross-Review";
+          return;
+        }
+      }
+      const activeWithSub = rooms.find((r) => r.ball !== "done" && String(r.subtask || "").trim());
+      if (activeWithSub) {
+        document.title = formatChatHeading(activeWithSub) + " — Cross-Review";
+        return;
+      }
+      document.title = "Cross-Review — Чаты и переходы";
     }
 
     function applyRouteChange(roomId) {
@@ -743,24 +858,49 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       return Boolean(room && room.ball === "done" && t && t.actor === "reviewer" && t.action === "done");
     }
 
+    function resolveWorkState(room) {
+      if (room.work_state) return room.work_state;
+      if (room.ball === "done") return "done";
+      if (room.ball === "operator_dev" || room.ball === "operator_rev") return "paused";
+      if (Number(room.turn_count || 0) === 0 && room.ball === "developer") return "in_progress";
+      return "handed_off";
+    }
+
     function describeBall(room) {
       const dev = room.developer_client || "Автор";
       const rev = room.reviewer_client || "Ревьюер";
+      const ws = resolveWorkState(room);
+      const sub = String(room.subtask || "").trim();
+
       if (room.ball === "reviewer") {
-        const who = room.reviewer_client ? ("Мяч у " + rev + " · ревью") : "Ждёт ревьюера по ссылке";
+        if (ws === "in_progress") {
+          return {
+            tone: "tone-rev",
+            hollowDot: false,
+            since: room.ball_claimed_at || room.ball_updated_at || room.updated_at,
+            badge: "В работе · " + rev,
+            hint: sub
+              ? (rev + " сейчас решает: «" + sub + "».")
+              : (rev + " принял ход и выполняет проверку.")
+          };
+        }
         return {
-          tone: "tone-rev",
-          chip: who,
-          badge: room.reviewer_client ? ("Мяч у " + rev + " · делает ревью") : "Ждёт подключения ревьюера по ссылке",
+          tone: "tone-wait",
+          hollowDot: true,
+          since: room.ball_updated_at || room.updated_at,
+          badge: room.reviewer_client
+            ? ("Передано · ожидает " + rev)
+            : "Передано · ждёт подключения по ссылке",
           hint: room.reviewer_client
-            ? (dev + " передал шаг на проверку; сейчас ход за " + rev + ".")
-            : "Передай ссылку этой страницы во второй чат — он подключится ревьюером."
+            ? (dev + " передал ход; " + rev + " ещё не приступил к работе.")
+            : "Передай ссылку этой страницы во второй чат — он подключится и заберёт ход в работу."
         };
       }
       if (room.ball === "operator_dev") {
         return {
           tone: "tone-op",
-          chip: "Ждёт тебя в чате " + dev,
+          hollowDot: false,
+          since: room.ball_updated_at || room.updated_at,
           badge: "Ждёт тебя в чате " + dev,
           hint: "Перекидывание мяча остановлено. Ответь в открытом чате " + dev + " — после этого модели продолжат сами."
         };
@@ -768,7 +908,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       if (room.ball === "operator_rev") {
         return {
           tone: "tone-op",
-          chip: "Ждёт тебя в чате " + rev,
+          hollowDot: false,
+          since: room.ball_updated_at || room.updated_at,
           badge: "Ждёт тебя в чате " + rev,
           hint: "Перекидывание мяча остановлено. Ответь в открытом чате " + rev + " — после этого модели продолжат сами."
         };
@@ -777,23 +918,37 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         if (isReviewerApprovedDone(room)) {
           return {
             tone: "tone-done",
-            chip: "Завершено",
+            hollowDot: false,
+            since: room.ball_updated_at || room.updated_at,
             badge: "Завершено · замечаний нет",
             hint: "Ревьюер подтвердил завершение проверки."
           };
         }
         return {
           tone: "tone-op",
-          chip: "Закрыто автором",
+          hollowDot: false,
+          since: room.ball_updated_at || room.updated_at,
           badge: "Закрыто автором без подтверждения ревьюера",
           hint: "Автор закрыл комнату самостоятельно без итогового подтверждения ревьюера."
         };
       }
+      if (ws === "in_progress") {
+        return {
+          tone: "tone-dev",
+          hollowDot: false,
+          since: room.ball_claimed_at || room.ball_updated_at || room.updated_at,
+          badge: "В работе · " + dev,
+          hint: sub
+            ? (dev + " сейчас решает: «" + sub + "».")
+            : (dev + " принял ход и готовит следующий шаг.")
+        };
+      }
       return {
-        tone: "tone-dev",
-        chip: "Мяч у " + dev + " · в работе",
-        badge: "Мяч у " + dev + " · работает над задачей",
-        hint: dev + " готовит следующий шаг для проверки."
+        tone: "tone-wait",
+        hollowDot: true,
+        since: room.ball_updated_at || room.updated_at,
+        badge: "Передано · ожидает " + dev,
+        hint: rev + " вернул ход; " + dev + " ещё не приступил к работе."
       };
     }
 
@@ -869,7 +1024,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           cardClass: "turn-dev",
           pillClass: "role-dev",
           arrow: t.client_name + " → " + rev,
-          badge: "Запросил проверку",
+          badge: "Передал на проверку",
           leftLabel: "Что сделано",
           rightLabel: "Что осталось"
         };
@@ -878,7 +1033,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         cardClass: "turn-rev",
         pillClass: "role-rev",
         arrow: t.client_name + " → " + dev,
-        badge: "Ревьюер вернул мяч",
+        badge: "Вернул ход автору",
         leftLabel: "Что пересмотрено",
         rightLabel: "Следующее ревью / что нужно"
       };
@@ -1061,41 +1216,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       } else {
         countTag.textContent = "активных: " + activeList.length + " · завершено: " + doneCount;
       }
-
-      const strip = document.getElementById("ballsStrip");
-      strip.replaceChildren();
-      if (needsLogin || activeList.length === 0) {
-        return;
-      }
-
-      const label = document.createElement("span");
-      label.className = "balls-label";
-      label.textContent = "Мячи сейчас:";
-      strip.appendChild(label);
-
-      const routeId = currentRouteRoomId();
-      activeList.forEach((room) => {
-        const info = describeBall(room);
-        const chip = document.createElement("button");
-        chip.type = "button";
-        chip.className = "ball-chip " + info.tone + (routeId === room.room_id ? " active-room" : "");
-        chip.addEventListener("click", () => navigateTo(room.room_id));
-
-        const dot = document.createElement("span");
-        dot.className = "ball-chip-dot";
-        const who = document.createElement("span");
-        who.className = "ball-chip-who";
-        who.textContent = info.chip;
-        const sep = document.createElement("span");
-        sep.className = "ball-chip-sep";
-        sep.textContent = "·";
-        const task = document.createElement("span");
-        task.className = "ball-chip-task";
-        task.textContent = room.title;
-
-        chip.append(dot, who, sep, task);
-        strip.appendChild(chip);
-      });
     }
 
     function renderLogin(root) {
@@ -1180,7 +1300,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         const titleWrap = document.createElement("div");
         const title = document.createElement("h2");
         title.className = "room-title";
-        title.textContent = room.title;
+        populateChatHeadingNode(title, room);
         const meta = document.createElement("div");
         meta.className = "room-meta";
         const revLabel = room.reviewer_client || "ждёт открытия ссылки";
@@ -1190,7 +1310,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         const badge = document.createElement("div");
         badge.className = "ball-badge " + info.tone;
         const dot = document.createElement("span");
-        dot.className = "ball-chip-dot";
+        dot.className = "ball-chip-dot" + (info.hollowDot ? " is-hollow" : "");
         const bText = document.createElement("span");
         bText.className = "ball-chip-who";
         bText.textContent = info.badge;
@@ -1200,8 +1320,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           bTime.textContent = "(" + room.turn_count + " пер.)";
         } else {
           bTime.classList.add("js-elapsed");
-          bTime.dataset.since = String(room.ball_updated_at || room.updated_at || "");
-          bTime.textContent = "(" + formatDuration(room.ball_updated_at || room.updated_at) + ")";
+          bTime.dataset.since = String(info.since || "");
+          bTime.textContent = "(" + formatDuration(info.since) + ")";
         }
         badge.append(dot, bText, bTime);
         top.append(titleWrap, badge);
@@ -1294,7 +1414,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
       const h1 = document.createElement("h1");
       h1.className = "room-header-title";
-      h1.textContent = room.title;
+      populateChatHeadingNode(h1, room);
 
       const roles = document.createElement("div");
       roles.className = "room-header-roles";
@@ -1306,7 +1426,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const bLeft = document.createElement("div");
       bLeft.className = "banner-left";
       const bDot = document.createElement("span");
-      bDot.className = "ball-chip-dot";
+      bDot.className = "ball-chip-dot" + (info.hollowDot ? " is-hollow" : "");
       const bTexts = document.createElement("div");
       const bTitle = document.createElement("div");
       bTitle.className = "banner-title ball-chip-who";
@@ -1325,8 +1445,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       } else {
         bRight.classList.add("js-elapsed");
         bRight.dataset.bare = "1";
-        bRight.dataset.since = String(room.ball_updated_at || room.updated_at || "");
-        bRight.textContent = formatDuration(room.ball_updated_at || room.updated_at);
+        bRight.dataset.since = String(info.since || "");
+        bRight.textContent = formatDuration(info.since);
       }
 
       banner.append(bLeft, bRight);
@@ -1409,7 +1529,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       secTitle.textContent = "Переходы мяча и твои сообщения";
       const secSub = document.createElement("span");
       secSub.className = "section-sub";
-      secSub.textContent = "Техническое сообщение для второй модели свёрнуто внутри каждого шага";
+      secSub.textContent = "Свежие записи сверху · техническое сообщение для модели свёрнуто внутри шага";
       secHead.append(secTitle, secSub);
       root.appendChild(secHead);
 
@@ -1422,7 +1542,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       opMsgs.forEach((m) => {
         entries.push({ kind: "operator_msg", anchorSeq: Number(m.after_turn_seq || 0), subOrder: 1, itemOrder: Number(m.id || 0), msg: m });
       });
-      entries.sort((a, b) => (a.anchorSeq - b.anchorSeq) || (a.subOrder - b.subOrder) || (a.itemOrder - b.itemOrder));
+      // Reverse causal/chronological order: newest turn or operator message on top.
+      entries.sort((a, b) => (b.anchorSeq - a.anchorSeq) || (b.subOrder - a.subOrder) || (b.itemOrder - a.itemOrder));
 
       if (entries.length === 0) {
         const waitCard = document.createElement("div");
@@ -1530,6 +1651,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const selEnd = restoreComposer ? prevActive.selectionEnd : null;
 
       renderTopBar();
+      syncDocumentTitle();
       const root = document.getElementById("appRoot");
       root.replaceChildren();
       if (needsLogin) {

@@ -27,6 +27,7 @@ REVIEWER_ACTIONS = frozenset({"return", "ask_operator", "done"})
 BALL_STATES = frozenset({"developer", "reviewer", "operator_dev", "operator_rev", "done"})
 
 MAX_TITLE_CHARS = 200
+MAX_SUBTASK_CHARS = 240
 MAX_CLIENT_CHARS = 80
 MAX_SUMMARY_CHARS = 400
 MAX_DETAILS_CHARS = 65_536
@@ -68,6 +69,20 @@ def own_pause_ball(canonical_role: str) -> str:
 
 def actionable_balls_for_role(canonical_role: str) -> frozenset[str]:
     return frozenset({canonical_role, own_pause_ball(canonical_role), "done"})
+
+
+def compute_work_state(
+    ball: str,
+    turn_count: int,
+    ball_claimed_turn_seq: int | None,
+) -> str:
+    if ball == "done":
+        return "done"
+    if ball in ("operator_dev", "operator_rev"):
+        return "paused"
+    if ball_claimed_turn_seq is not None and int(ball_claimed_turn_seq) == int(turn_count):
+        return "in_progress"
+    return "handed_off"
 
 
 def _is_strict_non_negative_int(value: Any) -> bool:
@@ -226,10 +241,13 @@ class ReviewStore:
                 CREATE TABLE IF NOT EXISTS rooms (
                     room_id TEXT PRIMARY KEY,
                     title TEXT NOT NULL,
+                    subtask TEXT NOT NULL DEFAULT '',
                     developer_client TEXT NOT NULL,
                     reviewer_client TEXT NOT NULL DEFAULT '',
                     ball TEXT NOT NULL,
                     turn_count INTEGER NOT NULL DEFAULT 0,
+                    ball_claimed_turn_seq INTEGER,
+                    ball_claimed_at REAL,
                     event_seq INTEGER NOT NULL DEFAULT 0,
                     create_request_id TEXT,
                     create_payload_hash TEXT,
@@ -296,6 +314,12 @@ class ReviewStore:
                 conn.execute("ALTER TABLE rooms ADD COLUMN create_request_id TEXT")
             if "create_payload_hash" not in room_cols:
                 conn.execute("ALTER TABLE rooms ADD COLUMN create_payload_hash TEXT")
+            if "subtask" not in room_cols:
+                conn.execute("ALTER TABLE rooms ADD COLUMN subtask TEXT NOT NULL DEFAULT ''")
+            if "ball_claimed_turn_seq" not in room_cols:
+                conn.execute("ALTER TABLE rooms ADD COLUMN ball_claimed_turn_seq INTEGER")
+            if "ball_claimed_at" not in room_cols:
+                conn.execute("ALTER TABLE rooms ADD COLUMN ball_claimed_at REAL")
             conn.execute(
                 """
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_rooms_create_request_id
@@ -411,13 +435,24 @@ class ReviewStore:
             else None
         )
         last_op_id = int(latest_op["id"]) if latest_op is not None else 0
+        raw_claimed_seq = room_row["ball_claimed_turn_seq"]
+        claimed_seq = int(raw_claimed_seq) if raw_claimed_seq is not None else None
+        raw_claimed_at = room_row["ball_claimed_at"]
+        claimed_at = (
+            float(raw_claimed_at)
+            if (raw_claimed_at is not None and claimed_seq == bound_turn_count)
+            else None
+        )
+        work_state = compute_work_state(room_row["ball"], bound_turn_count, claimed_seq)
 
         view: dict[str, Any] = {
             "room_id": room_id,
             "title": room_row["title"],
+            "subtask": room_row["subtask"] or "",
             "developer_client": room_row["developer_client"],
             "reviewer_client": room_row["reviewer_client"],
             "ball": room_row["ball"],
+            "work_state": work_state,
             "turn_count": bound_turn_count,
             "event_seq": int(room_row["event_seq"]),
             "last_operator_msg_id": last_op_id,
@@ -425,6 +460,7 @@ class ReviewStore:
             "created_at": float(room_row["created_at"]),
             "updated_at": float(room_row["updated_at"]),
             "ball_updated_at": float(room_row["ball_updated_at"]),
+            "ball_claimed_at": claimed_at,
             "latest_turn": latest_turn,
         }
         if include_turns:
@@ -450,11 +486,28 @@ class ReviewStore:
         snapshot: dict[str, Any],
         include_turns: bool,
     ) -> dict[str, Any]:
+        need_defaults = (
+            "last_operator_msg_id" not in snapshot
+            or "latest_operator_message" not in snapshot
+            or "subtask" not in snapshot
+            or "work_state" not in snapshot
+            or "ball_claimed_at" not in snapshot
+        )
         if not include_turns:
-            if "last_operator_msg_id" not in snapshot or "latest_operator_message" not in snapshot:
+            if need_defaults:
                 patched = dict(snapshot)
                 patched.setdefault("last_operator_msg_id", 0)
                 patched.setdefault("latest_operator_message", None)
+                patched.setdefault("subtask", "")
+                patched.setdefault(
+                    "work_state",
+                    compute_work_state(
+                        str(patched.get("ball", "developer")),
+                        int(patched.get("turn_count", 0)),
+                        None,
+                    ),
+                )
+                patched.setdefault("ball_claimed_at", None)
                 return patched
             return snapshot
         room_id = snapshot["room_id"]
@@ -471,6 +524,16 @@ class ReviewStore:
         ).fetchall()
         ops_full = [self._operator_msg_row_to_dict(r) for r in op_rows]
         hydrated = dict(snapshot)
+        hydrated.setdefault("subtask", "")
+        hydrated.setdefault(
+            "work_state",
+            compute_work_state(
+                str(hydrated.get("ball", "developer")),
+                historical_turn_count,
+                None,
+            ),
+        )
+        hydrated.setdefault("ball_claimed_at", None)
         hydrated["turns"] = turns_full
         hydrated["latest_turn"] = turns_full[-1] if turns_full else None
         hydrated["operator_messages"] = ops_full
@@ -487,6 +550,9 @@ class ReviewStore:
         if require_auth:
             self.verify_token(token)
         title = _clean_required_line(payload.get("title"), "title", MAX_TITLE_CHARS)
+        subtask = _clean_optional_text(payload.get("subtask"), "subtask", MAX_SUBTASK_CHARS)
+        if subtask:
+            subtask = " ".join(subtask.split())
         developer_client = _clean_required_line(
             payload.get("developer_client") or "Author",
             "developer_client",
@@ -547,6 +613,7 @@ class ReviewStore:
             {
                 "room_id": explicit_id,
                 "title": title,
+                "subtask": subtask,
                 "developer_client": developer_client,
                 "reviewer_client": reviewer_client,
                 "initial_turn": (
@@ -596,6 +663,8 @@ class ReviewStore:
 
                 initial_ball = "developer"
                 turn_count = 0
+                claimed_seq: int | None = 0
+                claimed_at: float | None = now
                 if parsed_initial is not None:
                     act = parsed_initial[0]
                     initial_ball = (
@@ -604,22 +673,28 @@ class ReviewStore:
                         else ("operator_dev" if act == "ask_operator" else "done")
                     )
                     turn_count = 1
+                    claimed_seq = None
+                    claimed_at = None
 
                 conn.execute(
                     """
                     INSERT INTO rooms (
-                        room_id, title, developer_client, reviewer_client,
-                        ball, turn_count, event_seq, create_request_id, create_payload_hash,
+                        room_id, title, subtask, developer_client, reviewer_client,
+                        ball, turn_count, ball_claimed_turn_seq, ball_claimed_at,
+                        event_seq, create_request_id, create_payload_hash,
                         created_at, updated_at, ball_updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
                     """,
                     (
                         room_id,
                         title,
+                        subtask,
                         developer_client,
                         reviewer_client,
                         initial_ball,
                         turn_count,
+                        claimed_seq,
+                        claimed_at,
                         create_req_id,
                         create_hash if create_req_id is not None else None,
                         now,
@@ -710,6 +785,16 @@ class ReviewStore:
         else:
             requested_role = "reviewer"
 
+        raw_claim = payload.get("claim", True)
+        if not isinstance(raw_claim, bool):
+            raise ValidationError("claim must be a boolean")
+        has_subtask = "subtask" in payload and payload.get("subtask") is not None
+        new_subtask = ""
+        if has_subtask:
+            new_subtask = _clean_optional_text(payload.get("subtask"), "subtask", MAX_SUBTASK_CHARS)
+            if new_subtask:
+                new_subtask = " ".join(new_subtask.split())
+
         now = self._clock()
         with self._cond:
             conn = self._connect()
@@ -722,11 +807,31 @@ class ReviewStore:
                     raise NotFoundError(f"room not found: {room_id}")
 
                 col = "reviewer_client" if requested_role == "reviewer" else "developer_client"
-                changed = row[col] != client_name
+                name_changed = row[col] != client_name
+                cur_turn = int(row["turn_count"])
+                cur_claimed_seq = row["ball_claimed_turn_seq"]
+                should_claim = bool(
+                    raw_claim
+                    and row["ball"] == requested_role
+                    and (cur_claimed_seq is None or int(cur_claimed_seq) != cur_turn)
+                )
+                can_edit_subtask = has_subtask and row["ball"] in (
+                    requested_role,
+                    own_pause_ball(requested_role),
+                )
+                subtask_changed = bool(can_edit_subtask and (row["subtask"] or "") != new_subtask)
+                changed = name_changed or should_claim or subtask_changed
                 if changed:
+                    next_claimed_seq = cur_turn if should_claim else cur_claimed_seq
+                    next_claimed_at = now if should_claim else row["ball_claimed_at"]
+                    next_subtask = new_subtask if can_edit_subtask else (row["subtask"] or "")
                     conn.execute(
-                        f"UPDATE rooms SET {col} = ?, updated_at = ? WHERE room_id = ?",
-                        (client_name, now, room_id),
+                        f"""
+                        UPDATE rooms
+                        SET {col} = ?, subtask = ?, ball_claimed_turn_seq = ?, ball_claimed_at = ?, updated_at = ?
+                        WHERE room_id = ?
+                        """,
+                        (client_name, next_subtask, next_claimed_seq, next_claimed_at, now, room_id),
                     )
                     self._record_event(conn, room_id, f"{requested_role}_joined", now)
 
@@ -795,22 +900,32 @@ class ReviewStore:
         )
         request_id = _clean_request_id(payload.get("request_id"))
         raw_expected_seq = payload.get("expected_turn_seq")
-        if raw_expected_seq is not None and not _is_strict_non_negative_int(raw_expected_seq):
+        if raw_expected_seq is None:
+            raise ValidationError("expected_turn_seq is required")
+        if not _is_strict_non_negative_int(raw_expected_seq):
             raise ValidationError("expected_turn_seq must be a non-negative integer")
         raw_seen_op_id = payload.get("seen_operator_msg_id")
         if raw_seen_op_id is not None and not _is_strict_non_negative_int(raw_seen_op_id):
             raise ValidationError("seen_operator_msg_id must be a non-negative integer")
         seen_op_id = int(raw_seen_op_id) if raw_seen_op_id is not None else 0
 
-        p_hash = _payload_digest(
-            {
-                "actor": actor,
-                "action": action,
-                "summary_primary": summary_primary,
-                "summary_next": summary_next,
-                "details": details,
-            }
-        )
+        has_subtask = "subtask" in payload and payload.get("subtask") is not None
+        cleaned_subtask = ""
+        if has_subtask:
+            cleaned_subtask = _clean_optional_text(payload.get("subtask"), "subtask", MAX_SUBTASK_CHARS)
+            if cleaned_subtask:
+                cleaned_subtask = " ".join(cleaned_subtask.split())
+
+        hash_input: dict[str, Any] = {
+            "actor": actor,
+            "action": action,
+            "summary_primary": summary_primary,
+            "summary_next": summary_next,
+            "details": details,
+        }
+        if has_subtask:
+            hash_input["subtask"] = cleaned_subtask
+        p_hash = _payload_digest(hash_input)
 
         if action == "done":
             ball_after = "done"
@@ -832,16 +947,17 @@ class ReviewStore:
                 if room_row is None:
                     raise NotFoundError(f"room not found: {room_id}")
 
-                # 1. Idempotency check BEFORE checking expected_turn_seq or current ball ownership.
+                # 1. Idempotency check BEFORE checking current ball ownership; must match payload AND original expected_turn_seq.
                 existing_turn = conn.execute(
                     "SELECT * FROM turns WHERE room_id = ? AND actor = ? AND request_id = ?",
                     (room_id, actor, request_id),
                 ).fetchone()
                 if existing_turn is not None:
-                    if existing_turn["payload_hash"] != p_hash:
+                    prior_expected_seq = int(existing_turn["seq"]) - 1
+                    if existing_turn["payload_hash"] != p_hash or prior_expected_seq != int(raw_expected_seq):
                         raise ConflictError(
                             "idempotency_key_mismatch",
-                            "request_id was already used with a different turn payload",
+                            "request_id was already used with a different turn payload or turn sequence",
                         )
                     view = self._build_room_view(conn, room_row, include_turns=True)
                     turn_dict = self._turn_row_to_dict(existing_turn, include_details=True)
@@ -849,8 +965,6 @@ class ReviewStore:
                     return {"turn": turn_dict, "room": view, "replayed": True}
 
                 # 2. Verify expected_turn_seq so a stale client cannot answer or close a newer turn.
-                if raw_expected_seq is None:
-                    raise ValidationError("expected_turn_seq is required")
                 current_turn_count = int(room_row["turn_count"])
                 role_flag = "author" if actor == "developer" else "reviewer"
                 if current_turn_count != raw_expected_seq:
@@ -893,7 +1007,8 @@ class ReviewStore:
                             "unread_operator_message",
                             (
                                 f"operator posted message #{latest_op_id} in this room; "
-                                f"run 'status {room_id} --role {role_flag}' and read operator_messages before closing"
+                                f"read 'status {room_id}' and pass --seen-operator-msg {latest_op_id} "
+                                f"(seen_operator_msg_id={latest_op_id}) before closing"
                             ),
                         )
 
@@ -929,23 +1044,28 @@ class ReviewStore:
                     ),
                 )
 
+                next_subtask = cleaned_subtask if has_subtask else (room_row["subtask"] or "")
                 if not stored_client or (explicit_client and stored_client != client_name):
                     conn.execute(
                         f"""
                         UPDATE rooms
-                        SET {role_col} = ?, ball = ?, turn_count = ?, updated_at = ?, ball_updated_at = ?
+                        SET {role_col} = ?, subtask = ?, ball = ?, turn_count = ?,
+                            ball_claimed_turn_seq = NULL, ball_claimed_at = NULL,
+                            updated_at = ?, ball_updated_at = ?
                         WHERE room_id = ?
                         """,
-                        (client_name, ball_after, next_seq, now, now, room_id),
+                        (client_name, next_subtask, ball_after, next_seq, now, now, room_id),
                     )
                 else:
                     conn.execute(
                         """
                         UPDATE rooms
-                        SET ball = ?, turn_count = ?, updated_at = ?, ball_updated_at = ?
+                        SET subtask = ?, ball = ?, turn_count = ?,
+                            ball_claimed_turn_seq = NULL, ball_claimed_at = NULL,
+                            updated_at = ?, ball_updated_at = ?
                         WHERE room_id = ?
                         """,
-                        (ball_after, next_seq, now, now, room_id),
+                        (next_subtask, ball_after, next_seq, now, now, room_id),
                     )
 
                 self._record_event(conn, room_id, f"turn_{action}", now, turn_seq=next_seq)
@@ -977,6 +1097,145 @@ class ReviewStore:
             ball_after,
         )
         return {"turn": turn_dict, "room": view, "replayed": False}
+
+    def update_progress(
+        self,
+        room_id: str,
+        payload: dict[str, Any],
+        token: str | None = None,
+        require_auth: bool = False,
+    ) -> dict[str, Any]:
+        """Claim active work on a specific turn_count and/or update the shared subtask without passing the ball."""
+        if require_auth:
+            self.verify_token(token)
+        actor = normalize_role(payload.get("actor"), "actor")
+        raw_expected_seq = payload.get("expected_turn_seq")
+        if raw_expected_seq is None:
+            raise ValidationError("expected_turn_seq is required")
+        if not _is_strict_non_negative_int(raw_expected_seq):
+            raise ValidationError("expected_turn_seq must be a non-negative integer")
+        expected_seq = int(raw_expected_seq)
+
+        raw_claim = payload.get("claim", True)
+        if not isinstance(raw_claim, bool):
+            raise ValidationError("claim must be a boolean")
+
+        has_subtask = "subtask" in payload and payload.get("subtask") is not None
+        cleaned_subtask = ""
+        if has_subtask:
+            cleaned_subtask = _clean_optional_text(payload.get("subtask"), "subtask", MAX_SUBTASK_CHARS)
+            if cleaned_subtask:
+                cleaned_subtask = " ".join(cleaned_subtask.split())
+
+        explicit_client = _clean_optional_text(
+            payload.get("client_name"),
+            "client_name",
+            MAX_CLIENT_CHARS,
+        )
+        if explicit_client:
+            explicit_client = " ".join(explicit_client.split())
+
+        now = self._clock()
+        role_flag = "author" if actor == "developer" else "reviewer"
+        with self._cond:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                room_row = conn.execute(
+                    "SELECT * FROM rooms WHERE room_id = ?", (room_id,)
+                ).fetchone()
+                if room_row is None:
+                    raise NotFoundError(f"room not found: {room_id}")
+
+                current_ball = room_row["ball"]
+                if current_ball == "done":
+                    raise ConflictError("room_closed", "review room is already completed")
+
+                current_turn_count = int(room_row["turn_count"])
+                if current_turn_count != expected_seq:
+                    raise ConflictError(
+                        "turn_seq_mismatch",
+                        (
+                            f"expected turn_seq {expected_seq}, current room turn_count is {current_turn_count}; "
+                            f"run 'status {room_id} --role {role_flag}' to refresh"
+                        ),
+                    )
+
+                if current_ball == "operator_dev" and actor != "developer":
+                    raise ConflictError(
+                        "paused_for_operator",
+                        "room is paused waiting for operator answer in author chat",
+                    )
+                if current_ball == "operator_rev" and actor != "reviewer":
+                    raise ConflictError(
+                        "paused_for_operator",
+                        "room is paused waiting for operator answer in reviewer chat",
+                    )
+                if current_ball == "developer" and actor != "developer":
+                    raise ConflictError("not_your_turn", "ball is currently with author")
+                if current_ball == "reviewer" and actor != "reviewer":
+                    raise ConflictError("not_your_turn", "ball is currently with reviewer")
+
+                role_col = "developer_client" if actor == "developer" else "reviewer_client"
+                stored_client = room_row[role_col]
+                next_client = explicit_client if explicit_client else stored_client
+
+                cur_claimed_seq = room_row["ball_claimed_turn_seq"]
+                should_claim = bool(
+                    raw_claim
+                    and current_ball == actor
+                    and (cur_claimed_seq is None or int(cur_claimed_seq) != current_turn_count)
+                )
+                next_claimed_seq = current_turn_count if should_claim else cur_claimed_seq
+                next_claimed_at = now if should_claim else room_row["ball_claimed_at"]
+                next_subtask = cleaned_subtask if has_subtask else (room_row["subtask"] or "")
+
+                name_changed = bool(explicit_client and next_client != stored_client)
+                subtask_changed = bool(has_subtask and next_subtask != (room_row["subtask"] or ""))
+                changed = should_claim or name_changed or subtask_changed
+
+                if changed:
+                    conn.execute(
+                        f"""
+                        UPDATE rooms
+                        SET {role_col} = ?, subtask = ?, ball_claimed_turn_seq = ?, ball_claimed_at = ?, updated_at = ?
+                        WHERE room_id = ?
+                        """,
+                        (next_client, next_subtask, next_claimed_seq, next_claimed_at, now, room_id),
+                    )
+                    ev_type = "ball_claimed" if (should_claim and not subtask_changed) else "progress_updated"
+                    self._record_event(
+                        conn,
+                        room_id,
+                        ev_type,
+                        now,
+                        turn_seq=current_turn_count,
+                    )
+
+                updated_room = conn.execute(
+                    "SELECT * FROM rooms WHERE room_id = ?", (room_id,)
+                ).fetchone()
+                assert updated_room is not None
+                view = self._build_room_view(conn, updated_room, include_turns=True)
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+            if changed:
+                self._bump_write_gen_and_notify()
+
+        LOGGER.info(
+            "progress_updated room_id=%s actor=%s seq=%d work_state=%s subtask=%r",
+            room_id,
+            actor,
+            expected_seq,
+            view["work_state"],
+            view["subtask"],
+        )
+        return {"room": view, "changed": changed}
 
     def add_operator_message(
         self,
@@ -1148,13 +1407,13 @@ class ReviewStore:
             row = conn.execute("SELECT COALESCE(MAX(event_seq), 0) AS m FROM room_events").fetchone()
             return int(row["m"]) if row is not None else 0
 
-    def events_since(
+    def events_since_or_reset(
         self,
         after_seq: int,
         room_id: str | None = None,
         include_turns: bool = False,
-    ) -> list[dict[str, Any]]:
-        """Return historical room update events strictly after after_seq."""
+    ) -> tuple[bool, int, dict[str, Any] | list[dict[str, Any]] | None, list[dict[str, Any]]]:
+        """Replay historical events after `after_seq`, or signal a fresh snapshot reset if legacy rows lack snapshots."""
         with self._read_tx() as conn:
             if room_id is not None:
                 rows = conn.execute(
@@ -1177,23 +1436,35 @@ class ReviewStore:
                     (after_seq,),
                 ).fetchall()
 
-            results: list[dict[str, Any]] = []
-            for ev in rows:
-                raw_snap = ev["snapshot_json"]
-                if raw_snap:
-                    snap_obj = json.loads(raw_snap)
-                    room_view = self._hydrate_historical_snapshot(
-                        conn, snap_obj, include_turns=include_turns
-                    )
-                else:
+            if any(not ev["snapshot_json"] for ev in rows):
+                seq_row = conn.execute(
+                    "SELECT COALESCE(MAX(event_seq), 0) AS m FROM room_events"
+                ).fetchone()
+                latest_seq = int(seq_row["m"]) if seq_row is not None else 0
+                if room_id is not None:
                     r_row = conn.execute(
-                        "SELECT * FROM rooms WHERE room_id = ?", (ev["room_id"],)
+                        "SELECT * FROM rooms WHERE room_id = ?", (room_id,)
                     ).fetchone()
                     if r_row is None:
-                        continue
-                    room_view = self._build_room_view(
-                        conn, r_row, include_turns=include_turns
-                    )
+                        raise NotFoundError(f"room not found: {room_id}")
+                    room_snap = self._build_room_view(conn, r_row, include_turns=True)
+                    return True, max(latest_seq, int(room_snap["event_seq"])), room_snap, []
+                all_rows = conn.execute(
+                    """
+                    SELECT * FROM rooms
+                    ORDER BY CASE WHEN ball = 'done' THEN 1 ELSE 0 END ASC,
+                             updated_at DESC
+                    """
+                ).fetchall()
+                rooms_snap = [self._build_room_view(conn, r, include_turns=False) for r in all_rows]
+                return True, latest_seq, rooms_snap, []
+
+            results: list[dict[str, Any]] = []
+            for ev in rows:
+                snap_obj = json.loads(ev["snapshot_json"])
+                room_view = self._hydrate_historical_snapshot(
+                    conn, snap_obj, include_turns=include_turns
+                )
                 results.append(
                     {
                         "event_seq": int(ev["event_seq"]),
@@ -1201,7 +1472,40 @@ class ReviewStore:
                         "room": room_view,
                     }
                 )
-            return results
+            return False, after_seq, None, results
+
+    def events_since(
+        self,
+        after_seq: int,
+        room_id: str | None = None,
+        include_turns: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Return historical room update events strictly after after_seq."""
+        need_reset, reset_seq, reset_snap, events = self.events_since_or_reset(
+            after_seq=after_seq,
+            room_id=room_id,
+            include_turns=include_turns,
+        )
+        if not need_reset:
+            return events
+        if room_id is not None and isinstance(reset_snap, dict):
+            return [
+                {
+                    "event_seq": reset_seq,
+                    "event_type": "snapshot_reset",
+                    "room": reset_snap,
+                }
+            ]
+        if isinstance(reset_snap, list):
+            return [
+                {
+                    "event_seq": reset_seq,
+                    "event_type": "snapshot_reset",
+                    "room": item,
+                }
+                for item in reset_snap
+            ]
+        return []
 
     def wait_for_events(
         self,

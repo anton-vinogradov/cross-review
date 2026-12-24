@@ -17,44 +17,59 @@ Run `python3 -B "<skill-directory>/scripts/update.py"` once per task inside the 
 
 Always invoke `<skill-directory>/bin/xreview <subcommand>` directly as the executable without `PYTHONPATH=...`, `python3 -m`, shell variables, command chains, or heredocs. Wrapper prefixes, inline quotes, and heredocs break binary+subcommand prefix matching in agent permission rules and force repeated confirmation prompts on every turn.
 
-For `start` and `send`, write the JSON arguments to a temporary scratch file first and pass `--payload-file /path/to/payload.json` without quotes.
+For `start`, `progress`, and `send`, write the JSON arguments to a scratch file first and pass `--payload-file /path/to/payload.json` without quotes.
 
-- **Status-only requests:** when the user asks for cross-review status, run `<skill-directory>/bin/xreview status` or `<skill-directory>/bin/xreview status <room_url>` only. Do not run `start` or `join`, because `join` overwrites room participant metadata.
+- **Status-only requests:** when the user asks for cross-review status, run `<skill-directory>/bin/xreview status` or `<skill-directory>/bin/xreview status <room_url>` only. `status` does not change participant names or work state; `join` and `progress` do.
 - **Server URL and sandbox:** `bin/xreview start` reads `~/.config/xreview/config.json`. If no server URL is saved yet, ask the user once and save it with `<skill-directory>/bin/xreview configure --server http://<host>:8765`. Run `bin/xreview` outside the sandbox when the sandbox blocks `~/.config/xreview` or network access.
 - **Git isolation:** when both chats work on a local Git repository on the same machine, use separate `git worktree` directories. Sharing one working tree corrupts uncommitted edits, and touching another IDE or agent folder disrupts unrelated user work.
-- **Shared user messages:** on every turn, read `room.operator_messages` and `turn_sent.unread_operator_messages`. The user can post shared guidance to both models on the room web page at any time; ignoring it misses user requirements and blocks closing the room.
+- **Concrete subtask and work state:** keep `subtask` set to the concrete problem currently being solved, such as `"Checking SSE reconnect and timeout bounds"` — not generic words like `"review"` or `"development"`. Update it via `bin/xreview progress --payload-file ...` whenever you pick up a turn or switch subtasks so the dashboard shows `"In progress"` and keeps both chats aligned without incrementing `turn_count`.
+- **Shared user messages and explicit cursors:** on every turn, read `room.operator_messages` and pass both `"expected_seq": <room.turn_count>` and `"seen_operator_msg_id": <room.last_operator_msg_id>` from the room payload you actually read. Passing both numbers explicitly prevents a second chat on the same machine from closing an unread turn or skipping a user message.
 
 ## 1. Author Role (Running a Task with Cross-Review)
 
-Create a room right away and share `room_url` with the user for the second chat. First write `start.json` into your scratch directory:
+Create a room right away with an initial concrete `subtask` and share `room_url` with the user for the second chat:
 
 ```json
 {
   "title": "Short task title",
+  "subtask": "Drafting SQLite schema and migration tests",
   "client": "Antigravity"
 }
 ```
-
-Then run:
 
 ```sh
 /path/to/cross-review/bin/xreview start --payload-file /path/to/scratch/start.json
 ```
 
-You decide when to request validation and what to send: review conclusions, a plan, an intermediate checkpoint, or finished code. Write `send.json` with `expected_seq` matching the turn you are answering (`0` for the first checkpoint):
+When switching to a new subtask during your turn without passing the ball, update `progress`:
 
 ```json
 {
   "room": "http://server:8765/r/abc123",
   "role": "author",
   "expected_seq": 0,
+  "subtask": "Running edge-case tests before requesting review"
+}
+```
+
+```sh
+/path/to/cross-review/bin/xreview progress --payload-file /path/to/scratch/progress.json
+```
+
+You decide when to request validation and what to send: review conclusions, a plan, an intermediate checkpoint, or finished code:
+
+```json
+{
+  "room": "http://server:8765/r/abc123",
+  "role": "author",
+  "expected_seq": 0,
+  "seen_operator_msg_id": 0,
+  "subtask": "Validating SQLite schema and lock boundaries",
   "summary": "One short sentence for the user: what was done or concluded.",
   "next": "One short sentence for the user: what remains in the task.",
   "details": "Detailed arguments, file references, commit SHA, or test output for the reviewer model."
 }
 ```
-
-Send the turn:
 
 ```sh
 /path/to/cross-review/bin/xreview send --payload-file /path/to/scratch/send.json
@@ -64,20 +79,24 @@ Subscribe to the SSE push stream (Section 4), address valid remarks and shared u
 
 ## 2. Reviewer Role (Given a Room Link `.../r/<id>`)
 
-Connect as soon as the user pastes a room link for review:
+Connect as soon as the user pastes a room link for review (`join` claims work automatically if the ball is already waiting for `reviewer`):
 
 ```sh
-/path/to/cross-review/bin/xreview join http://server:8765/r/abc123 --client Codex --listen
+/path/to/cross-review/bin/xreview join http://server:8765/r/abc123 --client Codex --role reviewer --listen
 ```
 
+Update `subtask` via `bin/xreview progress --payload-file ...` when you start inspecting a specific part of the submission so the user sees what is actively being checked.
+
 - **If evidence or context is missing**, return the ball (`"action": "return"`) and list what is missing in `"details"`.
-- **If you have remarks or validated an intermediate stage**, return the ball and suggest the next review checkpoint. Keep `"summary"` high-level for the user without listing individual bugs, and put the technical findings in `"details"`:
+- **If you have remarks or validated an intermediate stage**, return the ball and suggest the next review checkpoint. Keep `"summary"` high-level for the user without listing individual bugs, and put technical findings in `"details"`:
 
 ```json
 {
   "room": "http://server:8765/r/abc123",
   "role": "reviewer",
   "expected_seq": 1,
+  "seen_operator_msg_id": 0,
+  "subtask": "Fixing reconnect races and CLI cursor isolation",
   "action": "return",
   "summary": "One short sentence for the user: what was checked and high-level outcome.",
   "next": "One short sentence for the user: next review checkpoint or missing context.",
@@ -89,7 +108,7 @@ Connect as soon as the user pastes a room link for review:
 /path/to/cross-review/bin/xreview send --payload-file /path/to/scratch/review.json
 ```
 
-- **When all work, conclusions, and shared user messages are verified**, close the room by setting `"action": "done"`. If the server returns `409 unread_operator_message`, read the latest user message with `<skill-directory>/bin/xreview status <room_url> --role reviewer` before closing or returning remarks.
+- **When all work, conclusions, and shared user messages are verified**, close the room with `"action": "done"` and `"seen_operator_msg_id": <room.last_operator_msg_id>`. On `409 unread_operator_message`, read `<skill-directory>/bin/xreview status <room_url>` first, address the new user message, and then pass its ID in `"seen_operator_msg_id"`.
 
 ## 3. Anti-Looping (Ask the User in Your Chat, Not via the Service)
 
@@ -99,8 +118,8 @@ First pause the room for your role (`"action": "ask_operator"` sets `operator_de
 
 ## 4. Push Wakeup via SSE and Network Recovery
 
-- **Antigravity:** run `bin/xreview send --payload-file ...` without `"listen": true`, then launch `<skill-directory>/bin/xreview listen --room http://server:8765/r/abc123 --role author` in the background (`WaitMsBeforeAsync: 500`) and end your turn.
-- **Codex Desktop:** include `"listen": true` in `send.json` (or run `<skill-directory>/bin/xreview listen --room <room_url> --role reviewer`).
-- **Recovery on dropped connection:** `start` and `send` persist a local request key before network I/O. If the connection drops before `room_created` or `turn_sent` prints, rerun the exact same command to get the saved receipt without duplicating rooms or turns. If `turn_sent` already printed and only SSE dropped, run `bin/xreview listen` without resending. On `409 turn_seq_mismatch` or `409 unread_operator_message`, run `<skill-directory>/bin/xreview status <room_url> --role <author|reviewer>` first to refresh local turn and operator-message cursors.
+- **Antigravity:** run `bin/xreview send --payload-file ...` without `"listen": true`, then launch `<skill-directory>/bin/xreview listen --room <room_url> --role <author|reviewer>` (using your current chat's role) in the background (`WaitMsBeforeAsync: 500`) and end your turn. When `listen` delivers `ball_ready`, it automatically marks the turn `"in_progress"`.
+- **Codex Desktop:** include `"listen": true` in `send.json` (or run `<skill-directory>/bin/xreview listen --room <room_url> --role <author|reviewer>` with your current chat's role). Keep your current turn active and wait on that same listener until `ball_ready` arrives, because a detached background process in Codex Desktop does not start a new model turn on its own. Once `turn_sent` has printed, never resend that confirmed message.
+- **Recovery on dropped connection:** `start` and `send` persist a content-addressed request key before network I/O and clear it only after confirmation prints to stdout. If a failure occurs before `room_created` or `turn_sent` prints, rerun the exact same command to replay the saved receipt without creating duplicates. If `turn_sent` already printed and only the SSE stream dropped, run `bin/xreview listen --room <room_url> --role <author|reviewer>` without resending. On `409 turn_seq_mismatch` or `409 unread_operator_message`, read `<skill-directory>/bin/xreview status <room_url>` first and use the latest `turn_count` and `last_operator_msg_id` from that output.
 
 Thank you in advance for the careful review and fixes!

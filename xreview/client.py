@@ -131,7 +131,17 @@ def _iter_response_lines(
     read_timeout: float,
     deadline: float | None,
 ) -> Iterator[bytes]:
+    buf = bytearray()
     while True:
+        nl_idx = buf.find(b"\n")
+        while nl_idx != -1:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise ListenTimeoutError("listen timeout elapsed")
+            line = bytes(buf[: nl_idx + 1])
+            del buf[: nl_idx + 1]
+            yield line
+            nl_idx = buf.find(b"\n")
+
         if deadline is not None:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -142,7 +152,8 @@ def _iter_response_lines(
                 except OSError:
                     pass
         try:
-            line = resp.fp.readline()  # type: ignore[union-attr]
+            read_once = getattr(resp, "read1", None)
+            chunk = read_once(4096) if callable(read_once) else resp.read(512)
         except TimeoutError as exc:
             if deadline is not None and time.monotonic() >= deadline:
                 raise ListenTimeoutError("listen timeout elapsed") from exc
@@ -151,11 +162,17 @@ def _iter_response_lines(
             if deadline is not None and time.monotonic() >= deadline:
                 raise ListenTimeoutError("listen timeout elapsed") from exc
             raise NetworkTransportError(str(exc)) from exc
-        if not line:
+
+        if not chunk:
+            if buf:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise ListenTimeoutError("listen timeout elapsed")
+                yield bytes(buf)
             return
+
         if deadline is not None and time.monotonic() >= deadline:
             raise ListenTimeoutError("listen timeout elapsed")
-        yield line
+        buf.extend(chunk)
 
 
 def http_sse_opener(base_url: str) -> SseOpenerCallable:
@@ -425,6 +442,7 @@ class ReviewClient:
         developer_client: str = "Antigravity",
         reviewer_client: str = "",
         room_id: str | None = None,
+        subtask: str | None = None,
         initial_turn: dict[str, Any] | None = None,
         request_id: str | None = None,
     ) -> dict[str, Any]:
@@ -432,6 +450,8 @@ class ReviewClient:
             "title": title,
             "developer_client": developer_client,
         }
+        if subtask is not None:
+            payload["subtask"] = subtask
         if reviewer_client:
             payload["reviewer_client"] = reviewer_client
         if room_id is not None:
@@ -447,12 +467,41 @@ class ReviewClient:
         room_id: str,
         client_name: str,
         role: str = "reviewer",
+        claim: bool = True,
+        subtask: str | None = None,
     ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "client_name": client_name,
+            "role": role,
+            "claim": claim,
+        }
+        if subtask is not None:
+            payload["subtask"] = subtask
         return self._request(
             "POST",
             f"/api/rooms/{room_id}/join",
-            payload={"client_name": client_name, "role": role},
+            payload=payload,
         )
+
+    def update_progress(
+        self,
+        room_id: str,
+        actor: str,
+        expected_turn_seq: int,
+        subtask: str | None = None,
+        claim: bool = True,
+        client_name: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "actor": actor,
+            "expected_turn_seq": expected_turn_seq,
+            "claim": claim,
+        }
+        if subtask is not None:
+            payload["subtask"] = subtask
+        if client_name is not None:
+            payload["client_name"] = client_name
+        return self._request("POST", f"/api/rooms/{room_id}/progress", payload=payload)
 
     def send_turn(
         self,
@@ -464,6 +513,7 @@ class ReviewClient:
         details: str = "",
         action: str | None = None,
         client_name: str | None = None,
+        subtask: str | None = None,
         seen_operator_msg_id: int | None = None,
         request_id: str | None = None,
     ) -> dict[str, Any]:
@@ -479,6 +529,8 @@ class ReviewClient:
             payload["action"] = action
         if client_name is not None:
             payload["client_name"] = client_name
+        if subtask is not None:
+            payload["subtask"] = subtask
         if seen_operator_msg_id is not None:
             payload["seen_operator_msg_id"] = seen_operator_msg_id
         return self._request("POST", f"/api/rooms/{room_id}/turns", payload=payload)
@@ -522,6 +574,35 @@ class ReviewClient:
         with self._sse_opener(path, headers, read_timeout, deadline) as raw_lines:
             yield parse_sse_frames(raw_lines)
 
+    def _verify_and_claim_ready_room(
+        self,
+        room_id: str,
+        canonical_role: str,
+        target_balls: frozenset[str],
+        claim_on_ready: bool,
+    ) -> tuple[bool, dict[str, Any]]:
+        """Fetch authoritative room state so historical SSE frames cannot return stale turns or miss operator notes."""
+        fresh = self.get_room(room_id)
+        if fresh.get("ball") not in target_balls:
+            return False, fresh
+        if claim_on_ready and fresh.get("ball") == canonical_role and fresh.get("work_state") != "in_progress":
+            try:
+                claimed = self.update_progress(
+                    room_id=room_id,
+                    actor=canonical_role,
+                    expected_turn_seq=int(fresh["turn_count"]),
+                    claim=True,
+                )
+                return True, claimed["room"]
+            except RemoteAPIError as exc:
+                if exc.status in (401, 403):
+                    return True, fresh
+                if exc.status == 409:
+                    refreshed = self.get_room(room_id)
+                    return (refreshed.get("ball") in target_balls), refreshed
+                raise
+        return True, fresh
+
     def listen_for_ball(
         self,
         room_id: str,
@@ -529,16 +610,20 @@ class ReviewClient:
         overall_timeout_sec: float | None = None,
         read_timeout_sec: float = 45.0,
         reconnect_delay_sec: float = 1.0,
+        claim_on_ready: bool = True,
+        after_seq: int | None = None,
     ) -> dict[str, Any]:
-        """Listen on SSE push stream until ball reaches `role`, own operator pause, or `done`."""
+        """Listen on SSE push stream until ball currently belongs to `role`, own operator pause, or `done`."""
         canonical_role = normalize_role(role, "role")
         target_balls = actionable_balls_for_role(canonical_role)
-        last_seq: int | None = None
+        last_seq: int | None = after_seq
         last_seen_room: dict[str, Any] | None = None
 
         if overall_timeout_sec is not None and overall_timeout_sec <= 0:
-            snap = self.get_room(room_id)
-            if snap.get("ball") in target_balls:
+            ok, snap = self._verify_and_claim_ready_room(
+                room_id, canonical_role, target_balls, claim_on_ready
+            )
+            if ok:
                 return snap
             raise ListenTimeoutError(
                 f"ball is {snap.get('ball')!r}, not actionable for {canonical_role}",
@@ -576,7 +661,16 @@ class ReviewClient:
                         if isinstance(room, dict):
                             last_seen_room = room
                             if room.get("ball") in target_balls:
-                                return room
+                                ok, verified = self._verify_and_claim_ready_room(
+                                    room_id, canonical_role, target_balls, claim_on_ready
+                                )
+                                last_seen_room = verified
+                                ver_seq = int(verified.get("event_seq", 0))
+                                if last_seq is None or ver_seq > last_seq:
+                                    last_seq = ver_seq
+                                if ok:
+                                    return verified
+                                break
             except ListenTimeoutError as exc:
                 if exc.room is None and last_seen_room is not None:
                     raise ListenTimeoutError(str(exc), room=last_seen_room) from exc

@@ -616,6 +616,157 @@ class RoomsAndTurnsTest(unittest.TestCase):
             )
             self.assertEqual(bad_origin_resp.status, 401)
 
+    def test_work_state_separates_handed_off_from_in_progress_and_updates_subtask_without_bumping_turn(self) -> None:
+        """User Req 1 & 3: registered participant name alone does not mean in_progress; progress updates subtask cleanly."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            harness = SwappableServerHarness(Path(tmp_str) / "xreview.db")
+            self.addCleanup(harness.close)
+            client = harness.client(harness.admin_token)
+
+            created = client.create_room(
+                title="Cross-Review",
+                developer_client="Antigravity",
+                subtask="Готовлю схему хранения подзадачи",
+                room_id="sub-1",
+            )
+            self.assertEqual(created["work_state"], "in_progress")
+            self.assertEqual(created["subtask"], "Готовлю схему хранения подзадачи")
+            self.assertEqual(created["turn_count"], 0)
+
+            # Reviewer joins early while author works: reviewer_client is registered, work_state stays author's in_progress.
+            client.join_room("sub-1", client_name="Codex")
+
+            # Reviewer cannot hijack subtask while ball belongs to author.
+            with self.assertRaises(RemoteAPIError) as out_of_turn_prog:
+                client.update_progress(
+                    room_id="sub-1",
+                    actor="reviewer",
+                    expected_turn_seq=0,
+                    subtask="Чужая подзадача",
+                )
+            self.assertEqual(out_of_turn_prog.exception.status, 409)
+            self.assertEqual(out_of_turn_prog.exception.code, "not_your_turn")
+
+            # Author updates subtask without passing the ball: turn_count stays 0.
+            prog_author = client.update_progress(
+                room_id="sub-1",
+                actor="author",
+                expected_turn_seq=0,
+                subtask="Прогоняю миграцию SQLite",
+            )
+            self.assertEqual(prog_author["room"]["turn_count"], 0)
+            self.assertEqual(prog_author["room"]["subtask"], "Прогоняю миграцию SQLite")
+            self.assertEqual(prog_author["room"]["work_state"], "in_progress")
+
+            # Author hands off Turn #1 to already-registered Codex: work_state MUST be handed_off until Codex claims it!
+            sent = client.send_turn(
+                room_id="sub-1",
+                actor="author",
+                expected_turn_seq=0,
+                subtask="Проверка миграции и гонок SSE",
+                summary_primary="Миграция готова.",
+                summary_next="Проверить граничные случаи.",
+            )
+            self.assertEqual(sent["room"]["ball"], "reviewer")
+            self.assertEqual(sent["room"]["reviewer_client"], "Codex")
+            self.assertEqual(sent["room"]["work_state"], "handed_off")
+            self.assertIsNone(sent["room"]["ball_claimed_at"])
+
+            # Plain read-only status checks (get_room / list_rooms) MUST NOT change work_state!
+            self.assertEqual(client.get_room("sub-1")["work_state"], "handed_off")
+            self.assertEqual(client.list_rooms()[0]["work_state"], "handed_off")
+
+            # Codex explicitly claims Turn #1 and sets concrete review subtask without incrementing turn_count.
+            claimed = client.update_progress(
+                room_id="sub-1",
+                actor="reviewer",
+                expected_turn_seq=1,
+                subtask="Проверяю восстановление после разрыва связи",
+            )
+            self.assertEqual(claimed["room"]["turn_count"], 1)
+            self.assertEqual(claimed["room"]["work_state"], "in_progress")
+            self.assertIsNotNone(claimed["room"]["ball_claimed_at"])
+            self.assertEqual(
+                claimed["room"]["subtask"],
+                "Проверяю восстановление после разрыва связи",
+            )
+
+            # Subtask and work_state survive server restart identically in overview and detail endpoints.
+            harness.restart()
+            client = harness.client(harness.admin_token)
+            reloaded = client.get_room("sub-1")
+            self.assertEqual(reloaded["work_state"], "in_progress")
+            self.assertEqual(reloaded["subtask"], "Проверяю восстановление после разрыва связи")
+            self.assertEqual(
+                client.list_rooms()[0]["subtask"],
+                "Проверяю восстановление после разрыва связи",
+            )
+
+    def test_reusing_request_id_on_different_expected_turn_seq_is_rejected_with_409(self) -> None:
+        """Finding 6 (P2): request_id K used on turn 1 cannot silently replay turn 2 when reused on turn 3."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            harness = SwappableServerHarness(Path(tmp_str) / "xreview.db")
+            self.addCleanup(harness.close)
+            client = harness.client(harness.admin_token)
+            client.create_room(title="Key reuse guard", developer_client="Antigravity", room_id="key-seq")
+            client.join_room("key-seq", client_name="Codex")
+
+            client.send_turn(
+                room_id="key-seq",
+                actor="author",
+                expected_turn_seq=0,
+                summary_primary="Draft 1",
+                summary_next="Review 1",
+            )
+            t2 = client.send_turn(
+                room_id="key-seq",
+                actor="reviewer",
+                expected_turn_seq=1,
+                action="return",
+                summary_primary="Need tests",
+                summary_next="Add unit tests",
+                request_id="K",
+            )
+            self.assertFalse(t2["replayed"])
+            self.assertEqual(t2["turn"]["seq"], 2)
+
+            client.send_turn(
+                room_id="key-seq",
+                actor="author",
+                expected_turn_seq=2,
+                summary_primary="Draft 2",
+                summary_next="Review 2",
+            )
+
+            # Exact retry for expected_turn_seq=1 still replays turn 2 cleanly.
+            exact_replay = client.send_turn(
+                room_id="key-seq",
+                actor="reviewer",
+                expected_turn_seq=1,
+                action="return",
+                summary_primary="Need tests",
+                summary_next="Add unit tests",
+                request_id="K",
+            )
+            self.assertTrue(exact_replay["replayed"])
+            self.assertEqual(exact_replay["turn"]["seq"], 2)
+
+            # Reusing key K for expected_turn_seq=3 with identical text MUST fail with 409 idempotency_key_mismatch!
+            with self.assertRaises(RemoteAPIError) as seq_mismatch:
+                client.send_turn(
+                    room_id="key-seq",
+                    actor="reviewer",
+                    expected_turn_seq=3,
+                    action="return",
+                    summary_primary="Need tests",
+                    summary_next="Add unit tests",
+                    request_id="K",
+                )
+            self.assertEqual(seq_mismatch.exception.status, 409)
+            self.assertEqual(seq_mismatch.exception.code, "idempotency_key_mismatch")
+            self.assertEqual(client.get_room("key-seq")["turn_count"], 3)
+            self.assertEqual(client.get_room("key-seq")["ball"], "reviewer")
+
 
 if __name__ == "__main__":
     unittest.main()

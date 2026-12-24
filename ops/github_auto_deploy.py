@@ -284,11 +284,13 @@ def _rollback_and_verify(
     service_restarter: Callable[[str], None],
     health_fetcher: Callable[[str], str | None],
 ) -> None:
-    failed_sha_file.write_text(target_sha + "\n", encoding="utf-8")
     if rollback_target is None or not rollback_target.exists():
-        if current_link.is_symlink() and current_link.resolve() == failed_release.resolve():
-            current_link.unlink(missing_ok=True)
-        raise DeployError(f"{reason}; no previous release available to roll back to")
+        # No older working release exists: keep `current` intact and do not record `failed-sha`
+        # so systemd and future timer runs can retry recovering the sole release.
+        raise DeployError(
+            f"{reason}; no previous release available to roll back to (keeping current release for retry)"
+        )
+    failed_sha_file.write_text(target_sha + "\n", encoding="utf-8")
 
     rollback_sha = _read_release_commit(rollback_target)
     atomic_symlink_switch(current_link, rollback_target)
@@ -523,6 +525,14 @@ def default_app_root() -> str:
     return "/opt/cross-review"
 
 
+def default_health_url() -> str:
+    explicit = os.environ.get("XREVIEW_HEALTH_URL", "").strip()
+    if explicit:
+        return explicit
+    port = os.environ.get("XREVIEW_PORT", "8765").strip() or "8765"
+    return f"http://127.0.0.1:{port}/api/health"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Pull and deploy latest CI-green GitHub release")
     parser.add_argument(
@@ -539,7 +549,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--health-url",
-        default=os.environ.get("XREVIEW_HEALTH_URL", "http://127.0.0.1:8765/api/health"),
+        default=default_health_url(),
     )
     parser.add_argument(
         "--service-name",

@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -431,6 +432,8 @@ class SseAndCliTest(unittest.TestCase):
                     room_url,
                     "--role",
                     "author",
+                    "--expected-seq",
+                    "0",
                     "--summary",
                     "Draft A",
                     "--next",
@@ -573,6 +576,8 @@ class SseAndCliTest(unittest.TestCase):
                         {
                             "room": room_url,
                             "role": "author",
+                            "expected_seq": 0,
+                            "subtask": "Проверка бинарника bin/xreview и payload-file",
                             "summary": "Подготовил бинарник bin/xreview (35 тестов).",
                             "next": "Проверка со стороны Codex.",
                             "details": "Подробности в JSON без heredoc и кавычек.",
@@ -584,7 +589,7 @@ class SseAndCliTest(unittest.TestCase):
                 with patch("sys.stdout", out_send1):
                     self.assertEqual(cli.main(["send", "--payload-file", str(send1_pf)]), 0)
 
-                # Reviewer joins and observes turn_count=1, last_operator_msg_id=0.
+                # Reviewer joins and claims Turn #1 (`work_state` -> `in_progress`).
                 join_pf = tmp / "join.json"
                 join_pf.write_text(
                     json.dumps({"room": room_url, "client": "Codex", "role": "reviewer"}),
@@ -592,6 +597,7 @@ class SseAndCliTest(unittest.TestCase):
                 )
                 with patch("sys.stdout", io.StringIO()):
                     self.assertEqual(cli.main(["join", "--payload-file", str(join_pf)]), 0)
+                self.assertEqual(real_client.get_room(room_id)["work_state"], "in_progress")
 
                 # Operator posts a shared message while Reviewer is working.
                 msg_pf = tmp / "msg.json"
@@ -602,16 +608,17 @@ class SseAndCliTest(unittest.TestCase):
                 with patch("sys.stdout", io.StringIO()):
                     self.assertEqual(cli.main(["message", "--payload-file", str(msg_pf)]), 0)
 
-                # Read-only `status <room_url>` (without --role) on the same machine must NOT mark message read for reviewer!
+                # Even `status <room_url> --role reviewer` by another chat without seen_operator_msg_id must NOT unblock done!
                 with patch("sys.stdout", io.StringIO()):
-                    self.assertEqual(cli.main(["status", room_url]), 0)
+                    self.assertEqual(cli.main(["status", room_url, "--role", "reviewer"]), 0)
 
-                done_pf = tmp / "done.json"
-                done_pf.write_text(
+                done_unread_pf = tmp / "done_unread.json"
+                done_unread_pf.write_text(
                     json.dumps(
                         {
                             "room": room_url,
                             "role": "reviewer",
+                            "expected_seq": 1,
                             "action": "done",
                             "summary": "Замечаний нет.",
                             "next": "Закрыто.",
@@ -620,22 +627,456 @@ class SseAndCliTest(unittest.TestCase):
                     encoding="utf-8",
                 )
                 with self.assertRaises(RemoteAPIError) as blocked_done:
-                    cli.main(["send", "--payload-file", str(done_pf)])
+                    cli.main(["send", "--payload-file", str(done_unread_pf)])
                 self.assertEqual(blocked_done.exception.status, 409)
                 self.assertEqual(blocked_done.exception.code, "unread_operator_message")
 
-                # Reviewer reads `status <room_url> --role reviewer`, advancing reviewer's observed_operator_msg_id to 1.
+                # Reviewer reads `status <room_url>` and passes `seen_operator_msg_id: 1` from the read payload.
                 out_status = io.StringIO()
                 with patch("sys.stdout", out_status):
-                    self.assertEqual(cli.main(["status", room_url, "--role", "reviewer"]), 0)
+                    self.assertEqual(cli.main(["status", room_url]), 0)
                 status_data = json.loads(out_status.getvalue())
                 self.assertEqual(len(status_data["room"]["operator_messages"]), 1)
+                seen_id = status_data["room"]["last_operator_msg_id"]
 
+                done_read_pf = tmp / "done_read.json"
+                done_read_pf.write_text(
+                    json.dumps(
+                        {
+                            "room": room_url,
+                            "role": "reviewer",
+                            "expected_seq": 1,
+                            "seen_operator_msg_id": seen_id,
+                            "action": "done",
+                            "summary": "Замечаний нет, черновик UI проверен.",
+                            "next": "Закрыто.",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
                 out_done = io.StringIO()
                 with patch("sys.stdout", out_done):
-                    self.assertEqual(cli.main(["send", "--payload-file", str(done_pf)]), 0)
+                    self.assertEqual(cli.main(["send", "--payload-file", str(done_read_pf)]), 0)
                 done_ev = json.loads(out_done.getvalue())
                 self.assertEqual(done_ev["ball"], "done")
+
+    def test_two_chats_sharing_state_dir_cannot_close_unread_turn_or_skip_operator_message(self) -> None:
+        """Finding 1 (P1): shared XREVIEW_STATE_DIR never lets stale Chat 2 inherit Chat 1's turn_seq or seen_operator_msg_id."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            cfg_dir = tmp / "cfg"
+            state_dir = tmp / "shared-state"
+            cfg_dir.mkdir()
+            state_dir.mkdir()
+            harness = SwappableServerHarness(tmp / "xreview.db")
+            self.addCleanup(harness.close)
+            real_client = harness.client()
+
+            real_client.create_room(title="Shared machine", developer_client="Antigravity", room_id="shared-1")
+            real_client.send_turn(
+                room_id="shared-1",
+                actor="author",
+                expected_turn_seq=0,
+                summary_primary="Version A",
+                summary_next="Review A",
+            )
+            room_url = "http://192.0.2.91:8765/r/shared-1"
+            env = {
+                "XREVIEW_CONFIG_DIR": str(cfg_dir),
+                "XREVIEW_STATE_DIR": str(state_dir),
+                "XREVIEW_SERVER": "http://192.0.2.91:8765",
+            }
+
+            with patch.dict(os.environ, env, clear=False), patch(
+                "xreview.cli.ReviewClient", side_effect=lambda base_url="", token=None: real_client
+            ):
+                # Chat 1 & Chat 2 both join and read Version A (seq=1) using their own session IDs (or without session).
+                with patch("sys.stdout", io.StringIO()):
+                    cli.main(["join", room_url, "--client", "Codex-1", "--session", "chat-1"])
+                    cli.main(["join", room_url, "--client", "Codex-2", "--session", "chat-2"])
+
+                # Chat 1 returns remarks on A (seq=2), Author sends Version B (seq=3), and Chat 1 reads B!
+                with patch("sys.stdout", io.StringIO()):
+                    cli.main(
+                        [
+                            "send",
+                            "--room",
+                            room_url,
+                            "--role",
+                            "reviewer",
+                            "--session",
+                            "chat-1",
+                            "--action",
+                            "return",
+                            "--summary",
+                            "Fix A",
+                            "--next",
+                            "Send B",
+                        ]
+                    )
+                real_client.send_turn(
+                    room_id="shared-1",
+                    actor="author",
+                    expected_turn_seq=2,
+                    summary_primary="Version B",
+                    summary_next="Review B",
+                )
+                with patch("sys.stdout", io.StringIO()):
+                    cli.main(["status", room_url, "--role", "reviewer", "--session", "chat-1"])
+                    cli.main(["status", room_url, "--role", "reviewer"])
+
+                # Stale Chat 2 (without --expected-seq) uses its OWN session cursor (1) or fails without session — NEVER 3!
+                with self.assertRaises(ValueError):
+                    cli.main(
+                        [
+                            "send",
+                            "--room",
+                            room_url,
+                            "--role",
+                            "reviewer",
+                            "--action",
+                            "done",
+                            "--summary",
+                            "Stale close of A without session",
+                            "--next",
+                            "Done",
+                        ]
+                    )
+                with self.assertRaises(RemoteAPIError) as stale_chat2:
+                    cli.main(
+                        [
+                            "send",
+                            "--room",
+                            room_url,
+                            "--role",
+                            "reviewer",
+                            "--session",
+                            "chat-2",
+                            "--action",
+                            "done",
+                            "--summary",
+                            "Stale close of A from chat-2",
+                            "--next",
+                            "Done",
+                        ]
+                    )
+                self.assertEqual(stale_chat2.exception.status, 409)
+                self.assertEqual(stale_chat2.exception.code, "turn_seq_mismatch")
+                self.assertEqual(real_client.get_room("shared-1")["ball"], "reviewer")
+
+                # Now Operator posts a message at seq=3, and Chat 1 runs `status --role reviewer` (both with and without session).
+                real_client.send_operator_message(room_id="shared-1", text="Do not close before checking C")
+                with patch("sys.stdout", io.StringIO()):
+                    cli.main(["status", room_url, "--role", "reviewer"])
+                    cli.main(["status", room_url, "--role", "reviewer", "--session", "chat-1"])
+
+                # Chat 2 (even passing --expected-seq 3) did NOT read the operator message -> MUST get 409 unread_operator_message!
+                with self.assertRaises(RemoteAPIError) as unread_chat2:
+                    cli.main(
+                        [
+                            "send",
+                            "--room",
+                            room_url,
+                            "--role",
+                            "reviewer",
+                            "--expected-seq",
+                            "3",
+                            "--action",
+                            "done",
+                            "--summary",
+                            "Closing B without reading operator msg",
+                            "--next",
+                            "Done",
+                        ]
+                    )
+                self.assertEqual(unread_chat2.exception.status, 409)
+                self.assertEqual(unread_chat2.exception.code, "unread_operator_message")
+                self.assertEqual(real_client.get_room("shared-1")["ball"], "reviewer")
+
+    def test_listen_for_ball_on_reconnect_returns_latest_turn_and_operator_notes_and_skips_stale_ball(self) -> None:
+        """Finding 2 (P1): reconnecting with Last-Event-ID=1 must not return stale Turn A #1 or miss operator notes."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            harness = SwappableServerHarness(Path(tmp_str) / "xreview.db")
+            self.addCleanup(harness.close)
+            client = harness.client(harness.admin_token)
+
+            created = client.create_room(title="Reconnect freshness", developer_client="Antigravity", room_id="rec-1")
+            seq_empty = created["event_seq"]
+            client.join_room("rec-1", client_name="Codex")
+
+            # While listener was offline after seq_empty: A (#1) -> remarks (#2) -> B (#3) + Operator Note #1!
+            client.send_turn(
+                room_id="rec-1",
+                actor="author",
+                expected_turn_seq=0,
+                summary_primary="Turn A",
+                summary_next="Check A",
+            )
+            client.send_turn(
+                room_id="rec-1",
+                actor="reviewer",
+                expected_turn_seq=1,
+                action="return",
+                summary_primary="Remarks on A",
+                summary_next="Send B",
+            )
+            client.send_turn(
+                room_id="rec-1",
+                actor="author",
+                expected_turn_seq=2,
+                summary_primary="Turn B",
+                summary_next="Check B",
+            )
+            client.send_operator_message(room_id="rec-1", text="Уточнение оператора после B")
+
+            ready = client.listen_for_ball(
+                "rec-1",
+                role="reviewer",
+                after_seq=seq_empty,
+                overall_timeout_sec=2.0,
+            )
+            self.assertEqual(ready["turn_count"], 3)
+            self.assertEqual(ready["latest_turn"]["summary_primary"], "Turn B")
+            self.assertEqual(ready["last_operator_msg_id"], 1)
+            self.assertEqual(ready["operator_messages"][0]["text"], "Уточнение оператора после B")
+            self.assertEqual(ready["work_state"], "in_progress")
+
+            # Now reviewer returns remarks (#4, ball -> developer). Reconnecting reviewer from seq_empty must NOT wake on historical A/B!
+            client.send_turn(
+                room_id="rec-1",
+                actor="reviewer",
+                expected_turn_seq=3,
+                action="return",
+                summary_primary="Remarks on B",
+                summary_next="Send C",
+            )
+            with self.assertRaises(ListenTimeoutError) as not_reviewer_turn:
+                client.listen_for_ball(
+                    "rec-1",
+                    role="reviewer",
+                    after_seq=seq_empty,
+                    overall_timeout_sec=0.15,
+                )
+            self.assertEqual(not_reviewer_turn.exception.room["ball"], "developer")
+
+    def test_legacy_null_snapshot_events_emit_single_fresh_snapshot_reset(self) -> None:
+        """Finding 4 (P2): pre-snapshot room_events rows with NULL snapshot_json trigger one fresh snapshot frame."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            db_path = Path(tmp_str) / "legacy.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.executescript(
+                """
+                CREATE TABLE rooms (
+                    room_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    developer_client TEXT NOT NULL,
+                    reviewer_client TEXT NOT NULL DEFAULT '',
+                    ball TEXT NOT NULL,
+                    turn_count INTEGER NOT NULL DEFAULT 0,
+                    event_seq INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    ball_updated_at REAL NOT NULL
+                );
+                CREATE TABLE turns (
+                    turn_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    room_id TEXT NOT NULL REFERENCES rooms(room_id),
+                    seq INTEGER NOT NULL,
+                    actor TEXT NOT NULL,
+                    client_name TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    ball_after TEXT NOT NULL,
+                    summary_primary TEXT NOT NULL,
+                    summary_next TEXT NOT NULL,
+                    details TEXT NOT NULL DEFAULT '',
+                    request_id TEXT NOT NULL,
+                    payload_hash TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    UNIQUE (room_id, seq),
+                    UNIQUE (room_id, actor, request_id)
+                );
+                CREATE TABLE room_events (
+                    event_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    room_id TEXT NOT NULL REFERENCES rooms(room_id),
+                    event_type TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
+                INSERT INTO rooms VALUES ('leg-1', 'Legacy SSE', 'Antigravity', 'Codex', 'developer', 2, 3, 10.0, 20.0, 20.0);
+                INSERT INTO turns VALUES (1, 'leg-1', 1, 'developer', 'Antigravity', 'review', 'reviewer', 'A', 'N1', '', 'r1', 'h1', 10.0);
+                INSERT INTO turns VALUES (2, 'leg-1', 2, 'reviewer', 'Codex', 'return', 'developer', 'Remarks', 'N2', '', 'r2', 'h2', 20.0);
+                INSERT INTO room_events VALUES (1, 'leg-1', 'room_created', 10.0);
+                INSERT INTO room_events VALUES (2, 'leg-1', 'turn_review', 15.0);
+                INSERT INTO room_events VALUES (3, 'leg-1', 'turn_return', 20.0);
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            harness = SwappableServerHarness(db_path)
+            self.addCleanup(harness.close)
+            client = harness.client()
+            client.send_turn(
+                room_id="leg-1",
+                actor="author",
+                expected_turn_seq=2,
+                summary_primary="B",
+                summary_next="Check B",
+            )
+
+            with client.stream_events(room_id="leg-1", after_seq=1, max_events=1, read_timeout=2.0) as rs:
+                r_frames = list(rs)
+            self.assertEqual(len(r_frames), 1)
+            self.assertEqual(r_frames[0].event, "snapshot")
+            self.assertTrue(r_frames[0].data["history_reset"])
+            self.assertEqual(r_frames[0].event_id, 4)
+            self.assertEqual(r_frames[0].data["room"]["turn_count"], 3)
+
+            with client.stream_events(after_seq=1, max_events=1, read_timeout=2.0) as gs:
+                g_frames = list(gs)
+            self.assertEqual(len(g_frames), 1)
+            self.assertEqual(g_frames[0].event, "snapshot")
+            self.assertTrue(g_frames[0].data["history_reset"])
+            self.assertEqual(g_frames[0].event_id, 4)
+
+    def test_interrupted_same_title_starts_and_broken_pipe_before_stdout_preserve_idempotency_and_cursors(self) -> None:
+        """Finding 5 (P2): content-addressed pending journal + clear-after-flush prevent duplicates and premature cursor writes."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            cfg_dir = tmp / "cfg"
+            state_dir = tmp / "state"
+            cfg_dir.mkdir()
+            state_dir.mkdir()
+            harness = SwappableServerHarness(tmp / "xreview.db")
+            self.addCleanup(harness.close)
+            real_client = harness.client()
+
+            class _BrokenStdout:
+                def write(self, _s: str) -> int:
+                    raise BrokenPipeError("broken stdout pipe")
+
+                def flush(self) -> None:
+                    raise BrokenPipeError("broken stdout pipe")
+
+            env = {
+                "XREVIEW_CONFIG_DIR": str(cfg_dir),
+                "XREVIEW_STATE_DIR": str(state_dir),
+                "XREVIEW_SERVER": "http://192.0.2.95:8765",
+            }
+            with patch.dict(os.environ, env, clear=False), patch(
+                "xreview.cli.ReviewClient", side_effect=lambda base_url="", token=None: real_client
+            ):
+                # 1. Start A commits on server, then BrokenPipeError before stdout!
+                with patch("sys.stdout", _BrokenStdout()):
+                    with self.assertRaises(BrokenPipeError):
+                        cli.main(["start", "--title", "Same Title", "--subtask", "Task A"])
+
+                # 2. Start B with the EXACT SAME title runs meanwhile and succeeds!
+                out_b = io.StringIO()
+                with patch("sys.stdout", out_b):
+                    cli.main(["start", "--title", "Same Title", "--subtask", "Task B"])
+
+                # 3. Retry original Start A -> reuses A's content-addressed request_id; total rooms MUST be 2, not 3!
+                out_a = io.StringIO()
+                with patch("sys.stdout", out_a):
+                    cli.main(["start", "--title", "Same Title", "--subtask", "Task A"])
+                self.assertEqual(len(real_client.list_rooms()), 2)
+                room_a_url = json.loads(out_a.getvalue())["room_url"]
+                room_a_id = json.loads(out_a.getvalue())["room_id"]
+
+                # 4. `send --expected-seq 0` commits on server, then BrokenPipeError before stdout -> retry replays turn_sent!
+                send_cmd = [
+                    "send",
+                    "--room",
+                    room_a_url,
+                    "--role",
+                    "author",
+                    "--expected-seq",
+                    "0",
+                    "--summary",
+                    "Step 1",
+                    "--next",
+                    "Review",
+                ]
+                with patch("sys.stdout", _BrokenStdout()):
+                    with self.assertRaises(BrokenPipeError):
+                        cli.main(send_cmd)
+
+                out_send_retry = io.StringIO()
+                with patch("sys.stdout", out_send_retry):
+                    self.assertEqual(cli.main(send_cmd), 0)
+                self.assertTrue(json.loads(out_send_retry.getvalue())["replayed"])
+                self.assertEqual(real_client.get_room(room_a_id)["turn_count"], 1)
+
+                # 5. `status --role reviewer --session rev-s` with BrokenPipeError before stdout must NOT mark operator msg read!
+                real_client.send_operator_message(room_id=room_a_id, text="Must actually print before marking read")
+                with patch("sys.stdout", _BrokenStdout()):
+                    with self.assertRaises(BrokenPipeError):
+                        cli.main(["status", room_a_url, "--role", "reviewer", "--session", "rev-s"])
+
+                self.assertEqual(
+                    cli.load_observed_operator_msg_id(
+                        "http://192.0.2.95:8765", room_a_id, "reviewer", cfg_dir, session_id="rev-s"
+                    ),
+                    0,
+                )
+
+    def test_slow_fragmented_sse_line_respects_overall_timeout(self) -> None:
+        """Finding 7 (P2): a single long SSE data line dripped in 25ms fragments must abort promptly at 0.1s timeout."""
+        client_sock, server_sock = socket.socketpair()
+        stop_drip = threading.Event()
+        try:
+            def _slow_drip_server() -> None:
+                try:
+                    req_buf = b""
+                    while b"\r\n\r\n" not in req_buf:
+                        chunk = server_sock.recv(4096)
+                        if not chunk:
+                            return
+                        req_buf += chunk
+                    server_sock.sendall(
+                        b"HTTP/1.1 200 OK\r\n"
+                        b"Content-Type: text/event-stream; charset=utf-8\r\n"
+                        b"Connection: close\r\n\r\n"
+                        b"data: "
+                    )
+                    for _ in range(20):
+                        if stop_drip.wait(timeout=0.025):
+                            return
+                        server_sock.sendall(b"x" * 512)
+                    server_sock.sendall(b"\n\n")
+                except OSError:
+                    pass
+
+            srv_thread = threading.Thread(target=_slow_drip_server, daemon=True)
+            srv_thread.start()
+
+            import http.client as hc
+            from xreview.client import ReviewClient, http_sse_opener
+
+            class _PreconnectedHTTP(hc.HTTPConnection):
+                def connect(self) -> None:
+                    self.sock = client_sock
+
+            with patch("xreview.client.http.client.HTTPConnection", _PreconnectedHTTP):
+                rc = ReviewClient(
+                    base_url="http://127.0.0.1:8765",
+                    sse_opener=http_sse_opener("http://127.0.0.1:8765"),
+                )
+                t0 = time.monotonic()
+                with self.assertRaises(ListenTimeoutError):
+                    rc.listen_for_ball("any-room", role="author", overall_timeout_sec=0.1)
+                elapsed = time.monotonic() - t0
+
+            stop_drip.set()
+            srv_thread.join(timeout=1.0)
+            self.assertLess(elapsed, 0.28)
+        finally:
+            stop_drip.set()
+            for s in (client_sock, server_sock):
+                try:
+                    s.close()
+                except OSError:
+                    pass
 
 
 if __name__ == "__main__":

@@ -10,8 +10,8 @@ import tempfile
 from typing import Any
 import unittest
 
-from ops.github_auto_deploy import DeployError, default_app_root, run_deploy_cycle
-from tests.helpers import commit_files, run_git
+from ops.github_auto_deploy import DeployError, default_app_root, default_health_url, run_deploy_cycle
+from tests.helpers import SwappableServerHarness, commit_files, run_git
 from xreview.ui import DASHBOARD_HTML
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -97,7 +97,6 @@ const byId = {
   topCountTag: new Element("span"),
   ssePill: new Element("span"),
   sseText: new Element("span"),
-  ballsStrip: new Element("div"),
   appRoot: new Element("main"),
 };
 
@@ -136,6 +135,7 @@ const windowObj = {
 };
 
 const documentObj = {
+  title: "",
   body: new Element("body"),
   activeElement: null,
   createElement(tag) { return new Element(tag); },
@@ -543,6 +543,121 @@ vm.runInContext(uiCode, sandbox);
   // Overview card must show 1-line operator message preview strip when after_turn_seq >= turn_count
   sandbox.navigateTo(null);
   assert(byId.appRoot.textContent.includes("Твоё сообщение моделям: Общая мысль для обеих моделей"), "overview must preview latest operator message");
+  assert(!byId.appRoot.textContent.includes("Мячи сейчас:"), "balls strip label must be removed");
+
+  // 5. User Req 1, 2, 3: handed_off vs in_progress, live subtask in overview/header/document.title, and reverse chronological order!
+  activeES.emit("room_update", {
+    event_seq: 20,
+    event_type: "turn_review",
+    room: {
+      room_id: "order-room",
+      title: "Cross-Review",
+      subtask: "Проверяю восстановление после разрыва связи",
+      developer_client: "Antigravity",
+      reviewer_client: "Codex",
+      ball: "reviewer",
+      work_state: "handed_off",
+      turn_count: 2,
+      event_seq: 20,
+      last_operator_msg_id: 3,
+      updated_at: 300,
+      ball_updated_at: 300,
+      latest_turn: {
+        seq: 2,
+        actor: "developer",
+        client_name: "Antigravity",
+        action: "review",
+        ball_after: "reviewer",
+        summary_primary: "Turn 2 latest",
+        summary_next: "Verify",
+        created_at: 300
+      }
+    }
+  });
+  const ovWithSub = byId.appRoot.textContent;
+  assert(ovWithSub.includes("Cross-Review  ·  Проверяю восстановление после разрыва связи") || ovWithSub.includes("Cross-Review · Проверяю восстановление после разрыва связи"), "overview must combine title and subtask");
+  assert(ovWithSub.includes("Передано · ожидает Codex"), "unclaimed turn with registered reviewer must show Передано · ожидает Codex");
+  assert(documentObj.title.includes("Cross-Review · Проверяю восстановление после разрыва связи"), "document.title must reflect active subtask");
+
+  fetchHandler = async (url) => {
+    if (url === "/api/rooms/order-room") {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            room: {
+              room_id: "order-room",
+              title: "Cross-Review",
+              subtask: "Проверяю восстановление после разрыва связи",
+              developer_client: "Antigravity",
+              reviewer_client: "Codex",
+              ball: "reviewer",
+              work_state: "in_progress",
+              turn_count: 2,
+              event_seq: 21,
+              last_operator_msg_id: 3,
+              updated_at: 305,
+              ball_updated_at: 300,
+              ball_claimed_at: 305,
+              latest_turn: {
+                seq: 2,
+                actor: "developer",
+                client_name: "Antigravity",
+                action: "review",
+                ball_after: "reviewer",
+                summary_primary: "MARK_TURN_2",
+                summary_next: "Verify",
+                created_at: 300
+              },
+              turns: [
+                {
+                  seq: 1,
+                  actor: "developer",
+                  client_name: "Antigravity",
+                  action: "review",
+                  ball_after: "reviewer",
+                  summary_primary: "MARK_TURN_1",
+                  summary_next: "Next",
+                  created_at: 260
+                },
+                {
+                  seq: 2,
+                  actor: "developer",
+                  client_name: "Antigravity",
+                  action: "review",
+                  ball_after: "reviewer",
+                  summary_primary: "MARK_TURN_2",
+                  summary_next: "Verify",
+                  created_at: 300
+                }
+              ],
+              operator_messages: [
+                { id: 1, after_turn_seq: 0, author_name: "Оператор", text: "MARK_OP_BEFORE_1", created_at: 250 },
+                { id: 2, after_turn_seq: 1, author_name: "Оператор", text: "MARK_OP_AFTER_1_FIRST", created_at: 270 },
+                { id: 3, after_turn_seq: 1, author_name: "Оператор", text: "MARK_OP_AFTER_1_SECOND", created_at: 280 }
+              ]
+            }
+          };
+        }
+      };
+    }
+    return { ok: true, status: 200, async json() { return {}; } };
+  };
+
+  sandbox.navigateTo("order-room");
+  await new Promise(r => setTimeout(r, 15));
+
+  const detailText = byId.appRoot.textContent;
+  assert(detailText.includes("В работе · Codex"), "claimed turn must show В работе · Codex");
+  assert(documentObj.title === "Cross-Review · Проверяю восстановление после разрыва связи — Cross-Review", "room tab title must include room title and subtask");
+
+  const idxT2 = detailText.indexOf("MARK_TURN_2");
+  const idxOp3 = detailText.indexOf("MARK_OP_AFTER_1_SECOND");
+  const idxOp2 = detailText.indexOf("MARK_OP_AFTER_1_FIRST");
+  const idxT1 = detailText.indexOf("MARK_TURN_1");
+  const idxOp1 = detailText.indexOf("MARK_OP_BEFORE_1");
+  assert(idxT2 > 0 && idxOp3 > idxT2 && idxOp2 > idxOp3 && idxT1 > idxOp2 && idxOp1 > idxT1, "timeline must be sorted newest-first including multiple operator messages after one turn");
 })().catch(err => {
   console.error(err);
   process.exit(1);
@@ -562,6 +677,22 @@ vm.runInContext(uiCode, sandbox);
                 check=False,
             )
             self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
+
+        # Also verify favicon endpoints and absence of "Мячи сейчас:" in raw HTML.
+        self.assertNotIn("Мячи сейчас:", DASHBOARD_HTML)
+        self.assertIn('href="/favicon.svg"', DASHBOARD_HTML)
+        self.assertIn('href="/favicon.ico"', DASHBOARD_HTML)
+        with tempfile.TemporaryDirectory() as fav_tmp:
+            harness = SwappableServerHarness(Path(fav_tmp) / "fav.db")
+            self.addCleanup(harness.close)
+            svg_resp = harness.app.dispatch("GET", "/favicon.svg", {})
+            ico_resp = harness.app.dispatch("GET", "/favicon.ico", {})
+            self.assertEqual(svg_resp.status, 200)
+            self.assertIn("image/svg+xml", svg_resp.headers["Content-Type"])
+            self.assertIn(b"<svg", svg_resp.body)
+            self.assertEqual(ico_resp.status, 200)
+            self.assertEqual(ico_resp.headers["Content-Type"], "image/x-icon")
+            self.assertEqual(ico_resp.body[:4], b"\x00\x00\x01\x00")
 
     def test_deploy_sh_refuses_topic_branch_and_detached_head_without_moving_origin_main(self) -> None:
         """Scenario 14: deploy.sh must stop before pushing when run from a topic branch or detached HEAD."""
@@ -750,6 +881,106 @@ vm.runInContext(uiCode, sandbox);
             installer_text = (REPO_ROOT / "ops" / "install-server.sh").read_text(encoding="utf-8")
             self.assertIn("XREVIEW_APP_ROOT=$APP_ROOT", installer_text)
             self.assertIn("--app-root $APP_ROOT", installer_text)
+
+    def test_single_release_recovery_keeps_current_symlink_and_retries_after_transient_failure(self) -> None:
+        """Finding 3 (P1): when current already points to sole release A and restart transiently fails, keep current and retry."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            upstream = tmp / "upstream"
+            upstream.mkdir()
+            run_git(upstream, "init", "-b", "main")
+            run_git(upstream, "config", "user.name", "Builder")
+            run_git(upstream, "config", "user.email", "builder@example.local")
+
+            sha_a = commit_files(
+                upstream,
+                {
+                    "tests/__init__.py": "",
+                    "tests/test_ok.py": (
+                        "import unittest\n"
+                        "class T(unittest.TestCase):\n"
+                        "    def test_ok(self):\n"
+                        "        self.assertTrue(True)\n"
+                    ),
+                },
+                "Sole Release A",
+            )
+            app_root = tmp / "srv-sole"
+            live_version: dict[str, str | None] = {"v": None}
+
+            def _green_ci(url: str, token: str | None) -> dict[str, Any]:
+                return {"check_runs": [{"name": "tests", "status": "completed", "conclusion": "success"}]}
+
+            def _restart_ok(service_name: str) -> None:
+                live_version["v"] = (app_root / "current" / "BUILD_COMMIT").read_text(encoding="utf-8").strip()
+
+            first = run_deploy_cycle(
+                app_root=app_root,
+                github_repo="owner/cross-review",
+                clone_url=str(upstream),
+                github_fetcher=_green_ci,
+                health_fetcher=lambda _: live_version["v"],
+                service_restarter=_restart_ok,
+            )
+            self.assertEqual(first.outcome, "deployed")
+            self.assertTrue((app_root / "current").is_symlink())
+            self.assertFalse((app_root / "previous").exists())
+
+            # Service goes down (`live_version["v"] = None`) and restart fails transiently once!
+            live_version["v"] = None
+
+            def _restart_fails_once(service_name: str) -> None:
+                raise RuntimeError("transient systemd error")
+
+            with self.assertRaises(DeployError):
+                run_deploy_cycle(
+                    app_root=app_root,
+                    github_repo="owner/cross-review",
+                    clone_url=str(upstream),
+                    health_timeout_sec=0.2,
+                    health_poll_interval_sec=0.05,
+                    github_fetcher=_green_ci,
+                    health_fetcher=lambda _: live_version["v"],
+                    service_restarter=_restart_fails_once,
+                )
+
+            # `current` MUST still exist and point to sha_a, and the next cycle MUST retry and recover (NOT skipped_failed_sha)!
+            self.assertTrue((app_root / "current").is_symlink())
+            self.assertEqual(
+                (app_root / "current" / "BUILD_COMMIT").read_text(encoding="utf-8").strip(),
+                sha_a,
+            )
+            recovered = run_deploy_cycle(
+                app_root=app_root,
+                github_repo="owner/cross-review",
+                clone_url=str(upstream),
+                github_fetcher=_green_ci,
+                health_fetcher=lambda _: live_version["v"],
+                service_restarter=_restart_ok,
+            )
+            self.assertEqual(recovered.outcome, "deployed")
+            self.assertEqual(live_version["v"], sha_a)
+
+    def test_custom_port_propagates_to_default_health_url_and_installer_bootstrap(self) -> None:
+        """Finding 8 (P2): XREVIEW_PORT=9876 sets default health URL and install-server.sh loads /etc/cross-review/env before bootstrap."""
+        old_health = os.environ.get("XREVIEW_HEALTH_URL")
+        old_port = os.environ.get("XREVIEW_PORT")
+        try:
+            os.environ.pop("XREVIEW_HEALTH_URL", None)
+            os.environ["XREVIEW_PORT"] = "9876"
+            self.assertEqual(default_health_url(), "http://127.0.0.1:9876/api/health")
+        finally:
+            if old_health is None:
+                os.environ.pop("XREVIEW_HEALTH_URL", None)
+            else:
+                os.environ["XREVIEW_HEALTH_URL"] = old_health
+            if old_port is None:
+                os.environ.pop("XREVIEW_PORT", None)
+            else:
+                os.environ["XREVIEW_PORT"] = old_port
+
+        installer_text = (REPO_ROOT / "ops" / "install-server.sh").read_text(encoding="utf-8")
+        self.assertIn('. "$ETC_DIR/env"', installer_text)
 
 
 if __name__ == "__main__":

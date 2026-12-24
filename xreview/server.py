@@ -19,7 +19,7 @@ from typing import Any, Callable, Iterator, Mapping
 from urllib.parse import parse_qs, urlparse
 
 from .store import AuthError, ConflictError, NotFoundError, ReviewStore, ValidationError
-from .ui import DASHBOARD_HTML
+from .ui import DASHBOARD_HTML, FAVICON_ICO_BYTES, FAVICON_SVG
 
 LOGGER = logging.getLogger("xreview.server")
 
@@ -181,6 +181,28 @@ class ReviewHTTPApp:
             if method == "GET" and path == "/api/health":
                 return _json_response(200, {"status": "ok", "version": self.version})
 
+            if method == "GET" and path == "/favicon.svg":
+                return HttpResponse(
+                    status=200,
+                    headers={
+                        "Content-Type": "image/svg+xml; charset=utf-8",
+                        "Cache-Control": "public, max-age=86400",
+                        "X-Content-Type-Options": "nosniff",
+                    },
+                    body=FAVICON_SVG.encode("utf-8"),
+                )
+
+            if method == "GET" and path == "/favicon.ico":
+                return HttpResponse(
+                    status=200,
+                    headers={
+                        "Content-Type": "image/x-icon",
+                        "Cache-Control": "public, max-age=86400",
+                        "X-Content-Type-Options": "nosniff",
+                    },
+                    body=FAVICON_ICO_BYTES,
+                )
+
             if method == "GET" and path in ("/", "/index.html"):
                 return self._html_shell_response()
 
@@ -310,6 +332,16 @@ class ReviewHTTPApp:
                         require_auth=self.require_write_auth,
                     ),
                 )
+            if action in ("progress", "claim"):
+                return _json_response(
+                    200,
+                    self.store.update_progress(
+                        room_id,
+                        payload,
+                        token=write_token,
+                        require_auth=self.require_write_auth,
+                    ),
+                )
             if action == "messages":
                 self._verify_browser_origin(headers)
                 return _json_response(
@@ -411,7 +443,38 @@ class ReviewHTTPApp:
                 if max_events is not None and emitted >= max_events:
                     return
             else:
-                cursor = resume_after
+                need_reset, reset_seq, reset_snap, initial_replay = self.store.events_since_or_reset(
+                    after_seq=resume_after,
+                    room_id=room_id,
+                    include_turns=include_turns,
+                )
+                if need_reset:
+                    if room_id is not None:
+                        assert isinstance(reset_snap, dict)
+                        yield _format_sse_frame(
+                            "snapshot",
+                            {"event_seq": reset_seq, "room": reset_snap, "history_reset": True},
+                            event_id=reset_seq,
+                        )
+                    else:
+                        assert isinstance(reset_snap, list)
+                        yield _format_sse_frame(
+                            "snapshot",
+                            {"event_seq": reset_seq, "rooms": reset_snap, "history_reset": True},
+                            event_id=reset_seq,
+                        )
+                    cursor = reset_seq
+                    emitted += 1
+                    if max_events is not None and emitted >= max_events:
+                        return
+                else:
+                    cursor = resume_after
+                    for ev in initial_replay:
+                        cursor = int(ev["event_seq"])
+                        yield _format_sse_frame("room_update", ev, event_id=cursor)
+                        emitted += 1
+                        if max_events is not None and emitted >= max_events:
+                            return
 
             while not self.stop_event.is_set() and not (abort_check and abort_check()):
                 events = self.store.wait_for_events(
