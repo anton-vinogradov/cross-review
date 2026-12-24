@@ -30,6 +30,7 @@ MAX_TITLE_CHARS = 200
 MAX_CLIENT_CHARS = 80
 MAX_SUMMARY_CHARS = 400
 MAX_DETAILS_CHARS = 65_536
+MAX_OPERATOR_MSG_CHARS = 8_192
 
 
 class ValidationError(Exception):
@@ -258,6 +259,21 @@ class ReviewStore:
                 CREATE INDEX IF NOT EXISTS idx_turns_room_seq
                     ON turns(room_id, seq);
 
+                CREATE TABLE IF NOT EXISTS operator_messages (
+                    message_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    room_id TEXT NOT NULL REFERENCES rooms(room_id),
+                    after_turn_seq INTEGER NOT NULL,
+                    author_name TEXT NOT NULL DEFAULT 'Оператор',
+                    text TEXT NOT NULL,
+                    request_id TEXT NOT NULL,
+                    payload_hash TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    UNIQUE (room_id, request_id)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_operator_messages_room_id
+                    ON operator_messages(room_id, message_id);
+
                 CREATE TABLE IF NOT EXISTS room_events (
                     event_seq INTEGER PRIMARY KEY AUTOINCREMENT,
                     room_id TEXT NOT NULL REFERENCES rooms(room_id),
@@ -358,6 +374,16 @@ class ReviewStore:
             item["has_details"] = bool(row["details"])
         return item
 
+    @staticmethod
+    def _operator_msg_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": int(row["message_id"]),
+            "after_turn_seq": int(row["after_turn_seq"]),
+            "author_name": row["author_name"],
+            "text": row["text"],
+            "created_at": float(row["created_at"]),
+        }
+
     def _build_room_view(
         self,
         conn: sqlite3.Connection,
@@ -375,6 +401,17 @@ class ReviewStore:
             if latest_row is not None
             else None
         )
+        latest_op_row = conn.execute(
+            "SELECT * FROM operator_messages WHERE room_id = ? ORDER BY message_id DESC LIMIT 1",
+            (room_id,),
+        ).fetchone()
+        latest_op = (
+            self._operator_msg_row_to_dict(latest_op_row)
+            if latest_op_row is not None
+            else None
+        )
+        last_op_id = int(latest_op["id"]) if latest_op is not None else 0
+
         view: dict[str, Any] = {
             "room_id": room_id,
             "title": room_row["title"],
@@ -383,6 +420,8 @@ class ReviewStore:
             "ball": room_row["ball"],
             "turn_count": bound_turn_count,
             "event_seq": int(room_row["event_seq"]),
+            "last_operator_msg_id": last_op_id,
+            "latest_operator_message": latest_op,
             "created_at": float(room_row["created_at"]),
             "updated_at": float(room_row["updated_at"]),
             "ball_updated_at": float(room_row["ball_updated_at"]),
@@ -396,6 +435,13 @@ class ReviewStore:
             view["turns"] = [
                 self._turn_row_to_dict(r, include_details=True) for r in turn_rows
             ]
+            op_rows = conn.execute(
+                "SELECT * FROM operator_messages WHERE room_id = ? ORDER BY message_id ASC",
+                (room_id,),
+            ).fetchall()
+            view["operator_messages"] = [
+                self._operator_msg_row_to_dict(r) for r in op_rows
+            ]
         return view
 
     def _hydrate_historical_snapshot(
@@ -405,17 +451,31 @@ class ReviewStore:
         include_turns: bool,
     ) -> dict[str, Any]:
         if not include_turns:
+            if "last_operator_msg_id" not in snapshot or "latest_operator_message" not in snapshot:
+                patched = dict(snapshot)
+                patched.setdefault("last_operator_msg_id", 0)
+                patched.setdefault("latest_operator_message", None)
+                return patched
             return snapshot
         room_id = snapshot["room_id"]
         historical_turn_count = int(snapshot.get("turn_count", 0))
+        historical_op_id = int(snapshot.get("last_operator_msg_id", 0))
         turn_rows = conn.execute(
             "SELECT * FROM turns WHERE room_id = ? AND seq <= ? ORDER BY seq ASC",
             (room_id, historical_turn_count),
         ).fetchall()
         turns_full = [self._turn_row_to_dict(r, include_details=True) for r in turn_rows]
+        op_rows = conn.execute(
+            "SELECT * FROM operator_messages WHERE room_id = ? AND message_id <= ? ORDER BY message_id ASC",
+            (room_id, historical_op_id),
+        ).fetchall()
+        ops_full = [self._operator_msg_row_to_dict(r) for r in op_rows]
         hydrated = dict(snapshot)
         hydrated["turns"] = turns_full
         hydrated["latest_turn"] = turns_full[-1] if turns_full else None
+        hydrated["operator_messages"] = ops_full
+        hydrated["latest_operator_message"] = ops_full[-1] if ops_full else None
+        hydrated["last_operator_msg_id"] = historical_op_id
         return hydrated
 
     def create_room(
@@ -737,6 +797,10 @@ class ReviewStore:
         raw_expected_seq = payload.get("expected_turn_seq")
         if raw_expected_seq is not None and not _is_strict_non_negative_int(raw_expected_seq):
             raise ValidationError("expected_turn_seq must be a non-negative integer")
+        raw_seen_op_id = payload.get("seen_operator_msg_id")
+        if raw_seen_op_id is not None and not _is_strict_non_negative_int(raw_seen_op_id):
+            raise ValidationError("seen_operator_msg_id must be a non-negative integer")
+        seen_op_id = int(raw_seen_op_id) if raw_seen_op_id is not None else 0
 
         p_hash = _payload_digest(
             {
@@ -788,10 +852,14 @@ class ReviewStore:
                 if raw_expected_seq is None:
                     raise ValidationError("expected_turn_seq is required")
                 current_turn_count = int(room_row["turn_count"])
+                role_flag = "author" if actor == "developer" else "reviewer"
                 if current_turn_count != raw_expected_seq:
                     raise ConflictError(
                         "turn_seq_mismatch",
-                        f"expected turn_seq {raw_expected_seq}, current room turn_count is {current_turn_count}",
+                        (
+                            f"expected turn_seq {raw_expected_seq}, current room turn_count is {current_turn_count}; "
+                            f"run 'status {room_id} --role {role_flag}' to refresh"
+                        ),
                     )
 
                 # 3. Verify ball ownership, including strict role-scoped operator pause.
@@ -812,6 +880,22 @@ class ReviewStore:
                     raise ConflictError("not_your_turn", "ball is currently with author")
                 if current_ball == "reviewer" and actor != "reviewer":
                     raise ConflictError("not_your_turn", "ball is currently with reviewer")
+
+                # 4. Prevent closing the room while an unread operator message exists.
+                if action == "done":
+                    latest_op_row = conn.execute(
+                        "SELECT COALESCE(MAX(message_id), 0) AS m FROM operator_messages WHERE room_id = ?",
+                        (room_id,),
+                    ).fetchone()
+                    latest_op_id = int(latest_op_row["m"]) if latest_op_row is not None else 0
+                    if latest_op_id > seen_op_id:
+                        raise ConflictError(
+                            "unread_operator_message",
+                            (
+                                f"operator posted message #{latest_op_id} in this room; "
+                                f"run 'status {room_id} --role {role_flag}' and read operator_messages before closing"
+                            ),
+                        )
 
                 role_col = "developer_client" if actor == "developer" else "reviewer_client"
                 stored_client = room_row[role_col]
@@ -893,6 +977,93 @@ class ReviewStore:
             ball_after,
         )
         return {"turn": turn_dict, "room": view, "replayed": False}
+
+    def add_operator_message(
+        self,
+        room_id: str,
+        payload: dict[str, Any],
+        token: str | None = None,
+        require_auth: bool = False,
+    ) -> dict[str, Any]:
+        """Record a shared message from the human operator visible to both models in the room."""
+        if require_auth:
+            self.verify_read_token(token)
+        text = _clean_optional_text(payload.get("text"), "text", MAX_OPERATOR_MSG_CHARS)
+        if not text:
+            raise ValidationError("text must not be empty")
+        author_name = _clean_required_line(
+            payload.get("author_name") or "Оператор",
+            "author_name",
+            MAX_CLIENT_CHARS,
+        )
+        request_id = _clean_request_id(payload.get("request_id"))
+        p_hash = _payload_digest({"author_name": author_name, "text": text})
+
+        now = self._clock()
+        with self._cond:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                room_row = conn.execute(
+                    "SELECT * FROM rooms WHERE room_id = ?", (room_id,)
+                ).fetchone()
+                if room_row is None:
+                    raise NotFoundError(f"room not found: {room_id}")
+
+                existing = conn.execute(
+                    "SELECT * FROM operator_messages WHERE room_id = ? AND request_id = ?",
+                    (room_id, request_id),
+                ).fetchone()
+                if existing is not None:
+                    if existing["payload_hash"] != p_hash:
+                        raise ConflictError(
+                            "idempotency_key_mismatch",
+                            "request_id was already used with a different operator message",
+                        )
+                    view = self._build_room_view(conn, room_row, include_turns=True)
+                    msg_dict = self._operator_msg_row_to_dict(existing)
+                    conn.execute("COMMIT")
+                    return {"message": msg_dict, "room": view, "replayed": True}
+
+                if room_row["ball"] == "done":
+                    raise ConflictError("room_closed", "review room is already completed")
+
+                after_seq = int(room_row["turn_count"])
+                cur = conn.execute(
+                    """
+                    INSERT INTO operator_messages (
+                        room_id, after_turn_seq, author_name, text, request_id, payload_hash, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (room_id, after_seq, author_name, text, request_id, p_hash, now),
+                )
+                msg_id = int(cur.lastrowid)
+                self._record_event(conn, room_id, "operator_message", now)
+                updated_room = conn.execute(
+                    "SELECT * FROM rooms WHERE room_id = ?", (room_id,)
+                ).fetchone()
+                inserted_msg = conn.execute(
+                    "SELECT * FROM operator_messages WHERE message_id = ?", (msg_id,)
+                ).fetchone()
+                assert updated_room is not None and inserted_msg is not None
+                view = self._build_room_view(conn, updated_room, include_turns=True)
+                msg_dict = self._operator_msg_row_to_dict(inserted_msg)
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+            self._bump_write_gen_and_notify()
+
+        LOGGER.info(
+            "operator_message_added room_id=%s message_id=%d after_turn_seq=%d",
+            room_id,
+            msg_dict["id"],
+            msg_dict["after_turn_seq"],
+        )
+        return {"message": msg_dict, "room": view, "replayed": False}
 
     def list_rooms(
         self,

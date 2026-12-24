@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import subprocess
 import tempfile
 import threading
 import time
@@ -470,6 +471,171 @@ class SseAndCliTest(unittest.TestCase):
                 self.assertEqual(ready_ev["event"], "ball_ready")
                 self.assertEqual(ready_ev["room"]["turn_count"], 2)
                 self.assertEqual(ready_ev["room"]["latest_turn"]["details"], "Detailed remark on A")
+
+    def test_sse_replay_preserves_point_in_time_operator_messages(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            harness = SwappableServerHarness(Path(tmp_str) / "xreview.db")
+            self.addCleanup(harness.close)
+            client = harness.client(harness.admin_token)
+            created = client.create_room(title="Op SSE replay", developer_client="Antigravity", room_id="op-sse")
+            seq0 = created["event_seq"]
+
+            client.send_turn(
+                room_id="op-sse",
+                actor="author",
+                expected_turn_seq=0,
+                summary_primary="Turn 1",
+                summary_next="Wait",
+            )
+            client.send_operator_message(room_id="op-sse", text="Note after turn 1")
+            client.send_turn(
+                room_id="op-sse",
+                actor="reviewer",
+                expected_turn_seq=1,
+                action="return",
+                summary_primary="Turn 2",
+                summary_next="Address note",
+            )
+            client.send_operator_message(room_id="op-sse", text="Note after turn 2")
+
+            with client.stream_events(
+                room_id="op-sse",
+                after_seq=seq0,
+                max_events=4,
+                read_timeout=3.0,
+            ) as stream:
+                frames = list(stream)
+
+            self.assertEqual(
+                [f.data["event_type"] for f in frames],
+                ["turn_review", "operator_message", "turn_return", "operator_message"],
+            )
+            self.assertEqual([m["text"] for m in frames[0].data["room"]["operator_messages"]], [])
+            self.assertEqual(
+                [m["text"] for m in frames[1].data["room"]["operator_messages"]],
+                ["Note after turn 1"],
+            )
+            self.assertEqual(
+                [m["text"] for m in frames[2].data["room"]["operator_messages"]],
+                ["Note after turn 1"],
+            )
+            self.assertEqual(
+                [m["text"] for m in frames[3].data["room"]["operator_messages"]],
+                ["Note after turn 1", "Note after turn 2"],
+            )
+
+    def test_bin_xreview_executable_and_payload_file_workflow_with_unread_operator_guard(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        bin_path = repo_root / "bin" / "xreview"
+        self.assertTrue(os.access(bin_path, os.X_OK), "bin/xreview must be executable")
+
+        help_proc = subprocess.run(
+            [str(bin_path), "send", "--help"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("--payload-file", help_proc.stdout)
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            cfg_dir = tmp / "cfg"
+            state_dir = tmp / "state"
+            cfg_dir.mkdir()
+            state_dir.mkdir()
+            harness = SwappableServerHarness(tmp / "xreview.db")
+            self.addCleanup(harness.close)
+            real_client = harness.client()
+
+            env = {
+                "XREVIEW_CONFIG_DIR": str(cfg_dir),
+                "XREVIEW_STATE_DIR": str(state_dir),
+                "XREVIEW_SERVER": "http://192.0.2.88:8765",
+            }
+            with patch.dict(os.environ, env, clear=False), patch(
+                "xreview.cli.ReviewClient", side_effect=lambda base_url="", token=None: real_client
+            ):
+                start_pf = tmp / "start.json"
+                start_pf.write_text(
+                    json.dumps({"title": "Автономное ревью (без промптов)", "client": "Antigravity"}),
+                    encoding="utf-8",
+                )
+                out_start = io.StringIO()
+                with patch("sys.stdout", out_start):
+                    self.assertEqual(cli.main(["start", "--payload-file", str(start_pf)]), 0)
+                started = json.loads(out_start.getvalue())
+                room_id = started["room_id"]
+                room_url = started["room_url"]
+
+                send1_pf = tmp / "send1.json"
+                send1_pf.write_text(
+                    json.dumps(
+                        {
+                            "room": room_url,
+                            "role": "author",
+                            "summary": "Подготовил бинарник bin/xreview (35 тестов).",
+                            "next": "Проверка со стороны Codex.",
+                            "details": "Подробности в JSON без heredoc и кавычек.",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                out_send1 = io.StringIO()
+                with patch("sys.stdout", out_send1):
+                    self.assertEqual(cli.main(["send", "--payload-file", str(send1_pf)]), 0)
+
+                # Reviewer joins and observes turn_count=1, last_operator_msg_id=0.
+                join_pf = tmp / "join.json"
+                join_pf.write_text(
+                    json.dumps({"room": room_url, "client": "Codex", "role": "reviewer"}),
+                    encoding="utf-8",
+                )
+                with patch("sys.stdout", io.StringIO()):
+                    self.assertEqual(cli.main(["join", "--payload-file", str(join_pf)]), 0)
+
+                # Operator posts a shared message while Reviewer is working.
+                msg_pf = tmp / "msg.json"
+                msg_pf.write_text(
+                    json.dumps({"room": room_url, "text": "Проверьте также сохранение черновика в UI."}),
+                    encoding="utf-8",
+                )
+                with patch("sys.stdout", io.StringIO()):
+                    self.assertEqual(cli.main(["message", "--payload-file", str(msg_pf)]), 0)
+
+                # Read-only `status <room_url>` (without --role) on the same machine must NOT mark message read for reviewer!
+                with patch("sys.stdout", io.StringIO()):
+                    self.assertEqual(cli.main(["status", room_url]), 0)
+
+                done_pf = tmp / "done.json"
+                done_pf.write_text(
+                    json.dumps(
+                        {
+                            "room": room_url,
+                            "role": "reviewer",
+                            "action": "done",
+                            "summary": "Замечаний нет.",
+                            "next": "Закрыто.",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                with self.assertRaises(RemoteAPIError) as blocked_done:
+                    cli.main(["send", "--payload-file", str(done_pf)])
+                self.assertEqual(blocked_done.exception.status, 409)
+                self.assertEqual(blocked_done.exception.code, "unread_operator_message")
+
+                # Reviewer reads `status <room_url> --role reviewer`, advancing reviewer's observed_operator_msg_id to 1.
+                out_status = io.StringIO()
+                with patch("sys.stdout", out_status):
+                    self.assertEqual(cli.main(["status", room_url, "--role", "reviewer"]), 0)
+                status_data = json.loads(out_status.getvalue())
+                self.assertEqual(len(status_data["room"]["operator_messages"]), 1)
+
+                out_done = io.StringIO()
+                with patch("sys.stdout", out_done):
+                    self.assertEqual(cli.main(["send", "--payload-file", str(done_pf)]), 0)
+                done_ev = json.loads(out_done.getvalue())
+                self.assertEqual(done_ev["ball"], "done")
 
 
 if __name__ == "__main__":

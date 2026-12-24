@@ -8,7 +8,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="xreview-hint" content="Cross-Review room. Connect as reviewer with the cross-review skill: python3 -B -m xreview.cli join <room-url> --client <your-name> --listen" />
+  <meta name="xreview-hint" content="Cross-Review room. Connect as reviewer with the cross-review skill: <skill-dir>/bin/xreview join <room-url> --client <your-name> --listen" />
   <title>Cross-Review — Чаты и переходы</title>
   <style>
     * { box-sizing: border-box; }
@@ -337,6 +337,18 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       color: #79c0ff;
       font-weight: 500;
     }
+    .op-note-strip {
+      margin-top: 9px;
+      background: #0e2024;
+      border: 1px solid #1d4d52;
+      color: #9ff3e5;
+      border-radius: 8px;
+      padding: 6px 10px;
+      font-size: 12px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
 
     .back-row {
       display: flex;
@@ -428,6 +440,75 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       flex-direction: column;
       gap: 12px;
     }
+    .composer-card {
+      background: #121824;
+      border: 1px solid #283548;
+      border-radius: 13px;
+      padding: 14px 16px;
+      margin-bottom: 18px;
+    }
+    .composer-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 8px;
+    }
+    .composer-title {
+      font-size: 14px;
+      font-weight: 650;
+      color: #f0f6fc;
+      margin: 0;
+    }
+    .composer-hint {
+      font-size: 12px;
+      color: #8b949e;
+    }
+    .composer-textarea {
+      width: 100%;
+      min-height: 70px;
+      resize: vertical;
+      background: #0b0f17;
+      border: 1px solid #263346;
+      border-radius: 9px;
+      padding: 9px 11px;
+      color: #e6edf3;
+      font-family: inherit;
+      font-size: 13px;
+      line-height: 1.45;
+    }
+    .composer-textarea:focus {
+      outline: none;
+      border-color: #2dd4bf;
+    }
+    .composer-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-top: 9px;
+      flex-wrap: wrap;
+    }
+    .composer-err {
+      font-size: 12px;
+      color: #ffa198;
+      min-height: 16px;
+    }
+    .composer-btn {
+      background: #0f766e;
+      border: 1px solid #14b8a6;
+      color: #f0fdfa;
+      font-weight: 600;
+      font-size: 12.5px;
+      border-radius: 8px;
+      padding: 7px 14px;
+      cursor: pointer;
+    }
+    .composer-btn:disabled {
+      opacity: 0.55;
+      cursor: default;
+    }
     .turn-card {
       background: #121824;
       border: 1px solid #222d3f;
@@ -444,6 +525,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       border-left: 3px solid #f2a93b;
       background: #181512;
       border-color: #6e4a0c;
+    }
+    .turn-card.turn-user-msg {
+      border-left: 3px solid #2dd4bf;
+      background: #101b20;
+      border-color: #1d4d52;
     }
     .turn-card.turn-done {
       border-left: 3px solid #3fb950;
@@ -488,6 +574,22 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       background: #0f291a;
       color: #7ee787;
       border: 1px solid #236638;
+    }
+    .role-user-msg {
+      background: #0d2e33;
+      color: #7ef2e0;
+      border: 1px solid #1f6b73;
+    }
+    .user-msg-body {
+      font-size: 13.5px;
+      color: #e6edf3;
+      white-space: pre-wrap;
+      word-break: break-word;
+      line-height: 1.5;
+      background: #0b1318;
+      border: 1px solid #19383d;
+      border-radius: 9px;
+      padding: 10px 12px;
     }
     .turn-time {
       font-size: 12px;
@@ -559,6 +661,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     let needsLogin = false;
     let eventSource = null;
     const openDetailsKeys = new Set();
+    const draftMessages = new Map();
+    const sendingMessageRooms = new Set();
+    const messageErrorByRoom = new Map();
+    const pendingMessageReqIds = new Map();
+
+    function makeClientRequestId() {
+      return "ui-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10);
+    }
 
     function currentRouteRoomId() {
       const m = window.location.pathname.match(/^\\/r\\/([A-Za-z0-9._-]{2,64})\\/?$/);
@@ -795,7 +905,20 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         }
         const merged = Object.assign({}, prev, updated);
         if (!updated.turns && prev.turns) {
-          merged.turns = prev.turns;
+          const accTurns = prev.turns.slice();
+          if (updated.latest_turn && !accTurns.some((t) => t.seq === updated.latest_turn.seq)) {
+            accTurns.push(updated.latest_turn);
+            accTurns.sort((a, b) => a.seq - b.seq);
+          }
+          merged.turns = accTurns;
+        }
+        if (!updated.operator_messages && prev.operator_messages) {
+          const accOps = prev.operator_messages.slice();
+          if (updated.latest_operator_message && !accOps.some((m) => m.id === updated.latest_operator_message.id)) {
+            accOps.push(updated.latest_operator_message);
+            accOps.sort((a, b) => a.id - b.id);
+          }
+          merged.operator_messages = accOps;
         }
         rooms[idx] = merged;
       } else {
@@ -813,19 +936,91 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         const fallbackTurns = sumRoom.turns
           ? sumRoom.turns
           : (sumRoom.latest_turn ? [sumRoom.latest_turn] : []);
-        return Object.assign({}, sumRoom, { turns: fallbackTurns });
+        const fallbackOps = sumRoom.operator_messages
+          ? sumRoom.operator_messages
+          : (sumRoom.latest_operator_message ? [sumRoom.latest_operator_message] : []);
+        return Object.assign({}, sumRoom, { turns: fallbackTurns, operator_messages: fallbackOps });
       }
 
       const sumSeq = Number(sumRoom.event_seq || 0);
       const detSeq = Number(detRoom.event_seq || 0);
       const fresher = sumSeq >= detSeq ? sumRoom : detRoom;
       const baseTurns = (detRoom.turns || []).slice();
+      (sumRoom.turns || []).forEach((t) => {
+        if (!baseTurns.some((x) => x.seq === t.seq)) baseTurns.push(t);
+      });
       const latest = fresher.latest_turn;
       if (latest && !baseTurns.some((t) => t.seq === latest.seq)) {
         baseTurns.push(latest);
-        baseTurns.sort((a, b) => a.seq - b.seq);
       }
-      return Object.assign({}, detRoom, fresher, { turns: baseTurns });
+      baseTurns.sort((a, b) => a.seq - b.seq);
+
+      const baseOps = (detRoom.operator_messages || []).slice();
+      (sumRoom.operator_messages || []).forEach((m) => {
+        if (!baseOps.some((x) => x.id === m.id)) baseOps.push(m);
+      });
+      const latestOp = fresher.latest_operator_message;
+      if (latestOp && !baseOps.some((m) => m.id === latestOp.id)) {
+        baseOps.push(latestOp);
+      }
+      baseOps.sort((a, b) => a.id - b.id);
+      return Object.assign({}, detRoom, fresher, { turns: baseTurns, operator_messages: baseOps });
+    }
+
+    async function submitOperatorMessage(roomId) {
+      if (sendingMessageRooms.has(roomId)) return;
+      const rawDraft = draftMessages.get(roomId) || "";
+      const trimmed = rawDraft.trim();
+      if (!trimmed) return;
+
+      const prevPending = pendingMessageReqIds.get(roomId);
+      const reqId = (prevPending && prevPending.text === trimmed)
+        ? prevPending.reqId
+        : makeClientRequestId();
+      pendingMessageReqIds.set(roomId, { text: trimmed, reqId: reqId });
+      sendingMessageRooms.add(roomId);
+      messageErrorByRoom.delete(roomId);
+      render();
+
+      try {
+        const resp = await fetch("/api/rooms/" + encodeURIComponent(roomId) + "/messages", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text: trimmed, request_id: reqId })
+        });
+        sendingMessageRooms.delete(roomId);
+        if (resp.status === 401) {
+          needsLogin = true;
+          render();
+          return;
+        }
+        let data = {};
+        try { data = await resp.json(); } catch (e) {}
+        if (!resp.ok) {
+          messageErrorByRoom.set(roomId, data.error || ("HTTP " + resp.status));
+          render();
+          return;
+        }
+        draftMessages.delete(roomId);
+        pendingMessageReqIds.delete(roomId);
+        messageErrorByRoom.delete(roomId);
+        if (data && data.room) {
+          upsertRoomSummary(data.room);
+          if (currentRouteRoomId() === roomId) {
+            const curSeq = (activeRoomDetail && activeRoomDetail.room_id === roomId)
+              ? Number(activeRoomDetail.event_seq || 0)
+              : 0;
+            if (!activeRoomDetail || activeRoomDetail.room_id !== roomId || Number(data.room.event_seq || 0) >= curSeq) {
+              activeRoomDetail = data.room;
+            }
+          }
+        }
+        render();
+      } catch (e) {
+        sendingMessageRooms.delete(roomId);
+        messageErrorByRoom.set(roomId, "Ошибка сети — нажми ещё раз для безопасного повтора.");
+        render();
+      }
     }
 
     function makeSummaryGrid(leftLabel, leftText, rightLabel, rightText) {
@@ -1013,6 +1208,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
         const grid = makeSummaryGrid(sum.leftLabel, sum.leftText, sum.rightLabel, sum.rightText);
 
+        card.append(top, grid);
+
+        const latestOp = room.latest_operator_message;
+        if (latestOp && Number(latestOp.after_turn_seq || 0) >= Number(room.turn_count || 0)) {
+          const opStrip = document.createElement("div");
+          opStrip.className = "op-note-strip";
+          opStrip.textContent = "Твоё сообщение моделям: " + String(latestOp.text || "").replace(/\\s+/g, " ");
+          card.appendChild(opStrip);
+        }
+
         const foot = document.createElement("div");
         foot.className = "room-foot";
         const fLeft = document.createElement("span");
@@ -1022,7 +1227,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         fRight.textContent = "Открыть переписку →";
         foot.append(fLeft, fRight);
 
-        card.append(top, grid, foot);
+        card.appendChild(foot);
         list.appendChild(card);
       });
 
@@ -1135,12 +1340,73 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         root.appendChild(warn);
       }
 
+      if (room.ball !== "done") {
+        const comp = document.createElement("form");
+        comp.className = "composer-card";
+
+        const compHead = document.createElement("div");
+        compHead.className = "composer-head";
+        const compTitle = document.createElement("h2");
+        compTitle.className = "composer-title";
+        compTitle.textContent = "Написать общее сообщение обеим моделям";
+        const compHint = document.createElement("span");
+        compHint.className = "composer-hint";
+        if (room.ball === "operator_dev") {
+          compHint.textContent = "Сохранится для обеих моделей. Чтобы снять паузу, также ответь в чате " + (room.developer_client || "Автора") + ".";
+        } else if (room.ball === "operator_rev") {
+          compHint.textContent = "Сохранится для обеих моделей. Чтобы снять паузу, также ответь в чате " + (room.reviewer_client || "Ревьюера") + ".";
+        } else {
+          compHint.textContent = "Видно автору и ревьюеру в этой комнате · закрыть ревью без учёта сообщения нельзя";
+        }
+        compHead.append(compTitle, compHint);
+
+        const ta = document.createElement("textarea");
+        ta.id = "operatorMsgInput";
+        ta.className = "composer-textarea";
+        ta.placeholder = "Поделиться мыслью, ограничением или уточнением сразу для обеих моделей... (⌘/Ctrl + Enter — отправить)";
+        const curDraft = draftMessages.get(room.room_id) || "";
+        ta.value = curDraft;
+        const isSending = sendingMessageRooms.has(room.room_id);
+        ta.disabled = isSending;
+
+        const compFoot = document.createElement("div");
+        compFoot.className = "composer-foot";
+        const compErr = document.createElement("span");
+        compErr.className = "composer-err";
+        compErr.textContent = messageErrorByRoom.get(room.room_id) || "";
+
+        const sendBtn = document.createElement("button");
+        sendBtn.type = "submit";
+        sendBtn.className = "composer-btn";
+        sendBtn.textContent = isSending ? "Отправка..." : "Отправить обоим";
+        sendBtn.disabled = isSending || !curDraft.trim();
+
+        ta.addEventListener("input", () => {
+          draftMessages.set(room.room_id, ta.value);
+          sendBtn.disabled = sendingMessageRooms.has(room.room_id) || !ta.value.trim();
+        });
+        ta.addEventListener("keydown", (ev) => {
+          if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
+            ev.preventDefault();
+            submitOperatorMessage(room.room_id);
+          }
+        });
+        comp.addEventListener("submit", (ev) => {
+          ev.preventDefault();
+          submitOperatorMessage(room.room_id);
+        });
+
+        compFoot.append(compErr, sendBtn);
+        comp.append(compHead, ta, compFoot);
+        root.appendChild(comp);
+      }
+
       const secHead = document.createElement("div");
       secHead.className = "section-head";
       const secTitle = document.createElement("h2");
       secTitle.className = "section-title";
       secTitle.style.fontSize = "15px";
-      secTitle.textContent = "Переходы мяча (верхнеуровневая сводка для тебя)";
+      secTitle.textContent = "Переходы мяча и твои сообщения";
       const secSub = document.createElement("span");
       secSub.className = "section-sub";
       secSub.textContent = "Техническое сообщение для второй модели свёрнуто внутри каждого шага";
@@ -1148,7 +1414,17 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       root.appendChild(secHead);
 
       const turns = room.turns || [];
-      if (turns.length === 0) {
+      const opMsgs = room.operator_messages || [];
+      const entries = [];
+      turns.forEach((t) => {
+        entries.push({ kind: "turn", anchorSeq: Number(t.seq || 0), subOrder: 0, itemOrder: Number(t.seq || 0), turn: t });
+      });
+      opMsgs.forEach((m) => {
+        entries.push({ kind: "operator_msg", anchorSeq: Number(m.after_turn_seq || 0), subOrder: 1, itemOrder: Number(m.id || 0), msg: m });
+      });
+      entries.sort((a, b) => (a.anchorSeq - b.anchorSeq) || (a.subOrder - b.subOrder) || (a.itemOrder - b.itemOrder));
+
+      if (entries.length === 0) {
         const waitCard = document.createElement("div");
         waitCard.className = "empty-card";
         waitCard.textContent = "Переходов пока не было. Передай ссылку выше во второй чат — здесь появятся короткие сводки каждого перехода.";
@@ -1159,7 +1435,40 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const timeline = document.createElement("div");
       timeline.className = "timeline";
 
-      turns.forEach((t) => {
+      entries.forEach((entry) => {
+        if (entry.kind === "operator_msg") {
+          const m = entry.msg;
+          const card = document.createElement("div");
+          card.className = "turn-card turn-user-msg";
+
+          const head = document.createElement("div");
+          head.className = "turn-head";
+
+          const who = document.createElement("div");
+          who.className = "turn-who";
+          const authorSpan = document.createElement("span");
+          authorSpan.textContent = (m.author_name || "Оператор") + " → Обеим моделям";
+          const pill = document.createElement("span");
+          pill.className = "role-pill role-user-msg";
+          pill.textContent = "Общее сообщение #" + m.id;
+          who.append(authorSpan, pill);
+
+          const time = document.createElement("span");
+          time.className = "turn-time mono";
+          time.textContent = formatClock(m.created_at);
+
+          head.append(who, time);
+
+          const body = document.createElement("div");
+          body.className = "user-msg-body";
+          body.textContent = m.text;
+
+          card.append(head, body);
+          timeline.appendChild(card);
+          return;
+        }
+
+        const t = entry.turn;
         const meta = describeTurnCard(room, t);
         const card = document.createElement("div");
         card.className = "turn-card " + meta.cardClass;
@@ -1215,6 +1524,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
 
     function render() {
+      const prevActive = document.activeElement;
+      const restoreComposer = Boolean(prevActive && prevActive.id === "operatorMsgInput");
+      const selStart = restoreComposer ? prevActive.selectionStart : null;
+      const selEnd = restoreComposer ? prevActive.selectionEnd : null;
+
       renderTopBar();
       const root = document.getElementById("appRoot");
       root.replaceChildren();
@@ -1225,6 +1539,15 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const routeId = currentRouteRoomId();
       if (routeId) {
         renderRoom(root, routeId);
+        if (restoreComposer) {
+          const nextInput = document.getElementById("operatorMsgInput");
+          if (nextInput && !nextInput.disabled) {
+            nextInput.focus();
+            if (typeof nextInput.setSelectionRange === "function" && selStart !== null && selEnd !== null) {
+              try { nextInput.setSelectionRange(selStart, selEnd); } catch (e) {}
+            }
+          }
+        }
       } else {
         renderOverview(root);
       }

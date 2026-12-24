@@ -38,6 +38,7 @@ def _setup_skill_clone_and_upstream(tmp: Path) -> tuple[Path, Path]:
             "SKILL.md": "# Cross-Review v1\n",
             "scripts/update.py": patched_update,
             "xreview/cli.py": "# cli stub\n",
+            "bin/xreview": "#!/usr/bin/env python3\n",
         },
         "Initial skill commit",
     )

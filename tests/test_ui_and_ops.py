@@ -46,6 +46,10 @@ class Element {
     this.listeners = {};
     this.open = false;
     this.value = "";
+    this.id = "";
+    this.disabled = false;
+    this.selectionStart = 0;
+    this.selectionEnd = 0;
     const self = this;
     this.classList = {
       add(c) {
@@ -83,7 +87,8 @@ class Element {
   click() {
     for (const fn of (this.listeners.click || [])) fn({ preventDefault() {} });
   }
-  focus() {}
+  focus() { documentObj.activeElement = this; }
+  setSelectionRange(s, e) { this.selectionStart = s; this.selectionEnd = e; }
   select() {}
 }
 
@@ -132,8 +137,18 @@ const windowObj = {
 
 const documentObj = {
   body: new Element("body"),
+  activeElement: null,
   createElement(tag) { return new Element(tag); },
-  getElementById(id) { return byId[id]; },
+  getElementById(id) {
+    if (byId[id]) return byId[id];
+    const stack = [byId.appRoot];
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      if (cur && cur.id === id) return cur;
+      for (const ch of (cur && cur.children || [])) stack.push(ch);
+    }
+    return null;
+  },
   querySelectorAll() { return []; },
   execCommand() {}
 };
@@ -410,6 +425,124 @@ vm.runInContext(uiCode, sandbox);
 
   assert(!byId.appRoot.textContent.includes("не найден"), "late 404 from room-b must be ignored on empty-1");
   assert(byId.appRoot.textContent.includes("Empty room"), "empty-1 must remain rendered");
+
+  // 4. Operator composer preserves draft & cursor across SSE updates, posts shared message, and interleaves timeline.
+  const textarea1 = documentObj.getElementById("operatorMsgInput");
+  assert(textarea1, "composer textarea must render inside open room");
+  textarea1.focus();
+  textarea1.value = "Общая мысль для обеих моделей";
+  textarea1.setSelectionRange(5, 11);
+  for (const fn of (textarea1.listeners.input || [])) fn();
+
+  // Incoming SSE update while operator is typing must NOT wipe draft or lose focus/selection!
+  activeES.emit("room_update", {
+    event_seq: 11,
+    event_type: "turn_review",
+    room: {
+      room_id: "empty-1",
+      title: "Empty room",
+      developer_client: "Antigravity",
+      reviewer_client: "Codex",
+      ball: "reviewer",
+      turn_count: 1,
+      event_seq: 11,
+      updated_at: 250,
+      ball_updated_at: 250,
+      latest_turn: {
+        seq: 1,
+        actor: "developer",
+        client_name: "Antigravity",
+        action: "review",
+        ball_after: "reviewer",
+        summary_primary: "Turn 1 arrived while typing",
+        summary_next: "Review",
+        created_at: 250
+      }
+    }
+  });
+  const textareaAfterSse = documentObj.getElementById("operatorMsgInput");
+  assert(textareaAfterSse, "composer textarea must still exist after SSE render");
+  assert.strictEqual(textareaAfterSse.value, "Общая мысль для обеих моделей", "draft text must survive SSE rerender");
+  assert.strictEqual(documentObj.activeElement, textareaAfterSse, "focus must be restored to composer after SSE rerender");
+  assert.strictEqual(textareaAfterSse.selectionStart, 5, "cursor selectionStart must survive SSE rerender");
+  assert.strictEqual(textareaAfterSse.selectionEnd, 11, "cursor selectionEnd must survive SSE rerender");
+
+  let postedBody = null;
+  fetchHandler = async (url, opts) => {
+    if (url === "/api/rooms/empty-1/messages" && opts && opts.method === "POST") {
+      postedBody = JSON.parse(opts.body);
+      const roomWithOp = {
+        room_id: "empty-1",
+        title: "Empty room",
+        developer_client: "Antigravity",
+        reviewer_client: "Codex",
+        ball: "reviewer",
+        turn_count: 1,
+        event_seq: 12,
+        last_operator_msg_id: 1,
+        latest_operator_message: {
+          id: 1,
+          after_turn_seq: 1,
+          author_name: "Оператор",
+          text: postedBody.text,
+          created_at: 255
+        },
+        updated_at: 255,
+        ball_updated_at: 250,
+        latest_turn: {
+          seq: 1,
+          actor: "developer",
+          client_name: "Antigravity",
+          action: "review",
+          ball_after: "reviewer",
+          summary_primary: "Turn 1 arrived while typing",
+          summary_next: "Review",
+          created_at: 250
+        },
+        turns: [
+          {
+            seq: 1,
+            actor: "developer",
+            client_name: "Antigravity",
+            action: "review",
+            ball_after: "reviewer",
+            summary_primary: "Turn 1 arrived while typing",
+            summary_next: "Review",
+            created_at: 250
+          }
+        ],
+        operator_messages: [
+          {
+            id: 1,
+            after_turn_seq: 1,
+            author_name: "Оператор",
+            text: postedBody.text,
+            created_at: 255
+          }
+        ]
+      };
+      return { ok: true, status: 200, async json() { return { message: roomWithOp.latest_operator_message, room: roomWithOp }; } };
+    }
+    return { ok: true, status: 200, async json() { return {}; } };
+  };
+
+  // Trigger Cmd+Enter submit on textarea
+  for (const fn of (textareaAfterSse.listeners.keydown || [])) {
+    fn({ metaKey: true, key: "Enter", preventDefault() {} });
+  }
+  await new Promise(r => setTimeout(r, 15));
+
+  assert(postedBody && postedBody.text === "Общая мысль для обеих моделей", "POST /messages must send trimmed draft");
+  assert(postedBody.request_id && postedBody.request_id.startsWith("ui-"), "POST /messages must include idempotency request_id");
+  const roomAfterPostText = byId.appRoot.textContent;
+  assert(roomAfterPostText.includes("Оператор → Обеим моделям"), "timeline must render shared operator message card");
+  assert(roomAfterPostText.includes("Общее сообщение #1"), "timeline must show message badge");
+  assert(roomAfterPostText.includes("Общая мысль для обеих моделей"), "timeline must display full operator message");
+  assert.strictEqual(documentObj.getElementById("operatorMsgInput").value, "", "composer draft must clear after 200 OK");
+
+  // Overview card must show 1-line operator message preview strip when after_turn_seq >= turn_count
+  sandbox.navigateTo(null);
+  assert(byId.appRoot.textContent.includes("Твоё сообщение моделям: Общая мысль для обеих моделей"), "overview must preview latest operator message");
 })().catch(err => {
   console.error(err);
   process.exit(1);

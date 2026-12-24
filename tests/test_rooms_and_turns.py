@@ -484,6 +484,138 @@ class RoomsAndTurnsTest(unittest.TestCase):
 
             self.assertEqual(inconsistencies, [])
 
+    def test_operator_message_preserves_in_flight_return_turn_while_blocking_done_until_read(self) -> None:
+        """Shared operator messages do not break in-flight turns, but block closing until read."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            harness = SwappableServerHarness(Path(tmp_str) / "xreview.db")
+            self.addCleanup(harness.close)
+            client = harness.client(harness.admin_token)
+
+            client.create_room(title="Shared operator notes", developer_client="Antigravity", room_id="op-room")
+            client.join_room("op-room", client_name="Codex")
+
+            client.send_turn(
+                room_id="op-room",
+                actor="author",
+                expected_turn_seq=0,
+                summary_primary="Implemented initial parser.",
+                summary_next="Check edge cases.",
+            )
+
+            posted = client.send_operator_message(
+                room_id="op-room",
+                text="Обратите внимание на пустые строки и BOM в UTF-8.",
+                request_id="op-msg-1",
+            )
+            self.assertFalse(posted["replayed"])
+            self.assertEqual(posted["message"]["id"], 1)
+            self.assertEqual(posted["message"]["after_turn_seq"], 1)
+            self.assertEqual(posted["room"]["turn_count"], 1)
+            self.assertEqual(posted["room"]["last_operator_msg_id"], 1)
+
+            # Idempotent retry returns the same message without duplicating; mismatched text under same key -> 409.
+            replayed = client.send_operator_message(
+                room_id="op-room",
+                text="Обратите внимание на пустые строки и BOM в UTF-8.",
+                request_id="op-msg-1",
+            )
+            self.assertTrue(replayed["replayed"])
+            self.assertEqual(replayed["message"]["id"], 1)
+
+            with self.assertRaises(RemoteAPIError) as key_mismatch:
+                client.send_operator_message(
+                    room_id="op-room",
+                    text="Другой текст под тем же ключом.",
+                    request_id="op-msg-1",
+                )
+            self.assertEqual(key_mismatch.exception.status, 409)
+            self.assertEqual(key_mismatch.exception.code, "idempotency_key_mismatch")
+
+            # Reviewer cannot close the room before reading operator message #1.
+            with self.assertRaises(RemoteAPIError) as unread_close:
+                client.send_turn(
+                    room_id="op-room",
+                    actor="reviewer",
+                    expected_turn_seq=1,
+                    seen_operator_msg_id=0,
+                    action="done",
+                    summary_primary="Looks fine.",
+                    summary_next="Done.",
+                )
+            self.assertEqual(unread_close.exception.status, 409)
+            self.assertEqual(unread_close.exception.code, "unread_operator_message")
+
+            # In-flight `return` turn answering expected_turn_seq=1 still succeeds without losing work!
+            returned = client.send_turn(
+                room_id="op-room",
+                actor="reviewer",
+                expected_turn_seq=1,
+                seen_operator_msg_id=0,
+                action="return",
+                summary_primary="Need UTF-8 BOM handling.",
+                summary_next="Re-check after BOM test.",
+            )
+            self.assertEqual(returned["turn"]["seq"], 2)
+            self.assertEqual(returned["room"]["ball"], "developer")
+
+            client.send_turn(
+                room_id="op-room",
+                actor="author",
+                expected_turn_seq=2,
+                seen_operator_msg_id=1,
+                summary_primary="Added UTF-8 BOM and blank-line tests.",
+                summary_next="Final check.",
+            )
+
+            closed = client.send_turn(
+                room_id="op-room",
+                actor="reviewer",
+                expected_turn_seq=3,
+                seen_operator_msg_id=1,
+                action="done",
+                summary_primary="Verified UTF-8 BOM and blank lines.",
+                summary_next="Closed.",
+            )
+            self.assertEqual(closed["room"]["ball"], "done")
+
+            with self.assertRaises(RemoteAPIError) as closed_msg:
+                client.send_operator_message(room_id="op-room", text="Late note after close")
+            self.assertEqual(closed_msg.exception.status, 409)
+            self.assertEqual(closed_msg.exception.code, "room_closed")
+
+    def test_operator_message_enforces_token_and_browser_origin_when_write_auth_is_enabled(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            harness = SwappableServerHarness(
+                Path(tmp_str) / "xreview.db",
+                require_write_auth=True,
+                require_read_auth=False,
+            )
+            self.addCleanup(harness.close)
+            admin_client = harness.client(harness.admin_token)
+            admin_client.create_room(title="Protected messages", developer_client="Antigravity", room_id="prot")
+
+            anon_client = harness.client(None)
+            with self.assertRaises(RemoteAPIError) as anon_err:
+                anon_client.send_operator_message(room_id="prot", text="Anonymous attempt")
+            self.assertEqual(anon_err.exception.status, 401)
+
+            browser_client = harness.client(harness.store.browser_read_token)
+            ok = browser_client.send_operator_message(room_id="prot", text="Authenticated browser operator")
+            self.assertEqual(ok["message"]["id"], 1)
+
+            bad_origin_resp = harness.app.dispatch(
+                "POST",
+                "/api/rooms/prot/messages",
+                {
+                    "Host": "127.0.0.1:8765",
+                    "Origin": "http://evil.example",
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {harness.admin_token}",
+                },
+                b'{"text": "Cross-site attempt"}',
+            )
+            self.assertEqual(bad_origin_resp.status, 401)
+
 
 if __name__ == "__main__":
     unittest.main()

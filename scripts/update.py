@@ -167,7 +167,7 @@ def update(force: bool) -> None:
             raise ValueError("installation changed during the check; update skipped")
         if git("merge-base", "--is-ancestor", before, target, check=False).returncode:
             raise ValueError("local history preserved; update is not a fast-forward")
-        for path in ("SKILL.md", "scripts/update.py", "xreview/cli.py"):
+        for path in ("SKILL.md", "scripts/update.py", "xreview/cli.py", "bin/xreview"):
             git("cat-file", "-e", target + ":" + path)
         git(
             "-c",

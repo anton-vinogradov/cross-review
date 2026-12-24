@@ -464,6 +464,7 @@ class ReviewClient:
         details: str = "",
         action: str | None = None,
         client_name: str | None = None,
+        seen_operator_msg_id: int | None = None,
         request_id: str | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -478,7 +479,23 @@ class ReviewClient:
             payload["action"] = action
         if client_name is not None:
             payload["client_name"] = client_name
+        if seen_operator_msg_id is not None:
+            payload["seen_operator_msg_id"] = seen_operator_msg_id
         return self._request("POST", f"/api/rooms/{room_id}/turns", payload=payload)
+
+    def send_operator_message(
+        self,
+        room_id: str,
+        text: str,
+        author_name: str = "Оператор",
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "text": text,
+            "author_name": author_name,
+            "request_id": request_id or f"op-{uuid.uuid4().hex}",
+        }
+        return self._request("POST", f"/api/rooms/{room_id}/messages", payload=payload)
 
     @contextmanager
     def stream_events(

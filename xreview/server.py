@@ -203,11 +203,19 @@ class ReviewHTTPApp:
                             self.store.verify_read_token(read_token)
                         except AuthError:
                             authed = False
+                    can_post_messages = True
+                    if self.require_write_auth or self.require_read_auth:
+                        try:
+                            self.store.verify_read_token(read_token)
+                        except AuthError:
+                            can_post_messages = False
                     return _json_response(
                         200,
                         {
                             "require_read_auth": self.require_read_auth,
+                            "require_write_auth": self.require_write_auth,
                             "authenticated": authed,
+                            "can_post_messages": can_post_messages,
                         },
                     )
                 if method == "POST":
@@ -300,6 +308,17 @@ class ReviewHTTPApp:
                         payload,
                         token=write_token,
                         require_auth=self.require_write_auth,
+                    ),
+                )
+            if action == "messages":
+                self._verify_browser_origin(headers)
+                return _json_response(
+                    200,
+                    self.store.add_operator_message(
+                        room_id,
+                        payload,
+                        token=read_token,
+                        require_auth=(self.require_write_auth or self.require_read_auth),
                     ),
                 )
 
