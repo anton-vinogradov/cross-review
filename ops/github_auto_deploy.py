@@ -199,6 +199,7 @@ def _export_git_release(
                 ["python3", "-B", "-m", "unittest", "discover", "-s", "tests", "-q"],
                 cwd=str(staging),
                 env=env,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 check=False,
             )

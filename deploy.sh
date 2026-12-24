@@ -51,7 +51,7 @@ git -C "$HERE" push origin "${HEAD_SHA}:refs/heads/main"
 
 if [ "$skip_ci" = true ]; then
     echo ">> triggering immediate deploy (--skip-ci) on $SSH_HOST ..."
-    ssh "$SSH_HOST" "sudo /usr/bin/python3 /opt/cross-review/bin/github_auto_deploy.py --skip-ci-check"
+    ssh -n "$SSH_HOST" "sudo /usr/bin/python3 /opt/cross-review/bin/github_auto_deploy.py --skip-ci-check"
 else
     if command -v gh >/dev/null 2>&1; then
         repo_slug="$(cd "$HERE" && gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null || true)"
@@ -71,10 +71,10 @@ else
         fi
     fi
     echo ">> deploying verified commit $HEAD_SHA on $SSH_HOST ..."
-    ssh "$SSH_HOST" "sudo /usr/bin/python3 /opt/cross-review/bin/github_auto_deploy.py"
+    ssh -n "$SSH_HOST" "sudo /usr/bin/python3 /opt/cross-review/bin/github_auto_deploy.py"
 fi
 
-remote_ver="$(ssh "$SSH_HOST" 'curl -fsS -m 5 http://127.0.0.1:8765/api/health')"
+remote_ver="$(ssh -n "$SSH_HOST" 'curl -fsS -m 5 http://127.0.0.1:8765/api/health')"
 case "$remote_ver" in
     *"\"version\": \"$HEAD_SHA\""*|*"\"version\":\"$HEAD_SHA\""*)
         echo ">> verified live version on server: $HEAD_SHA"

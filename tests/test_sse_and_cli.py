@@ -689,7 +689,7 @@ class SseAndCliTest(unittest.TestCase):
 
             with patch.dict(os.environ, env, clear=False), patch(
                 "xreview.cli.ReviewClient", side_effect=lambda base_url="", token=None: real_client
-            ):
+            ), patch("sys.stdin", io.StringIO("")):
                 # Chat 1 & Chat 2 both join and read Version A (seq=1) using their own session IDs (or without session).
                 with patch("sys.stdout", io.StringIO()):
                     cli.main(["join", room_url, "--client", "Codex-1", "--session", "chat-1"])
@@ -964,7 +964,7 @@ class SseAndCliTest(unittest.TestCase):
             }
             with patch.dict(os.environ, env, clear=False), patch(
                 "xreview.cli.ReviewClient", side_effect=lambda base_url="", token=None: real_client
-            ):
+            ), patch("sys.stdin", io.StringIO("")):
                 # 1. Start A commits on server, then BrokenPipeError before stdout!
                 with patch("sys.stdout", _BrokenStdout()):
                     with self.assertRaises(BrokenPipeError):
