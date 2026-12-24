@@ -82,13 +82,27 @@ def _extract_response_socket(resp: Any) -> socket.socket | None:
     return None
 
 
+def _remaining_content_length(stream: Any) -> int | None:
+    for holder in (stream, getattr(stream, "fp", None)):
+        if holder is None:
+            continue
+        rem = getattr(holder, "length", None)
+        if not isinstance(rem, bool) and isinstance(rem, int):
+            return rem
+    return None
+
+
 def _read_body_until_deadline(
     stream: Any,
     raw_sock: socket.socket | None,
     deadline: float | None,
 ) -> bytes:
     if deadline is None:
-        return stream.read()
+        raw = stream.read()
+        rem_len = _remaining_content_length(stream)
+        if rem_len is not None and rem_len > 0:
+            raise http.client.IncompleteRead(raw, rem_len)
+        return raw
     chunks: list[bytes] = []
     read_once = getattr(stream, "read1", None)
     while True:
@@ -102,6 +116,9 @@ def _read_body_until_deadline(
                 pass
         piece = read_once(4096) if callable(read_once) else stream.read(1024)
         if not piece:
+            rem_len = _remaining_content_length(stream)
+            if rem_len is not None and rem_len > 0:
+                raise http.client.IncompleteRead(b"".join(chunks), rem_len)
             break
         chunks.append(piece)
         if time.monotonic() >= deadline:

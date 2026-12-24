@@ -1505,7 +1505,7 @@ class SseAndCliTest(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # 3. Author sends Turn 1; Reviewer joins with `--session r1` on f83eb51, sends Turn 2 (`--session r1`), loses receipt!
+            # 3. Author sends Turn 1; Reviewer sends Turn 2 without --session on f83eb51, loses receipt!
             real_client.send_turn(
                 room_id=f83_room_id,
                 actor="author",
@@ -1521,9 +1521,6 @@ class SseAndCliTest(unittest.TestCase):
             with patch.dict(os.environ, env, clear=False), patch(
                 "xreview.cli.ReviewClient", side_effect=lambda base_url="", token=None: real_client
             ), patch("sys.stdin", io.StringIO("")):
-                with patch("sys.stdout", io.StringIO()):
-                    cli.main(["join", f83_room_url, "--client", "Codex", "--session", "r1"])
-
                 f83_send_req = "cli-f83-saved-turn2"
                 real_client.send_turn(
                     room_id=f83_room_id,
@@ -1559,7 +1556,7 @@ class SseAndCliTest(unittest.TestCase):
                     encoding="utf-8",
                 )
 
-                # Retry all 3 commands on current CLI without --request-id -> zero duplicates, zero 409!
+                # Retry all 3 sessionless commands on current CLI without --request-id -> zero duplicates, zero 409!
                 out_start = io.StringIO()
                 with patch("sys.stdout", out_start):
                     self.assertEqual(cli.main(["start", "--title", "F83 Start"]), 0)
@@ -1586,8 +1583,10 @@ class SseAndCliTest(unittest.TestCase):
                                 f83_room_url,
                                 "--role",
                                 "reviewer",
-                                "--session",
-                                "r1",
+                                "--expected-seq",
+                                "1",
+                                "--seen-operator-msg",
+                                "1",
                                 "--action",
                                 "return",
                                 "--summary",
@@ -1837,12 +1836,9 @@ class SseAndCliTest(unittest.TestCase):
                 self.assertEqual(json.loads(out_s1_recover.getvalue())["room_id"], s1_room["room_id"])
                 self.assertFalse(p_start.exists())
 
-                # Two reviewer sessions r1 and r2 on 'amb-r' make sessionless f83eb51 pending send ambiguous!
+                # Turn 10 P2: even when r2 holds the ONLY cursor on 'amb-r', r2 MUST NOT steal r1's sessionless f83eb51 receipt!
                 with patch("sys.stdout", io.StringIO()):
-                    cli.main(["join", amb_url, "--client", "Codex-1", "--session", "r1"])
                     cli.main(["join", amb_url, "--client", "Codex-2", "--session", "r2"])
-                # Reset cursors back to turn 1 as they were before turn 2 committed
-                cli.record_observed_turn_seq(server_url, "amb-r", "reviewer", 1, cfg_dir, session_id="r1")
                 cli.record_observed_turn_seq(server_url, "amb-r", "reviewer", 1, cfg_dir, session_id="r2")
 
                 out_r2_attempt = io.StringIO()
@@ -1857,6 +1853,8 @@ class SseAndCliTest(unittest.TestCase):
                                 "reviewer",
                                 "--session",
                                 "r2",
+                                "--client",
+                                "Codex-2",
                                 "--action",
                                 "return",
                                 "--summary",
@@ -1882,6 +1880,10 @@ class SseAndCliTest(unittest.TestCase):
                                 "reviewer",
                                 "--session",
                                 "r1",
+                                "--client",
+                                "Codex-1",
+                                "--expected-seq",
+                                "1",
                                 "--action",
                                 "return",
                                 "--summary",
@@ -2033,6 +2035,147 @@ class SseAndCliTest(unittest.TestCase):
                             pass
                     for th in workers:
                         th.join(timeout=1.0)
+
+    def test_truncated_verification_body_on_get_and_progress_recovers_without_new_sse_event_over_urllib(self) -> None:
+        """Turn 10 P1: premature EOF (0 bytes or 1024 bytes of 20 KiB Content-Length) on GET or POST /progress retries and delivers."""
+        import http.client as hc
+        from xreview.client import ReviewClient, http_sse_opener, urllib_transport
+
+        base_room = {
+            "room_id": "trunc-r",
+            "title": "Truncated body recovery",
+            "subtask": "Checking IncompleteRead retry",
+            "developer_client": "Antigravity",
+            "reviewer_client": "Codex",
+            "ball": "reviewer",
+            "work_state": "handed_off",
+            "turn_count": 1,
+            "event_seq": 2,
+            "last_operator_msg_id": 0,
+            "latest_operator_message": None,
+            "created_at": 1.0,
+            "updated_at": 2.0,
+            "ball_updated_at": 2.0,
+            "ball_claimed_at": None,
+            "latest_turn": None,
+            "turns": [],
+            "operator_messages": [],
+            "pad": "y" * 20_480,
+        }
+        full_get_bytes = json.dumps({"room": base_room}).encode("utf-8")
+        full_prog_bytes = json.dumps(
+            {"room": dict(base_room, work_state="in_progress"), "changed": True}
+        ).encode("utf-8")
+        initial_sse = (
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: text/event-stream; charset=utf-8\r\n"
+            b"Connection: close\r\n\r\n"
+            b"id: 2\n"
+            b"event: snapshot\n"
+            + b"data: "
+            + json.dumps({"room": base_room}).encode("utf-8")
+            + b"\n\n"
+        )
+        empty_reconnect_sse = (
+            b"HTTP/1.1 200 OK\r\n"
+            b"Content-Type: text/event-stream; charset=utf-8\r\n"
+            b"Connection: close\r\n\r\n"
+            b": keepalive\n\n"
+        )
+
+        for drop_target in ("get", "progress"):
+            for cut_bytes in (0, 1024):
+                with self.subTest(drop_target=drop_target, cut_bytes=cut_bytes):
+                    state = {"sse_calls": 0, "dropped_once": False}
+                    sockets_to_close: list[socket.socket] = []
+                    workers: list[threading.Thread] = []
+
+                    def _spawn_server_conn() -> socket.socket:
+                        c_sock, s_sock = socket.socketpair()
+                        sockets_to_close.extend([c_sock, s_sock])
+
+                        def _serve() -> None:
+                            try:
+                                req = b""
+                                while b"\r\n\r\n" not in req:
+                                    chunk = s_sock.recv(4096)
+                                    if not chunk:
+                                        return
+                                    req += chunk
+                                header_head = req.split(b"\r\n", 1)[0].decode("latin1")
+                                method, path, _ = header_head.split(" ", 2)
+                                if path.endswith("/events"):
+                                    state["sse_calls"] += 1
+                                    s_sock.sendall(
+                                        initial_sse if state["sse_calls"] == 1 else empty_reconnect_sse
+                                    )
+                                    return
+
+                                payload = full_get_bytes if method == "GET" else full_prog_bytes
+                                should_truncate = (
+                                    not state["dropped_once"]
+                                    and (
+                                        (drop_target == "get" and method == "GET")
+                                        or (drop_target == "progress" and method == "POST")
+                                    )
+                                )
+                                s_sock.sendall(
+                                    b"HTTP/1.1 200 OK\r\n"
+                                    b"Content-Type: application/json\r\n"
+                                    + f"Content-Length: {len(payload)}\r\n".encode("ascii")
+                                    + b"Connection: close\r\n\r\n"
+                                )
+                                if should_truncate:
+                                    state["dropped_once"] = True
+                                    if cut_bytes > 0:
+                                        s_sock.sendall(payload[:cut_bytes])
+                                    return
+                                s_sock.sendall(payload)
+                            except OSError:
+                                pass
+                            finally:
+                                try:
+                                    s_sock.close()
+                                except OSError:
+                                    pass
+
+                        th = threading.Thread(target=_serve, daemon=True)
+                        th.start()
+                        workers.append(th)
+                        return c_sock
+
+                    class _SocketpairHTTPConnection(hc.HTTPConnection):
+                        def connect(self) -> None:
+                            sock = _spawn_server_conn()
+                            if self.timeout is not None and self.timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:  # type: ignore[attr-defined]
+                                sock.settimeout(float(self.timeout))
+                            self.sock = sock
+
+                    try:
+                        with patch("http.client.HTTPConnection", _SocketpairHTTPConnection):
+                            rc = ReviewClient(
+                                base_url="http://127.0.0.1:8765",
+                                transport=urllib_transport("http://127.0.0.1:8765"),
+                                sse_opener=http_sse_opener("http://127.0.0.1:8765"),
+                            )
+                            delivered = rc.listen_for_ball(
+                                "trunc-r",
+                                role="reviewer",
+                                overall_timeout_sec=1.5,
+                                reconnect_delay_sec=0.02,
+                                claim_on_ready=True,
+                            )
+                        self.assertTrue(state["dropped_once"])
+                        self.assertEqual(delivered["work_state"], "in_progress")
+                        self.assertEqual(delivered["turn_count"], 1)
+                    finally:
+                        for s in sockets_to_close:
+                            try:
+                                s.close()
+                            except OSError:
+                                pass
+                        for th in workers:
+                            th.join(timeout=1.0)
 
 
 if __name__ == "__main__":

@@ -342,7 +342,6 @@ def _list_room_role_cursor_sessions(
 def _is_legacy_pending_unambiguous(
     state_dir: Path,
     op: str,
-    legacy_kind: str,
     session_id: str | None,
     server_url: str,
     room_id: str | None,
@@ -354,13 +353,13 @@ def _is_legacy_pending_unambiguous(
         return session_id is None
     if op == "send":
         assert room_id is not None and canonical_role is not None
+        if session_id is not None:
+            # A pre-upgrade sessionless journal never proves which `--session` chat sent it;
+            # another chat's lone cursor must not steal the receipt. Require explicit `--request-id`.
+            return False
         cursor_sessions = _list_room_role_cursor_sessions(
             state_dir, server_url, room_id, canonical_role
         )
-        if legacy_kind == "2f650c5":
-            return session_id is None and len(cursor_sessions) == 0
-        if session_id is not None:
-            return cursor_sessions == {session_id}
         return len(cursor_sessions) == 0
     return False
 
@@ -453,7 +452,6 @@ def acquire_durable_request_id(
         if _is_legacy_pending_unambiguous(
             state_dir=state_dir,
             op=op,
-            legacy_kind=kind,
             session_id=session_id,
             server_url=server_url,
             room_id=room_id,

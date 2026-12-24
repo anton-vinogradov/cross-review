@@ -664,8 +664,9 @@ vm.runInContext(uiCode, sandbox);
   await new Promise(r => setTimeout(r, 15));
 
   const detailText = byId.appRoot.textContent;
-  assert(detailText.includes("В работе · Codex"), "claimed turn must show В работе · Codex");
+  assert(detailText.includes("В работе · Codex · ход № 2"), "claimed turn must show compact В работе · Codex · ход № 2");
   assert(documentObj.title === "Cross-Review · Проверяю восстановление после разрыва связи — Cross-Review", "room tab title must include room title and subtask");
+  assert.strictEqual(byId.sseText.textContent, "На связи", "topbar connection pill must show concise На связи label");
 
   const idxT2 = detailText.indexOf("MARK_TURN_2");
   const idxOp3 = detailText.indexOf("MARK_OP_AFTER_1_SECOND");
@@ -674,10 +675,15 @@ vm.runInContext(uiCode, sandbox);
   const idxOp1 = detailText.indexOf("MARK_OP_BEFORE_1");
   assert(idxT2 > 0 && idxOp3 > idxT2 && idxOp2 > idxOp3 && idxT1 > idxOp2 && idxOp1 > idxT1, "timeline must be sorted newest-first including multiple operator messages after one turn");
 
-  // 6. User Req 5 & 6: sticky topbar + room header role badges AND @-mention autocomplete in composer!
+  // 6. User Req 5, 6 & Turn 10 UI agreement: roles in sticky topbar (not duplicated in room card), collapsible narrow composer, @-mentions!
   assert(byId.topRoomRoles.textContent.includes("Автор: Antigravity"), "sticky topbar must display Author name");
   assert(byId.topRoomRoles.textContent.includes("Ревьюер: Codex"), "sticky topbar must display Reviewer name");
-  assert(detailText.includes("Автор: Antigravity") && detailText.includes("Ревьюер: Codex"), "room header must display Author and Reviewer badges");
+  assert(!detailText.includes("Автор: Antigravity"), "open room body must not duplicate topbar role badges");
+
+  const openCompBtn = documentObj.getElementById("openComposerBtn");
+  assert(openCompBtn && openCompBtn.textContent === "Написать сообщение", "narrow-mode collapsed composer trigger must render");
+  openCompBtn.click();
+  assert.strictEqual(documentObj.activeElement, documentObj.getElementById("operatorMsgInput"), "clicking Написать сообщение must focus composer input");
 
   const mentionInput = documentObj.getElementById("operatorMsgInput");
   const mentionMenu = documentObj.getElementById("mentionAutocompleteMenu");
@@ -708,17 +714,96 @@ vm.runInContext(uiCode, sandbox);
     assert.strictEqual(sandbox.inferDraftTargetRole(fakeRoom, "@reviewer проверь"), "reviewer");
   }
 
-  // 8. User Req 9: full-width layout CSS invariants, toggle-all details button, and XSS-safe structured details rendering!
+  // 8. User Req 9 & Turn 10 UI checks: preserved numbered items, single-line triple-backticks, XSS safety, and live toggleAllDetailsBtn sync!
   const detContainer = documentObj.createElement("div");
   sandbox.renderStructuredDetails(
     detContainer,
-    "# Heading `code`\n- item <img src=x onerror=alert(1)>\n```sh\nbin/xreview status\n```"
+    "# Heading `code`\n- item <img src=x onerror=alert(1)>\n8. Eighth point\n15. Fifteenth point\n```bin/xreview status```\n```sh\nbin/xreview listen\n```"
   );
-  assert.strictEqual(detContainer.children.length, 3, "structured details must render heading, bullet, and fenced block");
+  assert.strictEqual(detContainer.children.length, 6, "structured details must render heading, bullet, 2 numbered items, 1-line pre, and multiline pre");
   assert.strictEqual(detContainer.children[0].className, "raw-h");
   assert.strictEqual(detContainer.children[1].className, "raw-li");
   assert(detContainer.children[1].textContent.includes("<img src=x onerror=alert(1)>"), "raw HTML tags in details must stay literal text");
-  assert.strictEqual(detContainer.children[2].tagName, "PRE");
+  assert.strictEqual(detContainer.children[2].className, "raw-ol");
+  assert(detContainer.children[2].textContent.includes("8."), "numbered list must preserve 8.");
+  assert(detContainer.children[3].textContent.includes("15."), "numbered list must preserve 15.");
+  assert.strictEqual(detContainer.children[4].tagName, "PRE");
+  assert.strictEqual(detContainer.children[4].textContent, "bin/xreview status", "single-line triple-backtick command must not render empty");
+  assert.strictEqual(detContainer.children[5].tagName, "PRE");
+
+  // Verify manual toggle of the last <details> immediately updates toggleAllDetailsBtn and first click collapses!
+  fetchHandler = async (url) => {
+    if (url === "/api/rooms/det-sync") {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            room: {
+              room_id: "det-sync",
+              title: "Details sync",
+              subtask: "Toggle check",
+              developer_client: "Antigravity",
+              reviewer_client: "Codex",
+              ball: "reviewer",
+              work_state: "in_progress",
+              turn_count: 1,
+              event_seq: 30,
+              updated_at: 400,
+              ball_updated_at: 400,
+              ball_claimed_at: 400,
+              latest_turn: {
+                seq: 1,
+                actor: "developer",
+                client_name: "Antigravity",
+                action: "review",
+                ball_after: "reviewer",
+                summary_primary: "S",
+                summary_next: "N",
+                details: "1. Detail body",
+                created_at: 400
+              },
+              turns: [
+                {
+                  seq: 1,
+                  actor: "developer",
+                  client_name: "Antigravity",
+                  action: "review",
+                  ball_after: "reviewer",
+                  summary_primary: "S",
+                  summary_next: "N",
+                  details: "1. Detail body",
+                  created_at: 400
+                }
+              ],
+              operator_messages: []
+            }
+          };
+        }
+      };
+    }
+    return { ok: true, status: 200, async json() { return {}; } };
+  };
+  sandbox.navigateTo("det-sync");
+  await new Promise(r => setTimeout(r, 15));
+
+  const toggleAllBtn1 = documentObj.getElementById("toggleAllDetailsBtn");
+  assert(toggleAllBtn1 && toggleAllBtn1.textContent === "Развернуть все детали", "initial toggleAllDetailsBtn must say Развернуть все детали");
+  // Find the <details> element in DOM and simulate user manually opening it!
+  let foundDet = null;
+  const searchStack = [byId.appRoot];
+  while (searchStack.length > 0) {
+    const node = searchStack.pop();
+    if (node && node.tagName === "DETAILS") { foundDet = node; break; }
+    for (const ch of (node && node.children || [])) searchStack.push(ch);
+  }
+  assert(foundDet, "details node must render");
+  foundDet.open = true;
+  for (const fn of (foundDet.listeners.toggle || [])) fn();
+  assert.strictEqual(toggleAllBtn1.textContent, "Свернуть все детали", "manual open of last details must immediately switch button to Свернуть все детали");
+  toggleAllBtn1.click();
+  const toggleAllBtnAfter = documentObj.getElementById("toggleAllDetailsBtn");
+  assert.strictEqual(toggleAllBtnAfter.textContent, "Развернуть все детали", "first click on Свернуть все детали must collapse immediately");
 })().catch(err => {
   console.error(err);
   process.exit(1);
