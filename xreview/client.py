@@ -540,6 +540,7 @@ class ReviewClient:
         room_id: str,
         text: str,
         author_name: str = "Оператор",
+        target_role: str | None = None,
         request_id: str | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -547,6 +548,8 @@ class ReviewClient:
             "author_name": author_name,
             "request_id": request_id or f"op-{uuid.uuid4().hex}",
         }
+        if target_role is not None:
+            payload["target_role"] = target_role
         return self._request("POST", f"/api/rooms/{room_id}/messages", payload=payload)
 
     @contextmanager

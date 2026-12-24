@@ -767,6 +767,27 @@ class RoomsAndTurnsTest(unittest.TestCase):
             self.assertEqual(client.get_room("key-seq")["turn_count"], 3)
             self.assertEqual(client.get_room("key-seq")["ball"], "reviewer")
 
+    def test_operator_message_infers_target_role_from_at_mentions(self) -> None:
+        """User Req 5: @Antigravity / @author targets author, @Codex / @reviewer targets reviewer, @all targets both."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            harness = SwappableServerHarness(Path(tmp_str) / "xreview.db")
+            self.addCleanup(harness.close)
+            client = harness.client(harness.admin_token)
+            client.create_room(title="Mentions", developer_client="Antigravity", room_id="ment")
+            client.join_room("ment", client_name="Codex")
+
+            m_author = client.send_operator_message("ment", text="@Antigravity добавь фильтр активных чатов")
+            self.assertEqual(m_author["message"]["target_role"], "author")
+
+            m_rev = client.send_operator_message("ment", text="@Codex проверь миграцию колонки target_role")
+            self.assertEqual(m_rev["message"]["target_role"], "reviewer")
+
+            m_both = client.send_operator_message("ment", text="@Antigravity @Codex синхронизируйте формулировку")
+            self.assertEqual(m_both["message"]["target_role"], "both")
+
+            m_all = client.send_operator_message("ment", text="@all держите фокус на простоте")
+            self.assertEqual(m_all["message"]["target_role"], "both")
+
 
 if __name__ == "__main__":
     unittest.main()

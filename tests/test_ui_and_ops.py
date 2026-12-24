@@ -95,6 +95,7 @@ class Element {
 const byId = {
   homeBtn: new Element("button"),
   topCountTag: new Element("span"),
+  topRoomRoles: new Element("span"),
   ssePill: new Element("span"),
   sseText: new Element("span"),
   appRoot: new Element("main"),
@@ -274,13 +275,27 @@ vm.runInContext(uiCode, sandbox);
     ]
   });
 
+  // Default overview shows ONLY active rooms (User Req 7)!
+  const activeOnlyText = byId.appRoot.textContent;
+  assert(activeOnlyText.includes("Активные ревью"), "default overview heading should be Активные ревью");
+  assert(activeOnlyText.includes("когда автор отправит первый шаг"), "empty room should say автор");
+  assert(!activeOnlyText.includes("когда разработчик"), "empty room must not say разработчик");
+  assert(!activeOnlyText.includes("Approved by reviewer"), "completed rooms must be hidden by default");
+  assert(!activeOnlyText.includes("Closed by author"), "author-closed rooms must be hidden by default");
+
+  // Switching to 'Все чаты' reveals completed rooms with distinct author-close vs reviewer-close badges (Scenario 6).
+  const allBtn = documentObj.getElementById("filterAllBtn");
+  assert(allBtn, "filterAllBtn must render");
+  allBtn.click();
   const overviewText = byId.appRoot.textContent;
-  assert(overviewText.includes("когда автор отправит первый шаг"), "empty room should say автор");
-  assert(!overviewText.includes("когда разработчик"), "empty room must not say разработчик");
   assert(overviewText.includes("Закрыто автором без подтверждения ревьюера"), "author close must warn no reviewer confirmation");
   assert(overviewText.includes("Завершено · замечаний нет"), "reviewer close must show no findings");
   const authorCloseMatches = overviewText.split("Закрыто автором без подтверждения ревьюера").length - 1;
   assert.strictEqual(authorCloseMatches, 2, "both turn-1 and post-remarks author closes must warn no reviewer confirmation");
+
+  // Switch back to default active-only filter.
+  documentObj.getElementById("filterActiveBtn").click();
+  assert(!byId.appRoot.textContent.includes("Approved by reviewer"), "filterActiveBtn must hide completed rooms again");
 
   // 2. Scenario 5a: SSE ask_operator (event_seq=10) must NOT be overwritten by late GET (event_seq=9),
   //    AND Scenario 5b: if GET returns HTTP 503 after SSE update, new SSE summary is STILL displayed with a warning!
@@ -658,6 +673,30 @@ vm.runInContext(uiCode, sandbox);
   const idxT1 = detailText.indexOf("MARK_TURN_1");
   const idxOp1 = detailText.indexOf("MARK_OP_BEFORE_1");
   assert(idxT2 > 0 && idxOp3 > idxT2 && idxOp2 > idxOp3 && idxT1 > idxOp2 && idxOp1 > idxT1, "timeline must be sorted newest-first including multiple operator messages after one turn");
+
+  // 6. User Req 5 & 6: sticky topbar + room header role badges AND @-mention autocomplete in composer!
+  assert(byId.topRoomRoles.textContent.includes("Автор: Antigravity"), "sticky topbar must display Author name");
+  assert(byId.topRoomRoles.textContent.includes("Ревьюер: Codex"), "sticky topbar must display Reviewer name");
+  assert(detailText.includes("Автор: Antigravity") && detailText.includes("Ревьюер: Codex"), "room header must display Author and Reviewer badges");
+
+  const mentionInput = documentObj.getElementById("operatorMsgInput");
+  const mentionMenu = documentObj.getElementById("mentionAutocompleteMenu");
+  assert(mentionInput && mentionMenu, "composer input and mention autocomplete menu must exist");
+  mentionInput.focus();
+  mentionInput.value = "@co";
+  mentionInput.setSelectionRange(3, 3);
+  for (const fn of (mentionInput.listeners.input || [])) fn();
+
+  assert(!mentionMenu.className.includes("hidden"), "typing @co must open autocomplete menu");
+  assert(mentionMenu.textContent.includes("@Codex"), "autocomplete menu must suggest @Codex");
+
+  // Press Tab to accept @Codex autocomplete suggestion!
+  for (const fn of (mentionInput.listeners.keydown || [])) {
+    fn({ key: "Tab", preventDefault() {} });
+  }
+  assert.strictEqual(mentionInput.value, "@Codex ", "Tab must complete @co into '@Codex '");
+  assert(mentionMenu.className.includes("hidden"), "autocomplete menu must close after completion");
+  assert(documentObj.getElementById("composerTargetTag").textContent.includes("Адресат: Ревьюер (Codex)"), "target indicator must switch to Reviewer");
 })().catch(err => {
   console.error(err);
   process.exit(1);

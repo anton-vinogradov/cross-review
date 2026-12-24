@@ -19,9 +19,11 @@ import uuid
 LOGGER = logging.getLogger("xreview.store")
 
 ROOM_ID_RE = re.compile(r"^[A-Za-z0-9._-]{2,64}$")
+MENTION_TOKEN_RE = re.compile(r"(?:^|\s)@([A-Za-zА-Яа-яЁё0-9._-]+)")
 ROOM_ID_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"
 ROLES = frozenset({"developer", "reviewer"})
 ROLE_CHOICES = ("author", "developer", "reviewer")
+OPERATOR_TARGETS = frozenset({"both", "author", "reviewer"})
 DEVELOPER_ACTIONS = frozenset({"review", "ask_operator", "done"})
 REVIEWER_ACTIONS = frozenset({"return", "ask_operator", "done"})
 BALL_STATES = frozenset({"developer", "reviewer", "operator_dev", "operator_rev", "done"})
@@ -83,6 +85,63 @@ def compute_work_state(
     if ball_claimed_turn_seq is not None and int(ball_claimed_turn_seq) == int(turn_count):
         return "in_progress"
     return "handed_off"
+
+
+def _handle_slug(name: str) -> str:
+    collapsed = "-".join((name or "").strip().split())
+    cleaned = re.sub(r"[^A-Za-zА-Яа-яЁё0-9._-]", "", collapsed)
+    return cleaned.lower()
+
+
+def resolve_operator_message_target(
+    text: str,
+    explicit_target: Any,
+    developer_client: str,
+    reviewer_client: str,
+) -> str:
+    if explicit_target is not None:
+        if not isinstance(explicit_target, str):
+            raise ValidationError("target_role must be a string")
+        norm = explicit_target.strip().lower()
+        if norm in ("both", "all"):
+            return "both"
+        if norm in ("author", "developer"):
+            return "author"
+        if norm == "reviewer":
+            return "reviewer"
+        raise ValidationError("target_role must be 'both', 'author', or 'reviewer'")
+
+    tokens = [m.group(1).lower() for m in MENTION_TOKEN_RE.finditer(text or "")]
+    if not tokens:
+        return "both"
+    if any(tok in ("all", "both", "все", "оба", "обеим", "всем") for tok in tokens):
+        return "both"
+
+    dev_low = (developer_client or "").strip().lower()
+    rev_low = (reviewer_client or "").strip().lower()
+    dev_slug = _handle_slug(developer_client)
+    rev_slug = _handle_slug(reviewer_client)
+    same_client_name = bool(dev_low and rev_low and (dev_low == rev_low or dev_slug == rev_slug))
+
+    author_aliases = {"author", "developer", "автор", "автору"}
+    reviewer_aliases = {"reviewer", "ревьюер", "ревьюеру"}
+    if not same_client_name:
+        if dev_low:
+            author_aliases.add(dev_low)
+        if dev_slug:
+            author_aliases.add(dev_slug)
+        if rev_low:
+            reviewer_aliases.add(rev_low)
+        if rev_slug:
+            reviewer_aliases.add(rev_slug)
+
+    hit_author = any(tok in author_aliases for tok in tokens)
+    hit_reviewer = any(tok in reviewer_aliases for tok in tokens)
+    if hit_author and not hit_reviewer:
+        return "author"
+    if hit_reviewer and not hit_author:
+        return "reviewer"
+    return "both"
 
 
 def _is_strict_non_negative_int(value: Any) -> bool:
@@ -282,6 +341,7 @@ class ReviewStore:
                     room_id TEXT NOT NULL REFERENCES rooms(room_id),
                     after_turn_seq INTEGER NOT NULL,
                     author_name TEXT NOT NULL DEFAULT 'Оператор',
+                    target_role TEXT NOT NULL DEFAULT 'both',
                     text TEXT NOT NULL,
                     request_id TEXT NOT NULL,
                     payload_hash TEXT NOT NULL,
@@ -336,6 +396,15 @@ class ReviewStore:
                 conn.execute("ALTER TABLE room_events ADD COLUMN turn_seq INTEGER")
             if "snapshot_json" not in event_cols:
                 conn.execute("ALTER TABLE room_events ADD COLUMN snapshot_json TEXT")
+
+            op_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(operator_messages)").fetchall()
+            }
+            if "target_role" not in op_cols:
+                conn.execute(
+                    "ALTER TABLE operator_messages ADD COLUMN target_role TEXT NOT NULL DEFAULT 'both'"
+                )
         finally:
             conn.close()
 
@@ -400,10 +469,13 @@ class ReviewStore:
 
     @staticmethod
     def _operator_msg_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+        raw_target = row["target_role"] if "target_role" in row.keys() else "both"
+        target = "author" if raw_target == "developer" else (raw_target or "both")
         return {
             "id": int(row["message_id"]),
             "after_turn_seq": int(row["after_turn_seq"]),
             "author_name": row["author_name"],
+            "target_role": target,
             "text": row["text"],
             "created_at": float(row["created_at"]),
         }
@@ -1255,8 +1327,8 @@ class ReviewStore:
             "author_name",
             MAX_CLIENT_CHARS,
         )
+        raw_target = payload.get("target_role")
         request_id = _clean_request_id(payload.get("request_id"))
-        p_hash = _payload_digest({"author_name": author_name, "text": text})
 
         now = self._clock()
         with self._cond:
@@ -1268,6 +1340,16 @@ class ReviewStore:
                 ).fetchone()
                 if room_row is None:
                     raise NotFoundError(f"room not found: {room_id}")
+
+                target_role = resolve_operator_message_target(
+                    text=text,
+                    explicit_target=raw_target,
+                    developer_client=room_row["developer_client"],
+                    reviewer_client=room_row["reviewer_client"],
+                )
+                p_hash = _payload_digest(
+                    {"author_name": author_name, "target_role": target_role, "text": text}
+                )
 
                 existing = conn.execute(
                     "SELECT * FROM operator_messages WHERE room_id = ? AND request_id = ?",
@@ -1291,10 +1373,10 @@ class ReviewStore:
                 cur = conn.execute(
                     """
                     INSERT INTO operator_messages (
-                        room_id, after_turn_seq, author_name, text, request_id, payload_hash, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        room_id, after_turn_seq, author_name, target_role, text, request_id, payload_hash, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (room_id, after_seq, author_name, text, request_id, p_hash, now),
+                    (room_id, after_seq, author_name, target_role, text, request_id, p_hash, now),
                 )
                 msg_id = int(cur.lastrowid)
                 self._record_event(conn, room_id, "operator_message", now)

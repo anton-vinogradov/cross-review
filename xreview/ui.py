@@ -133,7 +133,70 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     .brand-left {
       display: flex;
       align-items: center;
-      gap: 12px;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .top-room-roles {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .role-badge-pair {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      border: 1px solid #283548;
+      background: #141c2b;
+    }
+    .role-badge-pair.is-author {
+      background: #102038;
+      border-color: #1f477a;
+      color: #cae8ff;
+    }
+    .role-badge-pair.is-reviewer {
+      background: #1c1530;
+      border-color: #482f7a;
+      color: #e2c5ff;
+    }
+    .role-badge-pair.is-active-holder {
+      box-shadow: 0 0 0 1.5px currentColor;
+    }
+    .role-badge-key {
+      opacity: 0.78;
+      font-weight: 500;
+    }
+    .role-badge-val {
+      font-weight: 650;
+    }
+    .filter-tabs {
+      display: inline-flex;
+      align-items: center;
+      background: #111723;
+      border: 1px solid #253246;
+      border-radius: 9px;
+      padding: 2px;
+      gap: 2px;
+    }
+    .filter-tab {
+      background: transparent;
+      border: none;
+      color: #93a1b5;
+      font-size: 12px;
+      font-weight: 600;
+      padding: 5px 11px;
+      border-radius: 7px;
+      cursor: pointer;
+    }
+    .filter-tab:hover {
+      color: #e6edf3;
+    }
+    .filter-tab.active {
+      background: #1e2a3d;
+      color: #f0f6fc;
     }
     .brand-btn {
       background: none;
@@ -469,9 +532,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       margin: 0 0 4px 0;
     }
     .room-header-roles {
-      font-size: 12px;
-      color: #8b949e;
-      margin-bottom: 14px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin: 8px 0 14px 0;
     }
     .banner-now {
       border-radius: 11px;
@@ -509,6 +574,72 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       border-radius: 13px;
       padding: 14px 16px;
       margin-bottom: 18px;
+      position: relative;
+    }
+    .composer-input-wrap {
+      position: relative;
+    }
+    .mention-chips {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      margin-bottom: 8px;
+    }
+    .mention-chip-btn {
+      background: #151f2e;
+      border: 1px solid #2a3950;
+      color: #c9d4e4;
+      border-radius: 999px;
+      padding: 2px 9px;
+      font-size: 11.5px;
+      cursor: pointer;
+    }
+    .mention-chip-btn:hover {
+      border-color: #4c6487;
+      color: #f0f6fc;
+    }
+    .mention-menu {
+      position: absolute;
+      left: 0;
+      right: 0;
+      top: calc(100% + 4px);
+      background: #151e2e;
+      border: 1px solid #354763;
+      border-radius: 10px;
+      padding: 5px;
+      z-index: 30;
+      box-shadow: 0 10px 26px rgba(0, 0, 0, 0.48);
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .mention-menu.hidden {
+      display: none;
+    }
+    .mention-option {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      background: transparent;
+      border: none;
+      color: #e6edf3;
+      padding: 7px 10px;
+      border-radius: 7px;
+      cursor: pointer;
+      text-align: left;
+      font-size: 12.5px;
+    }
+    .mention-option.active, .mention-option:hover {
+      background: #213049;
+    }
+    .mention-opt-handle {
+      font-weight: 650;
+    }
+    .composer-target-tag {
+      font-size: 12px;
+      color: #9fb0c7;
     }
     .composer-head {
       display: flex;
@@ -710,6 +841,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             <span>Cross-Review</span>
           </button>
           <span class="brand-tag" id="topCountTag">загрузка...</span>
+          <span class="top-room-roles" id="topRoomRoles"></span>
         </div>
         <span class="live-pill offline" id="ssePill">
           <span class="live-dot"></span>
@@ -729,6 +861,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     let detailReqCounter = 0;
     let needsLogin = false;
     let eventSource = null;
+    let overviewFilter = "active";
+    let mentionMenuIndex = 0;
     const openDetailsKeys = new Set();
     const draftMessages = new Map();
     const sendingMessageRooms = new Set();
@@ -737,6 +871,118 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     function makeClientRequestId() {
       return "ui-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10);
+    }
+
+    function slugifyHandle(name, fallback) {
+      const collapsed = String(name || "").trim().split(/\\s+/).filter(Boolean).join("-");
+      const cleaned = collapsed.replace(/[^A-Za-zА-Яа-яЁё0-9._-]/g, "");
+      return cleaned || fallback;
+    }
+
+    function getMentionOptions(room) {
+      const dev = String((room && room.developer_client) || "").trim();
+      const rev = String((room && room.reviewer_client) || "").trim();
+      const same = Boolean(dev && rev && dev.toLowerCase() === rev.toLowerCase());
+      const devHandle = same ? "author" : slugifyHandle(dev, "author");
+      const revHandle = (same || !rev) ? "reviewer" : slugifyHandle(rev, "reviewer");
+      return [
+        {
+          handle: devHandle,
+          role: "author",
+          label: "@" + devHandle,
+          desc: "Автор" + (dev ? (" · " + dev) : ""),
+          pillClass: "role-dev",
+          search: [devHandle, dev, "author", "developer", "автор", "автору"].join(" ").toLowerCase()
+        },
+        {
+          handle: revHandle,
+          role: "reviewer",
+          label: "@" + revHandle,
+          desc: "Ревьюер" + (rev ? (" · " + rev) : " · ждёт подключения"),
+          pillClass: "role-rev",
+          search: [revHandle, rev, "reviewer", "ревьюер", "ревьюеру"].join(" ").toLowerCase()
+        },
+        {
+          handle: "all",
+          role: "both",
+          label: "@all",
+          desc: "Обеим моделям",
+          pillClass: "role-user-msg",
+          search: "all both все оба обеим всем"
+        }
+      ];
+    }
+
+    function inferDraftTargetRole(room, text) {
+      const re = /(?:^|\\s)@([A-Za-zА-Яа-яЁё0-9._-]+)/g;
+      const tokens = [];
+      let m;
+      while ((m = re.exec(String(text || ""))) !== null) {
+        tokens.push(m[1].toLowerCase());
+      }
+      if (tokens.length === 0) return "both";
+      if (tokens.some((t) => ["all", "both", "все", "оба", "обеим", "всем"].includes(t))) {
+        return "both";
+      }
+      const dev = String((room && room.developer_client) || "").trim();
+      const rev = String((room && room.reviewer_client) || "").trim();
+      const same = Boolean(dev && rev && dev.toLowerCase() === rev.toLowerCase());
+      const authorSet = new Set(["author", "developer", "автор", "автору"]);
+      const reviewerSet = new Set(["reviewer", "ревьюер", "ревьюеру"]);
+      if (!same) {
+        if (dev) {
+          authorSet.add(dev.toLowerCase());
+          authorSet.add(slugifyHandle(dev, "author").toLowerCase());
+        }
+        if (rev) {
+          reviewerSet.add(rev.toLowerCase());
+          reviewerSet.add(slugifyHandle(rev, "reviewer").toLowerCase());
+        }
+      }
+      const hitAuthor = tokens.some((t) => authorSet.has(t));
+      const hitRev = tokens.some((t) => reviewerSet.has(t));
+      if (hitAuthor && !hitRev) return "author";
+      if (hitRev && !hitAuthor) return "reviewer";
+      return "both";
+    }
+
+    function findActiveMentionToken(text, cursorPos) {
+      const pos = typeof cursorPos === "number" ? cursorPos : String(text || "").length;
+      const before = String(text || "").slice(0, pos);
+      const m = before.match(/(?:^|\\s)@([A-Za-zА-Яа-яЁё0-9._-]*)$/);
+      if (!m) return null;
+      const query = m[1];
+      const atStart = pos - query.length - 1;
+      return { query: query.toLowerCase(), start: atStart, end: pos };
+    }
+
+    function makeRoleBadgesNodes(room) {
+      const devName = room.developer_client || "Автор";
+      const revName = room.reviewer_client || "ждёт подключения";
+      const authorActive = (room.ball === "developer" || room.ball === "operator_dev");
+      const revActive = (room.ball === "reviewer" || room.ball === "operator_rev");
+
+      const aBadge = document.createElement("span");
+      aBadge.className = "role-badge-pair is-author" + (authorActive ? " is-active-holder" : "");
+      const aKey = document.createElement("span");
+      aKey.className = "role-badge-key";
+      aKey.textContent = "Автор:";
+      const aVal = document.createElement("span");
+      aVal.className = "role-badge-val";
+      aVal.textContent = devName;
+      aBadge.append(aKey, aVal);
+
+      const rBadge = document.createElement("span");
+      rBadge.className = "role-badge-pair is-reviewer" + (revActive ? " is-active-holder" : "");
+      const rKey = document.createElement("span");
+      rKey.className = "role-badge-key";
+      rKey.textContent = "Ревьюер:";
+      const rVal = document.createElement("span");
+      rVal.className = "role-badge-val";
+      rVal.textContent = revName;
+      rBadge.append(rKey, rVal);
+
+      return [aBadge, rBadge];
     }
 
     function currentRouteRoomId() {
@@ -1129,10 +1375,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       if (!trimmed) return;
 
       const prevPending = pendingMessageReqIds.get(roomId);
-      const reqId = (prevPending && prevPending.text === trimmed)
+      const roomObj = mergeRoomForDetailView(roomId);
+      const targetRole = inferDraftTargetRole(roomObj, trimmed);
+      const reqId = (prevPending && prevPending.text === trimmed && prevPending.targetRole === targetRole)
         ? prevPending.reqId
         : makeClientRequestId();
-      pendingMessageReqIds.set(roomId, { text: trimmed, reqId: reqId });
+      pendingMessageReqIds.set(roomId, { text: trimmed, targetRole: targetRole, reqId: reqId });
       sendingMessageRooms.add(roomId);
       messageErrorByRoom.delete(roomId);
       render();
@@ -1141,7 +1389,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         const resp = await fetch("/api/rooms/" + encodeURIComponent(roomId) + "/messages", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ text: trimmed, request_id: reqId })
+          body: JSON.stringify({ text: trimmed, target_role: targetRole, request_id: reqId })
         });
         sendingMessageRooms.delete(roomId);
         if (resp.status === 401) {
@@ -1216,6 +1464,19 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       } else {
         countTag.textContent = "активных: " + activeList.length + " · завершено: " + doneCount;
       }
+
+      const topRoles = document.getElementById("topRoomRoles");
+      if (topRoles) {
+        topRoles.replaceChildren();
+        const routeId = currentRouteRoomId();
+        if (!needsLogin && routeId) {
+          const room = mergeRoomForDetailView(routeId);
+          if (room) {
+            const badges = makeRoleBadgesNodes(room);
+            badges.forEach((b) => topRoles.appendChild(b));
+          }
+        }
+      }
     }
 
     function renderLogin(root) {
@@ -1264,15 +1525,40 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
 
     function renderOverview(root) {
+      const activeRooms = rooms.filter((r) => r.ball !== "done");
+      const doneCount = rooms.length - activeRooms.length;
+      const visibleRooms = overviewFilter === "active" ? activeRooms : rooms;
+
       const head = document.createElement("div");
       head.className = "section-head";
       const h1 = document.createElement("h1");
       h1.className = "section-title";
-      h1.textContent = "Все чаты кросс-ревью";
-      const sub = document.createElement("span");
-      sub.className = "section-sub";
-      sub.textContent = "Нажми на любой чат, чтобы открыть историю переходов";
-      head.append(h1, sub);
+      h1.textContent = overviewFilter === "active" ? "Активные ревью" : "Все чаты кросс-ревью";
+
+      const filterBar = document.createElement("div");
+      filterBar.className = "filter-tabs";
+      const btnActive = document.createElement("button");
+      btnActive.type = "button";
+      btnActive.id = "filterActiveBtn";
+      btnActive.className = "filter-tab" + (overviewFilter === "active" ? " active" : "");
+      btnActive.textContent = "Только активные (" + activeRooms.length + ")";
+      btnActive.addEventListener("click", () => {
+        overviewFilter = "active";
+        render();
+      });
+
+      const btnAll = document.createElement("button");
+      btnAll.type = "button";
+      btnAll.id = "filterAllBtn";
+      btnAll.className = "filter-tab" + (overviewFilter === "all" ? " active" : "");
+      btnAll.textContent = "Все чаты (" + rooms.length + ")";
+      btnAll.addEventListener("click", () => {
+        overviewFilter = "all";
+        render();
+      });
+      filterBar.append(btnActive, btnAll);
+
+      head.append(h1, filterBar);
       root.appendChild(head);
 
       if (rooms.length === 0) {
@@ -1283,10 +1569,28 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         return;
       }
 
+      if (visibleRooms.length === 0) {
+        const emptyActive = document.createElement("div");
+        emptyActive.className = "empty-card";
+        const msgSpan = document.createElement("span");
+        msgSpan.textContent = "Активных ревью сейчас нет (завершённых: " + doneCount + "). ";
+        const showAllBtn = document.createElement("button");
+        showAllBtn.type = "button";
+        showAllBtn.className = "copy-btn";
+        showAllBtn.textContent = "Показать все чаты";
+        showAllBtn.addEventListener("click", () => {
+          overviewFilter = "all";
+          render();
+        });
+        emptyActive.append(msgSpan, showAllBtn);
+        root.appendChild(emptyActive);
+        return;
+      }
+
       const list = document.createElement("div");
       list.className = "room-list";
 
-      rooms.forEach((room) => {
+      visibleRooms.forEach((room) => {
         const info = describeBall(room);
         const sum = describeOverviewSummary(room);
 
@@ -1418,7 +1722,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
       const roles = document.createElement("div");
       roles.className = "room-header-roles";
-      roles.textContent = "Автор: " + room.developer_client + " · Ревьюер: " + (room.reviewer_client || "ждёт открытия ссылки");
+      makeRoleBadgesNodes(room).forEach((b) => roles.appendChild(b));
 
       const banner = document.createElement("div");
       banner.className = "banner-now " + info.tone;
@@ -1468,47 +1772,210 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         compHead.className = "composer-head";
         const compTitle = document.createElement("h2");
         compTitle.className = "composer-title";
-        compTitle.textContent = "Написать общее сообщение обеим моделям";
+        compTitle.textContent = "Написать сообщение в комнату";
         const compHint = document.createElement("span");
         compHint.className = "composer-hint";
         if (room.ball === "operator_dev") {
-          compHint.textContent = "Сохранится для обеих моделей. Чтобы снять паузу, также ответь в чате " + (room.developer_client || "Автора") + ".";
+          compHint.textContent = "Набери @ для выбора адресата · чтобы снять паузу, также ответь в чате " + (room.developer_client || "Автора");
         } else if (room.ball === "operator_rev") {
-          compHint.textContent = "Сохранится для обеих моделей. Чтобы снять паузу, также ответь в чате " + (room.reviewer_client || "Ревьюера") + ".";
+          compHint.textContent = "Набери @ для выбора адресата · чтобы снять паузу, также ответь в чате " + (room.reviewer_client || "Ревьюера");
         } else {
-          compHint.textContent = "Видно автору и ревьюеру в этой комнате · закрыть ревью без учёта сообщения нельзя";
+          compHint.textContent = "Набери @ для автоподстановки (@автор / @ревьюер / @all) · закрыть ревью без учёта сообщения нельзя";
         }
         compHead.append(compTitle, compHint);
+
+        const mentionOptions = getMentionOptions(room);
+        const quickRow = document.createElement("div");
+        quickRow.className = "mention-chips";
+
+        const inputWrap = document.createElement("div");
+        inputWrap.className = "composer-input-wrap";
 
         const ta = document.createElement("textarea");
         ta.id = "operatorMsgInput";
         ta.className = "composer-textarea";
-        ta.placeholder = "Поделиться мыслью, ограничением или уточнением сразу для обеих моделей... (⌘/Ctrl + Enter — отправить)";
+        ta.placeholder = "Поделиться мыслью или адресовать через @ конкретной модели... (⌘/Ctrl + Enter — отправить)";
         const curDraft = draftMessages.get(room.room_id) || "";
         ta.value = curDraft;
         const isSending = sendingMessageRooms.has(room.room_id);
         ta.disabled = isSending;
 
+        const menu = document.createElement("div");
+        menu.id = "mentionAutocompleteMenu";
+        menu.className = "mention-menu hidden";
+        inputWrap.append(ta, menu);
+
         const compFoot = document.createElement("div");
         compFoot.className = "composer-foot";
-        const compErr = document.createElement("span");
+        const leftFoot = document.createElement("div");
+        const targetTag = document.createElement("div");
+        targetTag.id = "composerTargetTag";
+        targetTag.className = "composer-target-tag";
+        const compErr = document.createElement("div");
         compErr.className = "composer-err";
         compErr.textContent = messageErrorByRoom.get(room.room_id) || "";
+        leftFoot.append(targetTag, compErr);
 
         const sendBtn = document.createElement("button");
         sendBtn.type = "submit";
         sendBtn.className = "composer-btn";
-        sendBtn.textContent = isSending ? "Отправка..." : "Отправить обоим";
-        sendBtn.disabled = isSending || !curDraft.trim();
+
+        function describeTargetFooter(targetRole) {
+          const devLabel = room.developer_client || "Автор";
+          const revLabel = room.reviewer_client || "Ревьюер";
+          if (targetRole === "author") {
+            return { tag: "Адресат: Автор (" + devLabel + ")", btn: "Отправить автору" };
+          }
+          if (targetRole === "reviewer") {
+            return { tag: "Адресат: Ревьюер (" + revLabel + ")", btn: "Отправить ревьюеру" };
+          }
+          return { tag: "Адресат: обе модели", btn: "Отправить обоим" };
+        }
+
+        function syncComposerTargetAndButton() {
+          const tRole = inferDraftTargetRole(room, ta.value);
+          const labels = describeTargetFooter(tRole);
+          targetTag.textContent = labels.tag;
+          sendBtn.textContent = isSending ? "Отправка..." : labels.btn;
+          sendBtn.disabled = sendingMessageRooms.has(room.room_id) || !ta.value.trim();
+        }
+
+        let currentMatches = [];
+        let currentTokenRange = null;
+
+        function applyMentionOption(opt) {
+          if (!opt) return;
+          const val = ta.value;
+          const insertText = "@" + opt.handle + " ";
+          if (currentTokenRange) {
+            const nextVal = val.slice(0, currentTokenRange.start) + insertText + val.slice(currentTokenRange.end);
+            const nextPos = currentTokenRange.start + insertText.length;
+            ta.value = nextVal;
+            draftMessages.set(room.room_id, nextVal);
+            ta.focus();
+            if (typeof ta.setSelectionRange === "function") {
+              try { ta.setSelectionRange(nextPos, nextPos); } catch (e) {}
+            }
+          } else {
+            const prefix = (val && !/\\s$/.test(val)) ? (val + " ") : val;
+            const nextVal = prefix + insertText;
+            ta.value = nextVal;
+            draftMessages.set(room.room_id, nextVal);
+            ta.focus();
+            if (typeof ta.setSelectionRange === "function") {
+              try { ta.setSelectionRange(nextVal.length, nextVal.length); } catch (e) {}
+            }
+          }
+          currentMatches = [];
+          currentTokenRange = null;
+          menu.replaceChildren();
+          menu.classList.add("hidden");
+          syncComposerTargetAndButton();
+        }
+
+        function refreshMentionMenu() {
+          const tok = findActiveMentionToken(ta.value, ta.selectionStart);
+          if (!tok || ta.disabled) {
+            currentMatches = [];
+            currentTokenRange = null;
+            menu.replaceChildren();
+            menu.classList.add("hidden");
+            return;
+          }
+          const matches = mentionOptions.filter((opt) => (
+            !tok.query ||
+            opt.handle.toLowerCase().startsWith(tok.query) ||
+            opt.search.includes(tok.query)
+          ));
+          if (matches.length === 0) {
+            currentMatches = [];
+            currentTokenRange = null;
+            menu.replaceChildren();
+            menu.classList.add("hidden");
+            return;
+          }
+          currentMatches = matches;
+          currentTokenRange = tok;
+          if (mentionMenuIndex >= matches.length) mentionMenuIndex = 0;
+
+          menu.replaceChildren();
+          matches.forEach((opt, idx) => {
+            const item = document.createElement("button");
+            item.type = "button";
+            item.className = "mention-option" + (idx === mentionMenuIndex ? " active" : "");
+            const leftSpan = document.createElement("span");
+            leftSpan.className = "mention-opt-handle mono";
+            leftSpan.textContent = opt.label;
+            const rightSpan = document.createElement("span");
+            rightSpan.className = "role-pill " + opt.pillClass;
+            rightSpan.textContent = opt.desc;
+            item.append(leftSpan, rightSpan);
+            item.addEventListener("mousedown", (ev) => {
+              ev.preventDefault();
+              applyMentionOption(opt);
+            });
+            item.addEventListener("click", (ev) => {
+              ev.preventDefault();
+              applyMentionOption(opt);
+            });
+            menu.appendChild(item);
+          });
+          menu.classList.remove("hidden");
+        }
+
+        mentionOptions.forEach((opt) => {
+          const chip = document.createElement("button");
+          chip.type = "button";
+          chip.className = "mention-chip-btn";
+          chip.textContent = opt.label + " (" + opt.desc.split(" · ")[0] + ")";
+          chip.addEventListener("click", () => {
+            currentTokenRange = null;
+            applyMentionOption(opt);
+          });
+          quickRow.appendChild(chip);
+        });
+
+        syncComposerTargetAndButton();
 
         ta.addEventListener("input", () => {
           draftMessages.set(room.room_id, ta.value);
-          sendBtn.disabled = sendingMessageRooms.has(room.room_id) || !ta.value.trim();
+          mentionMenuIndex = 0;
+          syncComposerTargetAndButton();
+          refreshMentionMenu();
         });
+        ta.addEventListener("click", () => refreshMentionMenu());
         ta.addEventListener("keydown", (ev) => {
           if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
             ev.preventDefault();
             submitOperatorMessage(room.room_id);
+            return;
+          }
+          if (currentMatches.length > 0) {
+            if (ev.key === "ArrowDown") {
+              ev.preventDefault();
+              mentionMenuIndex = (mentionMenuIndex + 1) % currentMatches.length;
+              refreshMentionMenu();
+              return;
+            }
+            if (ev.key === "ArrowUp") {
+              ev.preventDefault();
+              mentionMenuIndex = (mentionMenuIndex + currentMatches.length - 1) % currentMatches.length;
+              refreshMentionMenu();
+              return;
+            }
+            if (ev.key === "Tab" || ev.key === "Enter") {
+              ev.preventDefault();
+              applyMentionOption(currentMatches[mentionMenuIndex] || currentMatches[0]);
+              return;
+            }
+            if (ev.key === "Escape") {
+              ev.preventDefault();
+              currentMatches = [];
+              currentTokenRange = null;
+              menu.replaceChildren();
+              menu.classList.add("hidden");
+              return;
+            }
           }
         });
         comp.addEventListener("submit", (ev) => {
@@ -1516,8 +1983,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           submitOperatorMessage(room.room_id);
         });
 
-        compFoot.append(compErr, sendBtn);
-        comp.append(compHead, ta, compFoot);
+        compFoot.append(leftFoot, sendBtn);
+        comp.append(compHead, quickRow, inputWrap, compFoot);
+        comp._refreshMentionMenu = refreshMentionMenu;
         root.appendChild(comp);
       }
 
@@ -1559,6 +2027,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       entries.forEach((entry) => {
         if (entry.kind === "operator_msg") {
           const m = entry.msg;
+          const tRole = m.target_role || inferDraftTargetRole(room, m.text);
           const card = document.createElement("div");
           card.className = "turn-card turn-user-msg";
 
@@ -1568,10 +2037,20 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           const who = document.createElement("div");
           who.className = "turn-who";
           const authorSpan = document.createElement("span");
-          authorSpan.textContent = (m.author_name || "Оператор") + " → Обеим моделям";
           const pill = document.createElement("span");
-          pill.className = "role-pill role-user-msg";
-          pill.textContent = "Общее сообщение #" + m.id;
+          if (tRole === "author") {
+            authorSpan.textContent = (m.author_name || "Оператор") + " → Автору (" + (room.developer_client || "Автор") + ")";
+            pill.className = "role-pill role-dev";
+            pill.textContent = "Сообщение автору #" + m.id;
+          } else if (tRole === "reviewer") {
+            authorSpan.textContent = (m.author_name || "Оператор") + " → Ревьюеру (" + (room.reviewer_client || "Ревьюер") + ")";
+            pill.className = "role-pill role-rev";
+            pill.textContent = "Сообщение ревьюеру #" + m.id;
+          } else {
+            authorSpan.textContent = (m.author_name || "Оператор") + " → Обеим моделям";
+            pill.className = "role-pill role-user-msg";
+            pill.textContent = "Общее сообщение #" + m.id;
+          }
           who.append(authorSpan, pill);
 
           const time = document.createElement("span");
@@ -1667,6 +2146,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             nextInput.focus();
             if (typeof nextInput.setSelectionRange === "function" && selStart !== null && selEnd !== null) {
               try { nextInput.setSelectionRange(selStart, selEnd); } catch (e) {}
+            }
+            for (const ch of root.children) {
+              if (ch && typeof ch._refreshMentionMenu === "function") {
+                ch._refreshMentionMenu();
+              }
             }
           }
         }

@@ -99,7 +99,7 @@ LISTEN_PAYLOAD_KEYS = frozenset(
 )
 STATUS_PAYLOAD_KEYS = frozenset({"server", "token_file", "session", "room", "role"})
 MESSAGE_PAYLOAD_KEYS = frozenset(
-    {"server", "token_file", "room", "text", "author", "author_name", "request_id"}
+    {"server", "token_file", "room", "text", "author", "author_name", "to", "target_role", "request_id"}
 )
 
 
@@ -1104,6 +1104,7 @@ def cmd_message(args: argparse.Namespace) -> int:
     room_target = _pick_req_str(args.room, payload, ("room",), "--room")
     text = _pick_req_str(args.text, payload, ("text",), "--text")
     author_name = _pick_opt_str(args.author, payload, ("author", "author_name"), default="Оператор") or "Оператор"
+    target_role = _pick_opt_str(args.to, payload, ("to", "target_role"))
     explicit_req_id = _pick_opt_str(args.request_id, payload, ("request_id",))
 
     server_url, room_id = parse_room_target(room_target, explicit_server, cfg_dir)
@@ -1115,6 +1116,7 @@ def cmd_message(args: argparse.Namespace) -> int:
         "server": server_url,
         "room_id": room_id,
         "author_name": author_name,
+        "target_role": target_role or "",
         "text": text,
     }
     req_id, journal_path = acquire_durable_request_id(
@@ -1128,6 +1130,7 @@ def cmd_message(args: argparse.Namespace) -> int:
             room_id=room_id,
             text=text,
             author_name=author_name,
+            target_role=target_role,
             request_id=req_id,
         )
     except RemoteAPIError as exc:
@@ -1239,8 +1242,9 @@ def main(argv: list[str] | None = None) -> int:
     p_msg = sub.add_parser("message", parents=[common])
     p_msg.add_argument("--payload-file", default=None, help="JSON file with operator message arguments")
     p_msg.add_argument("--room", default=None, help="Room URL or room_id")
-    p_msg.add_argument("--text", default=None, help="Shared message text for both models")
+    p_msg.add_argument("--text", default=None, help="Shared message text for models")
     p_msg.add_argument("--author", default=None, help="Operator display name")
+    p_msg.add_argument("--to", choices=["both", "author", "reviewer"], default=None, help="Optional recipient role")
     p_msg.add_argument("--request-id", default=None)
 
     args = parser.parse_args(argv)
