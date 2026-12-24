@@ -1,13 +1,4 @@
-"""Cross-review coordination service and local launcher prototype."""
+"""Cross-review coordination server, SSE event stream, and CLI client."""
 
-__all__ = [
-    "adapters",
-    "cli",
-    "client",
-    "git_ops",
-    "launcher",
-    "server",
-    "store",
-    "ui",
-    "validation",
-]
+__all__ = ["__version__"]
+__version__ = "2.0.0"

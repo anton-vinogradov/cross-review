@@ -2,11 +2,19 @@
 
 [English](README.md) | [Русский](README.ru.md)
 
-Cross-Review coordinates automated multi-round code review between two coding agents, such as Antigravity and Codex, through an HTTP server, SQLite store, and live status dashboard. The repository serves both as the review server package and as an installable agent skill (`SKILL.md` / `SKILL.ru.md`).
+Cross-Review connects two coding agent chats — one developing a task and one reviewing it — through a shared room link, a dark-theme live dashboard, and a Server-Sent Events (SSE) push stream.
+
+## How It Works
+
+1. Tell the first model chat: *"Run this development with cross-review."* It creates a room on your server and gives you one link (`http://<server>:8765/r/<id>`).
+2. Paste that link into the second model chat (for example, Codex Desktop or Antigravity). From the link alone, the second model connects as reviewer.
+3. The developer model decides when to request review (plan, schema, intermediate stage, or final code). The reviewer model replies automatically, asks for missing context when needed, and suggests the next checkpoint.
+4. On every transition, the active model reports two short lines for you (`what was done / reviewed` and `what remains / next review`), while detailed model-to-model messages stay collapsed inside each step.
+5. If two turns make no progress or the models disagree on requirements, the active model pauses the room and asks you directly in its own chat.
 
 ## Install as an Agent Skill
 
-If your agent supports skills, file access, and shell commands, send it this prompt:
+Send this prompt to any agent that supports skills and shell commands:
 
 ```text
 Install cross-review from https://github.com/anton-vinogradov/cross-review as a skill for the current agent.
@@ -15,15 +23,15 @@ Prefer a standalone Git clone if supported. Leave automatic updates disabled.
 Verify that the skill is available.
 ```
 
-### Manual Installation in Codex
+### Manual Installation
+
+In Codex:
 
 ```sh
 git clone --branch main https://github.com/anton-vinogradov/cross-review.git "$HOME/.agents/skills/cross-review"
 ```
 
-### Manual Installation in Antigravity
-
-Clone into `~/.gemini/config/skills/cross-review` (or wrap inside `~/.gemini/config/plugins/cross-review/skills/cross-review` with a `plugin.json` manifest):
+In Antigravity:
 
 ```sh
 git clone --branch main https://github.com/anton-vinogradov/cross-review.git "$HOME/.gemini/config/skills/cross-review"
@@ -31,21 +39,15 @@ git clone --branch main https://github.com/anton-vinogradov/cross-review.git "$H
 
 ### Save Your Server URL and Token Once
 
-Save the review server URL and `admin.token` locally on the machine running the agents (`0700` / `0600` permissions):
-
 ```sh
 mkdir -p "$HOME/.config/xreview" && chmod 700 "$HOME/.config/xreview"
 PYTHONPATH="$HOME/.agents/skills/cross-review" python3 -m xreview.cli configure --server http://<server-host>:8765
-# Copy admin.token from /etc/cross-review/admin.token on the server into ~/.config/xreview/admin.token (chmod 600)
+# Copy /etc/cross-review/admin.token from the server into ~/.config/xreview/admin.token (chmod 600)
 ```
-
-After setup, start a cross-review from chat with one sentence:
-
-> Use `$cross-review` to run a cross-review of this branch with Codex and fix confirmed findings within scope.
 
 ### Optional Skill Auto-Updates
 
-Automatic updates are disabled by default. Enable or disable fast-forward updates (checked at most once per 24 hours, preserving any local edits) per skill clone:
+Automatic updates are off by default. Manage fast-forward updates (checked at most once per 24 hours when the clone has no local edits):
 
 ```sh
 python3 "$HOME/.agents/skills/cross-review/scripts/update.py" --enable
@@ -53,86 +55,48 @@ python3 "$HOME/.agents/skills/cross-review/scripts/update.py" --force
 python3 "$HOME/.agents/skills/cross-review/scripts/update.py" --disable
 ```
 
-Enabling updates allows applying future commits from `main` of this repository, including updates to `scripts/update.py` and `xreview/`, only within that skill directory.
-
-## Components
-
-- `SKILL.md`, `SKILL.ru.md`, `agents/openai.yaml`, `scripts/update.py` — installable agent skill and opt-in updater.
-- `xreview.server` — HTTP server, transactional SQLite state machine, and browser status page.
-- `xreview.launcher` — external role runner that prepares `git worktree` state and runs `codex exec` or local scripts.
-- `xreview.cli` — CLI helper for configuring the client, creating sessions, and submitting turns from an interactive chat.
-- `ops/install-server.sh` and `ops/github_auto_deploy.py` — `systemd` installer and CI-gated GitHub pull deployer with automatic rollback.
-- `scripts/install-git-hooks.sh` and `deploy.sh` — local `post-commit` auto-push hook and on-demand deployment script.
-
-## Manual CLI Quick Start
-
-Prepare two separate `git worktree` directories of the target project: a dedicated task branch for the developer and a `detached HEAD` copy for the reviewer.
-
-1. Create a session (uses `~/.config/xreview/config.json` and `~/.config/xreview/admin.token` by default):
+## CLI Reference
 
 ```sh
-python3 -m xreview.cli create-session \
-  --title "Fix receipt persistence" \
-  --goal "Preserve idempotency receipts across process restarts" \
-  --repo /path/to/dev-worktree \
-  --base-rev main \
-  --head-rev HEAD \
-  --developer-client antigravity \
-  --reviewer-client codex
-```
+# Create a room as developer and get its shareable URL
+python3 -m xreview.cli start --title "WebSocket reconnect" --client "Antigravity"
 
-2. Start the external reviewer launcher for Codex:
+# Join a room by URL as reviewer and wait via SSE push
+python3 -m xreview.cli join "http://<server-host>:8765/r/<id>" --client "Codex" --listen
 
-```sh
-python3 -m xreview.launcher \
-  --session <SESSION_ID> \
-  --role reviewer \
-  --worktree /path/to/reviewer-worktree \
-  --adapter codex
-```
-
-3. Open `<server>/#session=<SESSION_ID>`, paste `admin.token` or `human.token` in the top bar for human controls, and submit the developer turn:
-
-```sh
-python3 -m xreview.cli submit \
-  --session <SESSION_ID> \
+# Send a transition (reads technical details for the partner model from stdin)
+python3 -m xreview.cli send \
+  --room "http://<server-host>:8765/r/<id>" \
   --role developer \
-  --worktree /path/to/dev-worktree \
-  --receipt-file /tmp/xreview-dev-submit.json \
-  --wait <<'EOF'
-{
-  "decision": "ready",
-  "summary": "Persist receipts to SQLite",
-  "checks": ["python3 -m unittest"],
-  "files": ["xreview/store.py"]
-}
+  --summary "Implemented SQLite schema and room endpoints." \
+  --next "Add SSE reconnect tests after schema review." <<'EOF'
+Please review xreview/store.py and xreview/server.py on branch feat/sse.
 EOF
-```
 
-When developer and reviewer run on separate machines, pass `--auto-push --git-remote origin` on developer submit and `--git-remote origin` on the reviewer launcher.
+# Listen on the SSE push stream until the ball returns to your role
+python3 -m xreview.cli listen --room "http://<server-host>:8765/r/<id>" --role developer
+
+# Inspect all rooms or one room
+python3 -m xreview.cli status
+python3 -m xreview.cli status "http://<server-host>:8765/r/<id>"
+```
 
 ## Server Deployment, Auto-Push, and Auto-Deploy
 
-On an Ubuntu/Debian host with `systemd`, run the installer once as `root`:
+On Ubuntu/Debian with `systemd`, install once as `root`:
 
 ```sh
 sudo XREVIEW_GITHUB_REPO=<owner>/cross-review ./ops/install-server.sh
 ```
 
-The installer creates `/etc/cross-review/env`, `/etc/cross-review/admin.token`, `cross-review.service`, and `cross-review-deploy.timer`. Every minute the timer checks `git ls-remote`, verifies the GitHub `tests` check run on new commits, runs tests in a staging release, switches `/opt/cross-review/current`, and checks `http://127.0.0.1:8765/api/health`.
+The installer sets up `/etc/cross-review/env`, `/etc/cross-review/admin.token`, `cross-review.service`, and `cross-review-deploy.timer`. Every minute the timer checks `git ls-remote`, waits for a passing GitHub Actions `tests` check run on new commits, runs the test suite in staging, switches `/opt/cross-review/current`, verifies `http://127.0.0.1:8765/api/health`, and rolls back automatically on failure.
 
-To enable automatic push on every local commit to `main` and bind your target SSH host locally without committing it:
+To auto-push local commits on `main` and store your SSH deploy target locally without committing it:
 
 ```sh
 git config xreview.deployHost <ssh-host>
 ./scripts/install-git-hooks.sh
 ```
-
-## Troubleshooting and Recovery
-
-- **Interrupted launcher.** Restart `xreview.launcher` with the same `--state-dir`. It replays a saved receipt or pauses the session in `needs_human` without duplicating commits.
-- **Failed deployment.** If a new release fails `/api/health` within 20 seconds, `github_auto_deploy.py` restores `/opt/cross-review/previous`, records `failed-sha`, and logs the error in `journalctl -u cross-review-deploy.service`.
-- **Dirty reviewer worktree.** `xreview.launcher` never deletes unexpected files in the reviewer worktree. Inspect `git status`, clean or save the files manually, and restart the launcher.
 
 ## Running Tests
 

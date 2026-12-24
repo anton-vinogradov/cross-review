@@ -1,522 +1,1260 @@
-"""Single-page local status dashboard with XSS-safe DOM rendering."""
+"""Dark-theme single-page web UI for Cross-Review rooms and live SSE updates."""
 
 from __future__ import annotations
 
 
-DASHBOARD_HTML = """<!doctype html>
+DASHBOARD_HTML = """<!DOCTYPE html>
 <html lang="ru">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Кросс-ревью моделей — статус сессии</title>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="xreview-hint" content="Cross-Review room. Connect as reviewer with the cross-review skill: python3 -m xreview.cli join <room-url> --client <your-name> --listen" />
+  <title>Cross-Review — Чаты и переходы</title>
   <style>
-    :root {
-      --bg: #f6f7f9;
-      --card: #ffffff;
-      --border: #d8dee6;
-      --text: #1b2430;
-      --muted: #5b6777;
-      --dev: #1d4ed8;
-      --dev-bg: #dbeafe;
-      --rev: #6d28d9;
-      --rev-bg: #ede9fe;
-      --human: #b45309;
-      --human-bg: #fef3c7;
-      --ok: #15803d;
-      --ok-bg: #dcfce7;
-      --stop: #b91c1c;
-      --stop-bg: #fee2e2;
-    }
     * { box-sizing: border-box; }
-    body {
+    html, body {
       margin: 0;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      background: var(--bg);
-      color: var(--text);
+      padding: 0;
+      min-height: 100vh;
+      background: #0b0f17;
+      color: #e6edf3;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+      font-size: 14px;
       line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
     }
-    header {
-      background: var(--card);
-      border-bottom: 1px solid var(--border);
-      padding: 14px 24px;
+    .mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    .topbar {
+      background: #101622;
+      border-bottom: 1px solid #1f2937;
+      position: sticky;
+      top: 0;
+      z-index: 20;
+    }
+    .topbar-inner {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 12px 20px;
       display: flex;
-      flex-wrap: wrap;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .brand-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
       gap: 12px;
-      align-items: center;
-      justify-content: space-between;
-    }
-    h1 { font-size: 18px; margin: 0; }
-    main { max-width: 1140px; margin: 20px auto; padding: 0 20px 40px; }
-    .row { display: flex; gap: 14px; flex-wrap: wrap; align-items: center; }
-    .grid-2 {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
-      gap: 16px;
-      margin-top: 16px;
-    }
-    .card {
-      background: var(--card);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 16px;
-      margin-top: 16px;
-    }
-    .grid-2 .card { margin-top: 0; }
-    .banner {
-      border-radius: 10px;
-      padding: 18px 20px;
-      border: 2px solid var(--border);
-      display: flex;
       flex-wrap: wrap;
-      gap: 14px;
-      justify-content: space-between;
-      align-items: center;
     }
-    .banner.developer_turn { background: var(--dev-bg); border-color: var(--dev); }
-    .banner.reviewer_turn { background: var(--rev-bg); border-color: var(--rev); }
-    .banner.needs_human { background: var(--human-bg); border-color: var(--human); }
-    .banner.accepted { background: var(--ok-bg); border-color: var(--ok); }
-    .banner.stopped, .banner.stop_requested { background: var(--stop-bg); border-color: var(--stop); }
-    .turn-title { font-size: 22px; font-weight: 700; }
-    .badge {
-      display: inline-block;
-      padding: 3px 9px;
+    .brand-left {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .brand-btn {
+      background: none;
+      border: none;
+      color: #f0f6fc;
+      font-size: 15px;
+      font-weight: 700;
+      padding: 0;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .brand-tag {
+      font-size: 12px;
+      font-weight: 500;
+      color: #9ca3af;
+      background: #182132;
+      border: 1px solid #283548;
+      padding: 2px 9px;
+      border-radius: 999px;
+    }
+    .live-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      color: #7ee787;
+      background: #0f2419;
+      border: 1px solid #1f4d32;
+      padding: 3px 10px;
+      border-radius: 999px;
+    }
+    .live-pill.offline {
+      color: #f2cc60;
+      background: #271d0e;
+      border-color: #6b4c14;
+    }
+    .live-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #3fb950;
+    }
+    .live-pill.offline .live-dot {
+      background: #d29922;
+    }
+
+    .balls-strip {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .balls-label {
+      font-size: 12px;
+      color: #8b949e;
+      margin-right: 2px;
+    }
+    .ball-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 11px;
+      border-radius: 10px;
+      font-size: 12px;
+      cursor: pointer;
+      border: 1px solid #263244;
+      background: #151d2c;
+      color: #dbe4ef;
+      transition: border-color 0.15s, background 0.15s;
+    }
+    .ball-chip:hover {
+      border-color: #4b5d78;
+    }
+    .ball-chip.active-room {
+      box-shadow: 0 0 0 2px #58a6ff55;
+    }
+    .ball-chip-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      flex-shrink: 0;
+    }
+    .ball-chip-who {
+      font-weight: 600;
+    }
+    .ball-chip-sep {
+      color: #556277;
+    }
+    .ball-chip-task {
+      color: #9fb0c7;
+      max-width: 170px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .tone-rev { background: #1c1530; border-color: #5a369e; }
+    .tone-rev .ball-chip-dot { background: #bc8cff; }
+    .tone-rev .ball-chip-who { color: #e2c5ff; }
+
+    .tone-dev { background: #112138; border-color: #1f6feb; }
+    .tone-dev .ball-chip-dot { background: #58a6ff; }
+    .tone-dev .ball-chip-who { color: #cae8ff; }
+
+    .tone-op { background: #291c0d; border-color: #b87908; }
+    .tone-op .ball-chip-dot { background: #f2a93b; }
+    .tone-op .ball-chip-who { color: #fde2a3; }
+
+    .tone-done { background: #0f2419; border-color: #238636; }
+    .tone-done .ball-chip-dot { background: #3fb950; }
+    .tone-done .ball-chip-who { color: #aff5b4; }
+
+    .page {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 22px 20px 48px;
+    }
+
+    .section-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      margin-bottom: 14px;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .section-title {
+      font-size: 18px;
+      font-weight: 700;
+      color: #f0f6fc;
+      margin: 0;
+    }
+    .section-sub {
+      font-size: 12px;
+      color: #8b949e;
+    }
+
+    .empty-card, .auth-card {
+      background: #121824;
+      border: 1px solid #222d3f;
+      border-radius: 14px;
+      padding: 22px;
+      color: #9fb0c7;
+    }
+    .auth-card {
+      max-width: 500px;
+      margin: 32px auto;
+    }
+    .auth-title {
+      font-size: 16px;
+      font-weight: 650;
+      color: #f0f6fc;
+      margin: 0 0 6px 0;
+    }
+    .auth-form {
+      display: flex;
+      gap: 8px;
+      margin-top: 14px;
+    }
+    .auth-input {
+      flex: 1;
+      background: #0b0f17;
+      border: 1px solid #2d3b50;
+      border-radius: 8px;
+      padding: 8px 11px;
+      color: #e6edf3;
+      font-size: 13px;
+    }
+    .auth-btn {
+      background: #238636;
+      border: 1px solid #2ea043;
+      color: #ffffff;
+      font-weight: 600;
+      font-size: 13px;
+      border-radius: 8px;
+      padding: 8px 16px;
+      cursor: pointer;
+    }
+    .auth-err {
+      color: #ffa198;
+      font-size: 12px;
+      margin-top: 8px;
+    }
+
+    .room-list {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .room-card {
+      background: #121824;
+      border: 1px solid #222d3f;
+      border-radius: 14px;
+      padding: 16px 18px;
+      cursor: pointer;
+      transition: border-color 0.15s, background 0.15s;
+    }
+    .room-card:hover {
+      background: #151d2b;
+      border-color: #3a4b66;
+    }
+    .room-card.is-op {
+      border-color: #8a5b07;
+      background: #171514;
+    }
+    .room-top {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 14px;
+      flex-wrap: wrap;
+      margin-bottom: 11px;
+    }
+    .room-title {
+      font-size: 16px;
+      font-weight: 650;
+      color: #f0f6fc;
+      margin: 0 0 3px 0;
+    }
+    .room-meta {
+      font-size: 12px;
+      color: #8b949e;
+    }
+    .ball-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 12px;
       border-radius: 999px;
       font-size: 12px;
       font-weight: 600;
-      background: #e5e7eb;
-      color: #1f2937;
+      border: 1px solid transparent;
+      white-space: nowrap;
     }
-    .badge.running { background: var(--dev-bg); color: var(--dev); }
-    .badge.waiting { background: #e0f2fe; color: #0369a1; }
-    .badge.needs_human { background: var(--human-bg); color: var(--human); }
-    .badge.disconnected, .badge.failed, .badge.open { background: var(--stop-bg); color: var(--stop); }
-    .badge.resolved, .badge.passed, .badge.finished { background: var(--ok-bg); color: var(--ok); }
-    .badge.stop_requested { background: var(--stop-bg); color: var(--stop); }
-    .mono {
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 12.5px;
-      word-break: break-all;
+    .ball-badge-time {
+      font-weight: 400;
+      opacity: 0.85;
     }
-    .muted { color: var(--muted); font-size: 13px; }
-    h2 { font-size: 15px; margin: 0 0 10px; }
-    dl { display: grid; grid-template-columns: 155px 1fr; gap: 6px 10px; margin: 0; font-size: 13.5px; }
-    dt { color: var(--muted); }
-    dd { margin: 0; }
-    table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
-    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
-    th { color: var(--muted); font-weight: 600; }
-    input, select, textarea, button {
-      font: inherit;
-      font-size: 13.5px;
-      padding: 7px 10px;
-      border: 1px solid var(--border);
-      border-radius: 6px;
+
+    .summary-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      background: #0d121c;
+      border: 1px solid #1c2534;
+      border-radius: 10px;
+      padding: 11px 13px;
     }
-    textarea { width: 100%; min-height: 68px; resize: vertical; }
-    button {
-      cursor: pointer;
-      background: #1f2937;
-      color: #ffffff;
-      border-color: #1f2937;
+    .summary-grid.single {
+      grid-template-columns: 1fr;
+    }
+    .sum-item-label {
+      font-size: 12px;
       font-weight: 600;
+      color: #8b949e;
+      margin-bottom: 2px;
     }
-    button.secondary { background: #ffffff; color: var(--text); border-color: var(--border); }
-    button.danger { background: var(--stop); border-color: var(--stop); }
-    button.success { background: var(--ok); border-color: var(--ok); }
-    button:disabled { opacity: 0.45; cursor: not-allowed; }
-    .msg-item { border-left: 3px solid var(--border); padding: 8px 12px; margin-bottom: 10px; background: #fafbfc; }
-    .error-box { color: var(--stop); font-size: 13px; margin-top: 8px; }
+    .sum-item-text {
+      font-size: 13px;
+      color: #dce4ee;
+    }
+    .room-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-top: 10px;
+      font-size: 12px;
+      color: #7d899b;
+    }
+    .drill-link {
+      color: #79c0ff;
+      font-weight: 500;
+    }
+
+    .back-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 14px;
+      flex-wrap: wrap;
+    }
+    .back-btn {
+      background: #161e2d;
+      border: 1px solid #283548;
+      color: #c9d1d9;
+      padding: 6px 12px;
+      border-radius: 8px;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .back-btn:hover {
+      border-color: #465a78;
+    }
+    .link-box {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      background: #121824;
+      border: 1px solid #253143;
+      padding: 5px 8px 5px 12px;
+      border-radius: 9px;
+      font-size: 12px;
+      color: #9fb0c7;
+    }
+    .copy-btn {
+      background: #1d283a;
+      border: 1px solid #33445e;
+      color: #e6edf3;
+      padding: 4px 10px;
+      border-radius: 6px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+
+    .room-header-card {
+      background: #121824;
+      border: 1px solid #232f42;
+      border-radius: 14px;
+      padding: 16px 18px;
+      margin-bottom: 18px;
+    }
+    .room-header-title {
+      font-size: 19px;
+      font-weight: 700;
+      color: #f0f6fc;
+      margin: 0 0 4px 0;
+    }
+    .room-header-roles {
+      font-size: 12px;
+      color: #8b949e;
+      margin-bottom: 14px;
+    }
+    .banner-now {
+      border-radius: 11px;
+      padding: 12px 15px;
+      border: 1px solid transparent;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .banner-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .banner-title {
+      font-size: 14px;
+      font-weight: 650;
+    }
+    .banner-hint {
+      font-size: 12px;
+      opacity: 0.9;
+      margin-top: 2px;
+    }
+
+    .timeline {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .turn-card {
+      background: #121824;
+      border: 1px solid #222d3f;
+      border-radius: 13px;
+      padding: 14px 16px;
+    }
+    .turn-card.turn-dev {
+      border-left: 3px solid #388bfd;
+    }
+    .turn-card.turn-rev {
+      border-left: 3px solid #a371f7;
+    }
+    .turn-card.turn-op {
+      border-left: 3px solid #f2a93b;
+      background: #181512;
+      border-color: #6e4a0c;
+    }
+    .turn-card.turn-done {
+      border-left: 3px solid #3fb950;
+    }
+    .turn-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 10px;
+      flex-wrap: wrap;
+    }
+    .turn-who {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      font-weight: 650;
+    }
+    .role-pill {
+      font-size: 12px;
+      font-weight: 500;
+      padding: 2px 8px;
+      border-radius: 999px;
+    }
+    .role-dev {
+      background: #11243e;
+      color: #79c0ff;
+      border: 1px solid #1f477a;
+    }
+    .role-rev {
+      background: #211738;
+      color: #d2a8ff;
+      border: 1px solid #482f7a;
+    }
+    .role-op {
+      background: #2c1e0c;
+      color: #f8d284;
+      border: 1px solid #7c5410;
+    }
+    .role-done {
+      background: #0f291a;
+      color: #7ee787;
+      border: 1px solid #236638;
+    }
+    .turn-time {
+      font-size: 12px;
+      color: #7d899b;
+    }
+
+    details.raw-msg {
+      margin-top: 10px;
+      background: #0c1018;
+      border: 1px solid #1d2636;
+      border-radius: 9px;
+      padding: 8px 12px;
+    }
+    details.raw-msg summary {
+      font-size: 12px;
+      color: #8b949e;
+      cursor: pointer;
+      user-select: none;
+      font-weight: 500;
+    }
+    details.raw-msg[open] summary {
+      color: #c9d1d9;
+      margin-bottom: 8px;
+      padding-bottom: 6px;
+      border-bottom: 1px solid #1b2332;
+    }
+    .raw-body {
+      font-size: 12.5px;
+      color: #c9d1d9;
+      white-space: pre-wrap;
+      word-break: break-word;
+      line-height: 1.5;
+    }
+
+    @media (max-width: 680px) {
+      .summary-grid {
+        grid-template-columns: 1fr;
+      }
+    }
   </style>
 </head>
 <body>
-  <header>
-    <h1>Кросс-ревью моделей</h1>
-    <div class="row">
-      <label class="muted" for="sessionSelect">Сессия:</label>
-      <select id="sessionSelect"></select>
-      <input id="humanTokenInput" type="password" placeholder="Токен человека (для кнопок)" style="width:230px">
-      <button id="saveTokenBtn" class="secondary" type="button">Сохранить токен</button>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand-row">
+        <div class="brand-left">
+          <button type="button" class="brand-btn" id="homeBtn">
+            <span>Cross-Review</span>
+          </button>
+          <span class="brand-tag" id="topCountTag">загрузка...</span>
+        </div>
+        <span class="live-pill offline" id="ssePill">
+          <span class="live-dot"></span>
+          <span id="sseText">подключение...</span>
+        </span>
+      </div>
+      <div class="balls-strip" id="ballsStrip"></div>
     </div>
   </header>
-  <main>
-    <div id="emptyState" class="card" style="display:none">Активных сессий пока нет. Создайте сессию через CLI.</div>
-    <div id="sessionView" style="display:none">
-      <div id="turnBanner" class="banner">
-        <div>
-          <div id="bannerTitle" class="turn-title"></div>
-          <div id="bannerSub" class="muted"></div>
-        </div>
-        <div class="row">
-          <span id="pauseBadge" class="badge" style="display:none">ПАУЗА ВКЛЮЧЕНА</span>
-          <span id="roundBadge" class="badge"></span>
-          <span id="versionBadge" class="muted mono"></span>
-        </div>
-      </div>
 
-      <div class="grid-2">
-        <div class="card">
-          <h2>Разработчик</h2>
-          <div id="devCard"></div>
-        </div>
-        <div class="card">
-          <h2>Ревьюер</h2>
-          <div id="revCard"></div>
-        </div>
-      </div>
-
-      <div class="grid-2">
-        <div class="card">
-          <h2>Задача и версии Git</h2>
-          <dl id="gitInfo"></dl>
-        </div>
-        <div class="card">
-          <h2>Обязательные и выполненные проверки</h2>
-          <div id="checksInfo"></div>
-        </div>
-      </div>
-
-      <div class="card">
-        <h2>Замечания и их судьба</h2>
-        <div id="findingsContainer"></div>
-      </div>
-
-      <div class="card">
-        <h2>Управление человеком</h2>
-        <div class="row" style="margin-bottom:10px">
-          <button id="pauseBtn" class="secondary" type="button">Пауза</button>
-          <button id="acceptBtn" class="success" type="button">Принять переданный SHA</button>
-          <button id="stopBtn" class="danger" type="button">Стоп</button>
-        </div>
-        <div style="margin-top:10px">
-          <textarea id="humanNote" placeholder="Указание для следующего хода или причина решения"></textarea>
-          <div class="row" style="margin-top:8px">
-            <label class="muted" for="nextRoleSelect">Следующая роль:</label>
-            <select id="nextRoleSelect">
-              <option value="developer">Разработчик</option>
-              <option value="reviewer">Ревьюер</option>
-            </select>
-            <label class="muted" for="addRoundsInput">Добавить раундов:</label>
-            <input id="addRoundsInput" type="number" min="0" max="20" value="0" style="width:74px">
-            <button id="resolveBtn" type="button">Передать ход с указанием</button>
-          </div>
-        </div>
-        <div id="controlError" class="error-box"></div>
-      </div>
-
-      <div class="card">
-        <h2>История ходов</h2>
-        <div id="messagesContainer"></div>
-      </div>
-    </div>
-  </main>
+  <main class="page" id="appRoot"></main>
 
   <script>
-    const STATUS_LABELS = {
-      developer_turn: "Ход разработчика",
-      reviewer_turn: "Ход ревьюера",
-      needs_human: "Нужен человек",
-      accepted: "Принято",
-      stop_requested: "Остановка запрошена",
-      stopped: "Остановлено"
-    };
+    let rooms = [];
+    let activeRoomDetail = null;
+    let activeRoomMissing = false;
+    let needsLogin = false;
+    let eventSource = null;
+    const openDetailsKeys = new Set();
 
-    let currentSessionId = null;
-    let currentSession = null;
+    function currentRouteRoomId() {
+      const m = window.location.pathname.match(/^\\/r\\/([A-Za-z0-9._-]{2,64})\\/?$/);
+      return m ? m[1] : null;
+    }
 
-    function parseHashParams() {
-      if (!location.hash || location.hash.length < 2) return;
-      const params = new URLSearchParams(location.hash.slice(1));
-      const sid = params.get("session");
-      const tok = params.get("human_token");
-      if (sid) currentSessionId = sid;
-      if (tok) {
-        sessionStorage.setItem("xreview_human_token", tok);
-        history.replaceState(null, "", location.pathname + (sid ? "#session=" + encodeURIComponent(sid) : ""));
+    function navigateTo(roomId) {
+      const targetPath = roomId ? ("/r/" + encodeURIComponent(roomId)) : "/";
+      if (window.location.pathname !== targetPath) {
+        window.history.pushState(null, "", targetPath);
       }
-    }
-
-    function getHumanToken() {
-      return sessionStorage.getItem("xreview_human_token") || "";
-    }
-
-    function el(tag, className, text) {
-      const node = document.createElement(tag);
-      if (className) node.className = className;
-      if (text !== undefined && text !== null) node.textContent = String(text);
-      return node;
-    }
-
-    function makeReqId() {
-      return "ui-" + Date.now() + "-" + Math.random().toString(16).slice(2, 10);
-    }
-
-    function renderParticipant(container, p) {
-      container.replaceChildren();
-      const top = el("div", "row");
-      top.appendChild(el("strong", "", p.client));
-      top.appendChild(el("span", "badge " + p.process_state, p.label));
-      container.appendChild(top);
-
-      const meta = el("div", "muted", "");
-      meta.style.marginTop = "8px";
-      const parts = [];
-      if (p.last_signal_ago_sec !== null && p.last_signal_ago_sec !== undefined) {
-        parts.push("последний сигнал: " + p.last_signal_ago_sec + " с назад");
+      activeRoomMissing = false;
+      if (roomId) {
+        loadRoomDetail(roomId);
       } else {
-        parts.push("сигналов ещё не было");
-      }
-      if (p.turn_duration_sec !== null && p.turn_duration_sec !== undefined) {
-        parts.push("длительность хода: " + p.turn_duration_sec + " с");
-      }
-      meta.textContent = parts.join(" · ");
-      container.appendChild(meta);
-    }
-
-    function addDlRow(dl, label, value, isMono) {
-      dl.appendChild(el("dt", "", label));
-      dl.appendChild(el("dd", isMono ? "mono" : "", value || "—"));
-    }
-
-    function renderSession(s) {
-      currentSession = s;
-      document.getElementById("emptyState").style.display = "none";
-      document.getElementById("sessionView").style.display = "block";
-
-      const banner = document.getElementById("turnBanner");
-      banner.className = "banner " + s.display_status;
-      document.getElementById("bannerTitle").textContent =
-        (STATUS_LABELS[s.display_status] || s.display_status) + " — " + s.title;
-      document.getElementById("bannerSub").textContent =
-        s.status_reason ? ("Причина: " + s.status_reason) : ("Цель: " + s.goal);
-
-      const pauseBadge = document.getElementById("pauseBadge");
-      pauseBadge.style.display = s.paused ? "inline-block" : "none";
-      document.getElementById("roundBadge").textContent =
-        "Раунд " + s.round_number + " из " + s.max_rounds + " · ход #" + s.turn_number;
-      document.getElementById("versionBadge").textContent = "v" + s.state_version;
-
-      renderParticipant(document.getElementById("devCard"), s.participants.developer);
-      renderParticipant(document.getElementById("revCard"), s.participants.reviewer);
-
-      const gitDl = document.getElementById("gitInfo");
-      gitDl.replaceChildren();
-      addDlRow(gitDl, "Цель", s.goal, false);
-      addDlRow(gitDl, "Базовый SHA", s.base_sha, true);
-      addDlRow(gitDl, "Предыдущий SHA", s.previous_reviewed_sha, true);
-      addDlRow(gitDl, "Переданный SHA", s.submitted_head_sha, true);
-      addDlRow(gitDl, "Принятый SHA", s.accepted_sha, true);
-      if (s.human_note) addDlRow(gitDl, "Указание человека", s.human_note, false);
-
-      const checksDiv = document.getElementById("checksInfo");
-      checksDiv.replaceChildren();
-      const reqText = s.required_checks.length ? s.required_checks.join(", ") : "не заданы";
-      checksDiv.appendChild(el("div", "muted", "Обязательные проверки: " + reqText));
-      if (!s.version_checks.length) {
-        const empty = el("div", "muted", "Для текущей версии отчётов о проверках пока нет.");
-        empty.style.marginTop = "8px";
-        checksDiv.appendChild(empty);
-      } else {
-        const list = el("div", "");
-        list.style.marginTop = "8px";
-        for (const chk of s.version_checks) {
-          const item = el("div", "row");
-          item.style.marginBottom = "6px";
-          item.appendChild(el("span", "badge " + chk.status, chk.status));
-          item.appendChild(el("strong", "mono", chk.name));
-          item.appendChild(el("span", "muted", "(" + chk.actor + ") " + (chk.summary || "")));
-          list.appendChild(item);
-        }
-        checksDiv.appendChild(list);
-      }
-
-      const fDiv = document.getElementById("findingsContainer");
-      fDiv.replaceChildren();
-      if (!s.findings.length) {
-        fDiv.appendChild(el("div", "muted", "Замечаний пока нет."));
-      } else {
-        const tbl = el("table");
-        const thead = el("thead");
-        const hr = el("tr");
-        for (const h of ["ID", "Статус", "Место", "Суть и проверка", "Версии"]) {
-          hr.appendChild(el("th", "", h));
-        }
-        thead.appendChild(hr);
-        tbl.appendChild(thead);
-        const tbody = el("tbody");
-        for (const f of s.findings) {
-          const tr = el("tr");
-          tr.appendChild(el("td", "mono", f.id));
-          const stTd = el("td");
-          stTd.appendChild(el("span", "badge " + f.status, f.status === "open" ? "открыто" : "закрыто"));
-          tr.appendChild(stTd);
-          tr.appendChild(el("td", "mono", f.location));
-          const probTd = el("td");
-          probTd.appendChild(el("div", "", f.problem));
-          probTd.appendChild(el("div", "muted", "Проверка: " + f.verify));
-          tr.appendChild(probTd);
-          const verText = "открыто: r" + f.opened_round + " (" + f.opened_sha.slice(0, 8) + ")" +
-            (f.resolved_sha ? (" -> закрыто: r" + f.resolved_round + " (" + f.resolved_sha.slice(0, 8) + ")") : "");
-          tr.appendChild(el("td", "mono", verText));
-          tbody.appendChild(tr);
-        }
-        tbl.appendChild(tbody);
-        fDiv.appendChild(tbl);
-      }
-
-      const closed = s.status === "accepted" || s.status === "stopped";
-      const pauseBtn = document.getElementById("pauseBtn");
-      pauseBtn.disabled = closed;
-      pauseBtn.textContent = s.paused ? "Снять паузу" : "Пауза";
-
-      const acceptBtn = document.getElementById("acceptBtn");
-      acceptBtn.disabled = closed || !s.submitted_head_sha;
-      acceptBtn.textContent = s.submitted_head_sha
-        ? ("Принять " + s.submitted_head_sha.slice(0, 8))
-        : "Принять (нет коммита)";
-
-      document.getElementById("stopBtn").disabled = closed;
-      document.getElementById("resolveBtn").disabled = closed;
-      const revOption = document.querySelector("#nextRoleSelect option[value='reviewer']");
-      revOption.disabled = !s.submitted_head_sha;
-      if (!s.submitted_head_sha) {
-        document.getElementById("nextRoleSelect").value = "developer";
-      }
-
-      const mDiv = document.getElementById("messagesContainer");
-      mDiv.replaceChildren();
-      if (!s.messages.length) {
-        mDiv.appendChild(el("div", "muted", "Сообщений пока нет."));
-      } else {
-        for (const m of s.messages) {
-          const box = el("div", "msg-item");
-          const head = el("div", "row");
-          head.appendChild(el("strong", "", m.actor + " · " + m.decision));
-          head.appendChild(el("span", "muted", "раунд " + m.round_number + " · ход #" + m.turn_number));
-          if (m.head_sha) head.appendChild(el("span", "mono muted", m.head_sha.slice(0, 12)));
-          box.appendChild(head);
-          const body = el("div", "", m.summary);
-          body.style.marginTop = "4px";
-          box.appendChild(body);
-          if (m.checks && m.checks.length) {
-            box.appendChild(el("div", "muted", "Проверки: " + m.checks.join("; ")));
-          }
-          mDiv.appendChild(box);
-        }
+        activeRoomDetail = null;
+        render();
       }
     }
 
-    async function sendControl(payload) {
-      const errBox = document.getElementById("controlError");
-      errBox.textContent = "";
-      if (!currentSession) return;
-      const token = getHumanToken();
-      if (!token) {
-        errBox.textContent = "Введите и сохраните токен человека в верхней панели.";
-        return;
+    window.addEventListener("popstate", () => {
+      const rid = currentRouteRoomId();
+      activeRoomMissing = false;
+      if (rid) {
+        loadRoomDetail(rid);
+      } else {
+        activeRoomDetail = null;
+        render();
       }
-      const body = Object.assign({
-        request_id: makeReqId(),
-        expected_state_version: currentSession.state_version
-      }, payload);
-      const resp = await fetch("/api/sessions/" + encodeURIComponent(currentSession.session_id) + "/control", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Authorization": "Bearer " + token
-        },
-        body: JSON.stringify(body)
+    });
+
+    function formatClock(tsSec) {
+      if (!tsSec) return "";
+      const d = new Date(tsSec * 1000);
+      return d.toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+    }
+
+    function formatDuration(sinceSec) {
+      if (!sinceSec) return "00:00";
+      const diff = Math.max(0, Math.floor(Date.now() / 1000 - sinceSec));
+      const hrs = Math.floor(diff / 3600);
+      const mins = Math.floor((diff % 3600) / 60);
+      const secs = diff % 60;
+      const mm = String(mins).padStart(2, "0");
+      const ss = String(secs).padStart(2, "0");
+      return hrs > 0 ? (hrs + ":" + mm + ":" + ss) : (mm + ":" + ss);
+    }
+
+    function copyTextToClipboard(text, onDone) {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(onDone).catch(() => fallbackCopy(text, onDone));
+      } else {
+        fallbackCopy(text, onDone);
+      }
+    }
+
+    function fallbackCopy(text, onDone) {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      try { document.execCommand("copy"); } catch (e) {}
+      document.body.removeChild(ta);
+      onDone();
+    }
+
+    function describeBall(room) {
+      const dev = room.developer_client || "Разработчик";
+      const rev = room.reviewer_client || "Ревьюер";
+      if (room.ball === "reviewer") {
+        const who = room.reviewer_client ? ("Мяч у " + rev + " · ревью") : "Ждёт ревьюера по ссылке";
+        return {
+          tone: "tone-rev",
+          chip: who,
+          badge: room.reviewer_client ? ("Мяч у " + rev + " · делает ревью") : "Ждёт подключения ревьюера по ссылке",
+          hint: room.reviewer_client
+            ? (dev + " передал этап на проверку; сейчас ход за " + rev + ".")
+            : "Передай ссылку этой страницы во второй чат — он подключится ревьюером."
+        };
+      }
+      if (room.ball === "operator_dev") {
+        return {
+          tone: "tone-op",
+          chip: "Ждёт тебя в чате " + dev,
+          badge: "Ждёт тебя в чате " + dev,
+          hint: "Перекидывание мяча остановлено. Ответь в открытом чате " + dev + " — после этого модели продолжат сами."
+        };
+      }
+      if (room.ball === "operator_rev") {
+        return {
+          tone: "tone-op",
+          chip: "Ждёт тебя в чате " + rev,
+          badge: "Ждёт тебя в чате " + rev,
+          hint: "Перекидывание мяча остановлено. Ответь в открытом чате " + rev + " — после этого модели продолжат сами."
+        };
+      }
+      if (room.ball === "done") {
+        return {
+          tone: "tone-done",
+          chip: "Завершено",
+          badge: "Завершено · замечаний нет",
+          hint: "Ревью закрыто."
+        };
+      }
+      return {
+        tone: "tone-dev",
+        chip: "Мяч у " + dev + " · пишет код",
+        badge: "Мяч у " + dev + " · работает над задачей",
+        hint: dev + " готовит следующий этап для ревью."
+      };
+    }
+
+    function describeOverviewSummary(room) {
+      const t = room.latest_turn;
+      if (!t) {
+        return {
+          leftLabel: "Старт комнаты",
+          leftText: "Комната создана. Передай ссылку этого чата второй модели — когда разработчик отправит первый этап, ревью пойдёт автоматически.",
+          rightLabel: "",
+          rightText: ""
+        };
+      }
+      if (t.action === "ask_operator") {
+        return {
+          leftLabel: "Почему позвали оператора (" + t.client_name + ")",
+          leftText: t.summary_primary,
+          rightLabel: "Где ответить",
+          rightText: t.summary_next
+        };
+      }
+      if (t.actor === "developer") {
+        return {
+          leftLabel: "Что сделано (" + t.client_name + ")",
+          leftText: t.summary_primary,
+          rightLabel: "Что осталось",
+          rightText: t.summary_next
+        };
+      }
+      return {
+        leftLabel: "Что пересмотрено (" + t.client_name + ")",
+        leftText: t.summary_primary,
+        rightLabel: t.action === "done" ? "Итог ревью" : "Следующее ревью / что нужно",
+        rightText: t.summary_next
+      };
+    }
+
+    function describeTurnCard(room, t) {
+      const dev = room.developer_client || "Разработчик";
+      const rev = room.reviewer_client || "Ревьюер";
+      if (t.action === "ask_operator") {
+        return {
+          cardClass: "turn-op",
+          pillClass: "role-op",
+          arrow: t.client_name + " → Оператор (в чате " + t.client_name + ")",
+          badge: "Пауза без зацикливания · нужен ответ человека",
+          leftLabel: "Что сделано и в чём вопрос",
+          rightLabel: "Где ответить"
+        };
+      }
+      if (t.action === "done") {
+        return {
+          cardClass: "turn-done",
+          pillClass: "role-done",
+          arrow: t.client_name + " → Завершение",
+          badge: "Ревью закрыто",
+          leftLabel: t.actor === "reviewer" ? "Что пересмотрено" : "Что сделано",
+          rightLabel: "Итог"
+        };
+      }
+      if (t.actor === "developer") {
+        return {
+          cardClass: "turn-dev",
+          pillClass: "role-dev",
+          arrow: t.client_name + " → " + rev,
+          badge: "Разработчик запросил ревью",
+          leftLabel: "Что сделано",
+          rightLabel: "Что осталось"
+        };
+      }
+      return {
+        cardClass: "turn-rev",
+        pillClass: "role-rev",
+        arrow: t.client_name + " → " + dev,
+        badge: "Ревьюер вернул мяч разработчику",
+        leftLabel: "Что пересмотрено",
+        rightLabel: "Следующее ревью / что нужно"
+      };
+    }
+
+    function sortRooms(list) {
+      return list.slice().sort((a, b) => {
+        const aDone = a.ball === "done" ? 1 : 0;
+        const bDone = b.ball === "done" ? 1 : 0;
+        if (aDone !== bDone) return aDone - bDone;
+        return (b.updated_at || 0) - (a.updated_at || 0);
       });
-      const data = await resp.json();
-      if (!resp.ok) {
-        errBox.textContent = (data && data.error) ? (data.code + ": " + data.error) : ("HTTP " + resp.status);
-        await pollSessions();
-        return;
-      }
-      document.getElementById("humanNote").value = "";
-      document.getElementById("addRoundsInput").value = "0";
-      renderSession(data.session);
     }
 
-    async function pollSessions() {
+    function upsertRoomSummary(updated) {
+      const idx = rooms.findIndex((r) => r.room_id === updated.room_id);
+      if (idx >= 0) {
+        rooms[idx] = Object.assign({}, rooms[idx], updated);
+      } else {
+        rooms.push(updated);
+      }
+      rooms = sortRooms(rooms);
+    }
+
+    function makeSummaryGrid(leftLabel, leftText, rightLabel, rightText) {
+      const grid = document.createElement("div");
+      const single = !rightLabel;
+      grid.className = "summary-grid" + (single ? " single" : "");
+
+      const left = document.createElement("div");
+      const lLab = document.createElement("div");
+      lLab.className = "sum-item-label";
+      lLab.textContent = leftLabel;
+      const lTxt = document.createElement("div");
+      lTxt.className = "sum-item-text";
+      lTxt.textContent = leftText;
+      left.append(lLab, lTxt);
+      grid.appendChild(left);
+
+      if (!single) {
+        const right = document.createElement("div");
+        const rLab = document.createElement("div");
+        rLab.className = "sum-item-label";
+        rLab.textContent = rightLabel;
+        const rTxt = document.createElement("div");
+        rTxt.className = "sum-item-text";
+        rTxt.textContent = rightText;
+        right.append(rLab, rTxt);
+        grid.appendChild(right);
+      }
+      return grid;
+    }
+
+    function renderTopBar() {
+      const activeList = rooms.filter((r) => r.ball !== "done");
+      const doneCount = rooms.length - activeList.length;
+      const countTag = document.getElementById("topCountTag");
+      if (needsLogin) {
+        countTag.textContent = "требуется вход";
+      } else {
+        countTag.textContent = "активных: " + activeList.length + " · завершено: " + doneCount;
+      }
+
+      const strip = document.getElementById("ballsStrip");
+      strip.replaceChildren();
+      if (needsLogin || activeList.length === 0) {
+        return;
+      }
+
+      const label = document.createElement("span");
+      label.className = "balls-label";
+      label.textContent = "Мячи сейчас:";
+      strip.appendChild(label);
+
+      const routeId = currentRouteRoomId();
+      activeList.forEach((room) => {
+        const info = describeBall(room);
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = "ball-chip " + info.tone + (routeId === room.room_id ? " active-room" : "");
+        chip.addEventListener("click", () => navigateTo(room.room_id));
+
+        const dot = document.createElement("span");
+        dot.className = "ball-chip-dot";
+        const who = document.createElement("span");
+        who.className = "ball-chip-who";
+        who.textContent = info.chip;
+        const sep = document.createElement("span");
+        sep.className = "ball-chip-sep";
+        sep.textContent = "·";
+        const task = document.createElement("span");
+        task.className = "ball-chip-task";
+        task.textContent = room.title;
+
+        chip.append(dot, who, sep, task);
+        strip.appendChild(chip);
+      });
+    }
+
+    function renderLogin(root) {
+      const card = document.createElement("div");
+      card.className = "auth-card";
+      const h = document.createElement("h1");
+      h.className = "auth-title";
+      h.textContent = "Вход для просмотра чатов";
+      const p = document.createElement("div");
+      p.textContent = "Вставь admin.token один раз — браузер сохранит его в защищённой cookie.";
+
+      const form = document.createElement("form");
+      form.className = "auth-form";
+      const inp = document.createElement("input");
+      inp.type = "password";
+      inp.className = "auth-input";
+      inp.placeholder = "Токен сервера (admin.token)";
+      const btn = document.createElement("button");
+      btn.type = "submit";
+      btn.className = "auth-btn";
+      btn.textContent = "Открыть";
+      const err = document.createElement("div");
+      err.className = "auth-err";
+
+      form.addEventListener("submit", async (ev) => {
+        ev.preventDefault();
+        err.textContent = "";
+        const val = inp.value.trim();
+        if (!val) return;
+        const resp = await fetch("/api/auth", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ token: val })
+        });
+        if (!resp.ok) {
+          err.textContent = "Неверный токен.";
+          return;
+        }
+        needsLogin = false;
+        await boot();
+      });
+
+      form.append(inp, btn);
+      card.append(h, p, form, err);
+      root.appendChild(card);
+    }
+
+    function renderOverview(root) {
+      const head = document.createElement("div");
+      head.className = "section-head";
+      const h1 = document.createElement("h1");
+      h1.className = "section-title";
+      h1.textContent = "Все чаты кросс-ревью";
+      const sub = document.createElement("span");
+      sub.className = "section-sub";
+      sub.textContent = "Нажми на любой чат, чтобы открыть историю переходов";
+      head.append(h1, sub);
+      root.appendChild(head);
+
+      if (rooms.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "empty-card";
+        empty.textContent = "Чатов пока нет. Попроси модель в чате вести разработку через кросс-ревью — она создаст комнату и даст ссылку для второй модели.";
+        root.appendChild(empty);
+        return;
+      }
+
+      const list = document.createElement("div");
+      list.className = "room-list";
+
+      rooms.forEach((room) => {
+        const info = describeBall(room);
+        const sum = describeOverviewSummary(room);
+
+        const card = document.createElement("div");
+        card.className = "room-card" + (info.tone === "tone-op" ? " is-op" : "");
+        card.addEventListener("click", () => navigateTo(room.room_id));
+
+        const top = document.createElement("div");
+        top.className = "room-top";
+
+        const titleWrap = document.createElement("div");
+        const title = document.createElement("h2");
+        title.className = "room-title";
+        title.textContent = room.title;
+        const meta = document.createElement("div");
+        meta.className = "room-meta";
+        const revLabel = room.reviewer_client || "ждёт открытия ссылки";
+        meta.textContent = "Разработчик: " + room.developer_client + " · Ревьюер: " + revLabel;
+        titleWrap.append(title, meta);
+
+        const badge = document.createElement("div");
+        badge.className = "ball-badge " + info.tone;
+        const dot = document.createElement("span");
+        dot.className = "ball-chip-dot";
+        const bText = document.createElement("span");
+        bText.className = "ball-chip-who";
+        bText.textContent = info.badge;
+        const bTime = document.createElement("span");
+        bTime.className = "ball-badge-time mono ball-chip-who";
+        if (room.ball === "done") {
+          bTime.textContent = "(" + room.turn_count + " пер.)";
+        } else {
+          bTime.classList.add("js-elapsed");
+          bTime.dataset.since = String(room.ball_updated_at || room.updated_at || "");
+          bTime.textContent = "(" + formatDuration(room.ball_updated_at || room.updated_at) + ")";
+        }
+        badge.append(dot, bText, bTime);
+        top.append(titleWrap, badge);
+
+        const grid = makeSummaryGrid(sum.leftLabel, sum.leftText, sum.rightLabel, sum.rightText);
+
+        const foot = document.createElement("div");
+        foot.className = "room-foot";
+        const fLeft = document.createElement("span");
+        fLeft.textContent = "Обновлено в " + formatClock(room.updated_at) + " · переходов: " + room.turn_count;
+        const fRight = document.createElement("span");
+        fRight.className = "drill-link";
+        fRight.textContent = "Открыть переписку →";
+        foot.append(fLeft, fRight);
+
+        card.append(top, grid, foot);
+        list.appendChild(card);
+      });
+
+      root.appendChild(list);
+    }
+
+    function renderRoom(root, roomId) {
+      const backRow = document.createElement("div");
+      backRow.className = "back-row";
+
+      const backBtn = document.createElement("button");
+      backBtn.type = "button";
+      backBtn.className = "back-btn";
+      backBtn.textContent = "← Ко всем чатам";
+      backBtn.addEventListener("click", () => navigateTo(null));
+
+      const fullUrl = window.location.origin + "/r/" + roomId;
+      const linkBox = document.createElement("div");
+      linkBox.className = "link-box";
+      const urlSpan = document.createElement("span");
+      urlSpan.className = "mono";
+      urlSpan.textContent = fullUrl;
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "copy-btn";
+      copyBtn.textContent = "Копировать ссылку";
+      copyBtn.addEventListener("click", () => {
+        copyTextToClipboard(fullUrl, () => {
+          copyBtn.textContent = "Скопировано ✓";
+          setTimeout(() => { copyBtn.textContent = "Копировать ссылку"; }, 1400);
+        });
+      });
+      linkBox.append(urlSpan, copyBtn);
+      backRow.append(backBtn, linkBox);
+      root.appendChild(backRow);
+
+      if (activeRoomMissing) {
+        const missing = document.createElement("div");
+        missing.className = "empty-card";
+        missing.textContent = "Чат с кодом «" + roomId + "» не найден.";
+        root.appendChild(missing);
+        return;
+      }
+
+      const room = (activeRoomDetail && activeRoomDetail.room_id === roomId)
+        ? activeRoomDetail
+        : rooms.find((r) => r.room_id === roomId);
+
+      if (!room) {
+        const loading = document.createElement("div");
+        loading.className = "empty-card";
+        loading.textContent = "Загрузка переписки...";
+        root.appendChild(loading);
+        return;
+      }
+
+      const info = describeBall(room);
+      const headerCard = document.createElement("div");
+      headerCard.className = "room-header-card";
+
+      const h1 = document.createElement("h1");
+      h1.className = "room-header-title";
+      h1.textContent = room.title;
+
+      const roles = document.createElement("div");
+      roles.className = "room-header-roles";
+      roles.textContent = "Разработчик: " + room.developer_client + " · Ревьюер: " + (room.reviewer_client || "ждёт открытия ссылки");
+
+      const banner = document.createElement("div");
+      banner.className = "banner-now " + info.tone;
+
+      const bLeft = document.createElement("div");
+      bLeft.className = "banner-left";
+      const bDot = document.createElement("span");
+      bDot.className = "ball-chip-dot";
+      const bTexts = document.createElement("div");
+      const bTitle = document.createElement("div");
+      bTitle.className = "banner-title ball-chip-who";
+      bTitle.textContent = info.badge;
+      const bHint = document.createElement("div");
+      bHint.className = "banner-hint ball-chip-who";
+      bHint.textContent = info.hint;
+      bTexts.append(bTitle, bHint);
+      bLeft.append(bDot, bTexts);
+
+      const bRight = document.createElement("span");
+      bRight.className = "mono ball-chip-who";
+      bRight.style.fontSize = "12px";
+      if (room.ball === "done") {
+        bRight.textContent = "переходов: " + room.turn_count;
+      } else {
+        bRight.classList.add("js-elapsed");
+        bRight.dataset.bare = "1";
+        bRight.dataset.since = String(room.ball_updated_at || room.updated_at || "");
+        bRight.textContent = formatDuration(room.ball_updated_at || room.updated_at);
+      }
+
+      banner.append(bLeft, bRight);
+      headerCard.append(h1, roles, banner);
+      root.appendChild(headerCard);
+
+      const secHead = document.createElement("div");
+      secHead.className = "section-head";
+      const secTitle = document.createElement("h2");
+      secTitle.className = "section-title";
+      secTitle.style.fontSize = "15px";
+      secTitle.textContent = "Переходы мяча (верхнеуровневая сводка для тебя)";
+      const secSub = document.createElement("span");
+      secSub.className = "section-sub";
+      secSub.textContent = "Техническое сообщение для второй модели свёрнуто внутри каждого шага";
+      secHead.append(secTitle, secSub);
+      root.appendChild(secHead);
+
+      const turns = room.turns || [];
+      if (turns.length === 0) {
+        const waitCard = document.createElement("div");
+        waitCard.className = "empty-card";
+        waitCard.textContent = "Переходов пока не было. Передай ссылку выше во второй чат — здесь появятся короткие сводки каждого перехода.";
+        root.appendChild(waitCard);
+        return;
+      }
+
+      const timeline = document.createElement("div");
+      timeline.className = "timeline";
+
+      turns.forEach((t) => {
+        const meta = describeTurnCard(room, t);
+        const card = document.createElement("div");
+        card.className = "turn-card " + meta.cardClass;
+
+        const head = document.createElement("div");
+        head.className = "turn-head";
+
+        const who = document.createElement("div");
+        who.className = "turn-who";
+        const numSpan = document.createElement("span");
+        numSpan.textContent = "#" + t.seq + " · " + meta.arrow;
+        const pill = document.createElement("span");
+        pill.className = "role-pill " + meta.pillClass;
+        pill.textContent = meta.badge;
+        who.append(numSpan, pill);
+
+        const time = document.createElement("span");
+        time.className = "turn-time mono";
+        time.textContent = formatClock(t.created_at);
+
+        head.append(who, time);
+
+        const grid = makeSummaryGrid(
+          meta.leftLabel,
+          t.summary_primary,
+          meta.rightLabel,
+          t.summary_next
+        );
+        card.append(head, grid);
+
+        if (t.details) {
+          const detKey = room.room_id + ":" + t.seq;
+          const det = document.createElement("details");
+          det.className = "raw-msg";
+          if (openDetailsKeys.has(detKey)) det.open = true;
+          det.addEventListener("toggle", () => {
+            if (det.open) openDetailsKeys.add(detKey);
+            else openDetailsKeys.delete(detKey);
+          });
+          const sum = document.createElement("summary");
+          sum.textContent = "Техническое сообщение для модели";
+          const rawBody = document.createElement("div");
+          rawBody.className = "raw-body";
+          rawBody.textContent = t.details;
+          det.append(sum, rawBody);
+          card.appendChild(det);
+        }
+
+        timeline.appendChild(card);
+      });
+
+      root.appendChild(timeline);
+    }
+
+    function render() {
+      renderTopBar();
+      const root = document.getElementById("appRoot");
+      root.replaceChildren();
+      if (needsLogin) {
+        renderLogin(root);
+        return;
+      }
+      const routeId = currentRouteRoomId();
+      if (routeId) {
+        renderRoom(root, routeId);
+      } else {
+        renderOverview(root);
+      }
+    }
+
+    async function loadRoomDetail(roomId) {
       try {
-        const headers = {};
-        const tok = getHumanToken();
-        if (tok) headers["Authorization"] = "Bearer " + tok;
-        const resp = await fetch("/api/sessions", { headers });
-        const emptyBox = document.getElementById("emptyState");
+        const resp = await fetch("/api/rooms/" + encodeURIComponent(roomId));
         if (resp.status === 401) {
-          document.getElementById("sessionSelect").replaceChildren();
-          emptyBox.textContent = "Сервер требует токен доступа. Введите токен человека или администратора в верхней панели и нажмите «Сохранить токен».";
-          emptyBox.style.display = "block";
-          document.getElementById("sessionView").style.display = "none";
+          needsLogin = true;
+          render();
+          return;
+        }
+        if (resp.status === 404) {
+          activeRoomMissing = true;
+          render();
           return;
         }
         if (!resp.ok) return;
         const data = await resp.json();
-        const list = data.sessions || [];
-        const sel = document.getElementById("sessionSelect");
-        if (!list.length) {
-          sel.replaceChildren();
-          emptyBox.textContent = "Активных сессий пока нет. Создайте сессию через CLI.";
-          emptyBox.style.display = "block";
-          document.getElementById("sessionView").style.display = "none";
-          return;
-        }
-        if (!currentSessionId || !list.some(s => s.session_id === currentSessionId)) {
-          currentSessionId = list[0].session_id;
-        }
-        sel.replaceChildren();
-        for (const s of list) {
-          const opt = el("option", "", s.session_id + " — " + s.title);
-          opt.value = s.session_id;
-          if (s.session_id === currentSessionId) opt.selected = true;
-          sel.appendChild(opt);
-        }
-        const active = list.find(s => s.session_id === currentSessionId) || list[0];
-        renderSession(active);
-      } catch (e) {
-        // Ignore transient local polling errors.
+        activeRoomDetail = data.room;
+        upsertRoomSummary(data.room);
+        render();
+      } catch (e) {}
+    }
+
+    function setSseIndicator(online) {
+      const pill = document.getElementById("ssePill");
+      const txt = document.getElementById("sseText");
+      if (online) {
+        pill.classList.remove("offline");
+        txt.textContent = "SSE push подключён";
+      } else {
+        pill.classList.add("offline");
+        txt.textContent = "переподключение...";
       }
     }
 
-    parseHashParams();
-    document.getElementById("humanTokenInput").value = getHumanToken();
-    document.getElementById("saveTokenBtn").addEventListener("click", () => {
-      sessionStorage.setItem("xreview_human_token", document.getElementById("humanTokenInput").value.trim());
-      document.getElementById("controlError").textContent = "";
-      pollSessions();
-    });
-    document.getElementById("sessionSelect").addEventListener("change", (ev) => {
-      currentSessionId = ev.target.value;
-      pollSessions();
-    });
-    document.getElementById("pauseBtn").addEventListener("click", () => {
-      if (!currentSession) return;
-      sendControl({ action: currentSession.paused ? "unpause" : "pause" });
-    });
-    document.getElementById("acceptBtn").addEventListener("click", () => {
-      if (!currentSession || !currentSession.submitted_head_sha) return;
-      sendControl({
-        action: "accept",
-        expected_head_sha: currentSession.submitted_head_sha,
-        note: document.getElementById("humanNote").value
-      });
-    });
-    document.getElementById("stopBtn").addEventListener("click", () => {
-      sendControl({ action: "stop", note: document.getElementById("humanNote").value });
-    });
-    document.getElementById("resolveBtn").addEventListener("click", () => {
-      sendControl({
-        action: "resolve",
-        next_role: document.getElementById("nextRoleSelect").value,
-        add_rounds: parseInt(document.getElementById("addRoundsInput").value || "0", 10),
-        note: document.getElementById("humanNote").value
-      });
-    });
+    function connectEventStream() {
+      if (eventSource) {
+        eventSource.close();
+        eventSource = null;
+      }
+      const es = new EventSource("/api/events");
+      eventSource = es;
 
-    pollSessions();
-    setInterval(pollSessions, 2000);
+      es.onopen = () => setSseIndicator(true);
+      es.onerror = () => setSseIndicator(false);
+
+      es.addEventListener("snapshot", (ev) => {
+        setSseIndicator(true);
+        try {
+          const payload = JSON.parse(ev.data);
+          rooms = sortRooms(payload.rooms || []);
+          render();
+          const rid = currentRouteRoomId();
+          if (rid) loadRoomDetail(rid);
+        } catch (e) {}
+      });
+
+      es.addEventListener("room_update", (ev) => {
+        setSseIndicator(true);
+        try {
+          const payload = JSON.parse(ev.data);
+          if (payload.room) {
+            upsertRoomSummary(payload.room);
+            const rid = currentRouteRoomId();
+            if (rid && rid === payload.room.room_id) {
+              loadRoomDetail(rid);
+              return;
+            }
+            render();
+          }
+        } catch (e) {}
+      });
+    }
+
+    async function boot() {
+      try {
+        const authResp = await fetch("/api/auth");
+        if (authResp.ok) {
+          const authData = await authResp.json();
+          if (authData.require_read_auth && !authData.authenticated) {
+            needsLogin = true;
+            setSseIndicator(false);
+            document.getElementById("sseText").textContent = "ожидает входа";
+            render();
+            return;
+          }
+        }
+      } catch (e) {}
+
+      needsLogin = false;
+      connectEventStream();
+      const rid = currentRouteRoomId();
+      if (rid) loadRoomDetail(rid);
+      else render();
+    }
+
+    setInterval(() => {
+      document.querySelectorAll(".js-elapsed").forEach((el) => {
+        const since = parseFloat(el.dataset.since || "0");
+        if (!since) return;
+        const formatted = formatDuration(since);
+        el.textContent = el.dataset.bare === "1" ? formatted : ("(" + formatted + ")");
+      });
+    }, 1000);
+
+    document.getElementById("homeBtn").addEventListener("click", () => navigateTo(null));
+    boot();
   </script>
 </body>
 </html>

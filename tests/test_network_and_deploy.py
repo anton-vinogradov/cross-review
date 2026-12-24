@@ -1,20 +1,18 @@
-"""Tests for network read-auth, same-Host Origin, Git remote sync, and GitHub auto-deploy."""
+"""Tests for read-auth, HttpOnly SSE auth cookie, room link content negotiation, and GitHub auto-deploy."""
 
 from __future__ import annotations
 
+from http.cookies import SimpleCookie
+import json
 from pathlib import Path
 import tempfile
-import threading
 from typing import Any
 import unittest
 
 from ops.github_auto_deploy import DeployError, run_deploy_cycle
-from tests.helpers import SwappableServerHarness, commit_files, create_git_worktrees, run_git
-from xreview.adapters import AdapterInvocation, CallableAdapter
+from tests.helpers import SwappableServerHarness, commit_files, run_git
 from xreview.client import RemoteAPIError, ReviewClient, socketpair_http_transport
-from xreview.git_ops import git_rev_parse
-from xreview.launcher import RoleLauncher
-from xreview.server import ReviewHTTPApp
+from xreview.server import HttpResponse, ReviewHTTPApp, SseStreamResponse
 from xreview.store import ReviewStore
 
 
@@ -24,182 +22,125 @@ class NetworkAndDeployTest(unittest.TestCase):
             store = ReviewStore(Path(tmp_str) / "xreview.db", admin_token="adm-tok")
             app = ReviewHTTPApp(store, require_read_auth=True, version="commit-abc123")
             client = ReviewClient(transport=socketpair_http_transport(lambda: app))
-            health = client._request("GET", "/api/health")
+            health = client.health()
             self.assertEqual(health, {"status": "ok", "version": "commit-abc123"})
 
-    def test_require_read_auth_blocks_anonymous_and_scopes_session_token_listing(self) -> None:
+    def test_require_read_auth_blocks_anonymous_and_accepts_httponly_cookie_for_api_and_sse(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
-            tmp = Path(tmp_str)
-            git_fx = create_git_worktrees(tmp, {"a.py": "A = 1\n"})
-            store = ReviewStore(tmp / "xreview.db", admin_token="adm-tok")
-            app = ReviewHTTPApp(store, require_read_auth=True)
-            transport = socketpair_http_transport(lambda: app)
-
-            anon_client = ReviewClient(transport=transport)
-            with self.assertRaises(RemoteAPIError) as anon_err:
-                anon_client._request("GET", "/api/sessions")
-            self.assertEqual(anon_err.exception.status, 401)
-
-            admin_client = ReviewClient(token="adm-tok", transport=transport)
-            s1 = admin_client.create_session(
-                {
-                    "session_id": "s-one",
-                    "title": "First",
-                    "goal": "G1",
-                    "repo_path": str(git_fx.origin_repo),
-                    "base_sha": git_fx.base_sha,
-                    "initial_head_sha": git_fx.base_sha,
-                }
+            harness = SwappableServerHarness(
+                Path(tmp_str) / "xreview.db",
+                admin_token="adm-tok",
+                require_read_auth=True,
             )
-            admin_client.create_session(
-                {
-                    "session_id": "s-two",
-                    "title": "Second",
-                    "goal": "G2",
-                    "repo_path": str(git_fx.origin_repo),
-                    "base_sha": git_fx.base_sha,
-                    "initial_head_sha": git_fx.base_sha,
-                }
-            )
+            try:
+                anon = harness.client()
+                with self.assertRaises(RemoteAPIError) as err:
+                    anon.list_rooms()
+                self.assertEqual(err.exception.status, 401)
 
-            all_listed = admin_client._request("GET", "/api/sessions")["sessions"]
-            self.assertEqual(len(all_listed), 2)
+                bad_origin = harness.app.dispatch(
+                    "POST",
+                    "/api/auth",
+                    headers={
+                        "Host": "192.0.2.10:8765",
+                        "Origin": "http://198.51.100.99:8765",
+                        "Content-Type": "application/json",
+                    },
+                    body=b'{"token":"adm-tok"}',
+                )
+                assert isinstance(bad_origin, HttpResponse)
+                self.assertEqual(bad_origin.status, 401)
 
-            s1_human = ReviewClient(token=s1["tokens"]["human"], transport=transport)
-            scoped = s1_human._request("GET", "/api/sessions")["sessions"]
-            self.assertEqual([item["session_id"] for item in scoped], ["s-one"])
+                ok_login = harness.app.dispatch(
+                    "POST",
+                    "/api/auth",
+                    headers={
+                        "Host": "192.0.2.10:8765",
+                        "Origin": "http://192.0.2.10:8765",
+                        "Content-Type": "application/json",
+                    },
+                    body=b'{"token":"adm-tok"}',
+                )
+                assert isinstance(ok_login, HttpResponse)
+                self.assertEqual(ok_login.status, 200)
+                set_cookie = ok_login.headers["Set-Cookie"]
+                self.assertIn("HttpOnly", set_cookie)
+                self.assertIn("SameSite=Strict", set_cookie)
 
-    def test_same_host_non_loopback_origin_is_allowed_while_foreign_origin_is_rejected(self) -> None:
+                jar = SimpleCookie()
+                jar.load(set_cookie)
+                cookie_val = jar["xreview_auth"].value
+                self.assertNotEqual(cookie_val, "adm-tok")
+                cookie_header = f"xreview_auth={cookie_val}"
+
+                # Browser read-only cookie must never authorize write endpoints.
+                write_with_cookie = harness.app.dispatch(
+                    "POST",
+                    "/api/rooms",
+                    headers={
+                        "Cookie": cookie_header,
+                        "Content-Type": "application/json",
+                    },
+                    body=b'{"title":"Should fail","developer_client":"Browser"}',
+                )
+                assert isinstance(write_with_cookie, HttpResponse)
+                self.assertEqual(write_with_cookie.status, 401)
+
+                harness.client("adm-tok").create_room(
+                    title="Protected room",
+                    developer_client="Antigravity",
+                    room_id="prot-1",
+                )
+
+                rooms_resp = harness.app.dispatch(
+                    "GET",
+                    "/api/rooms",
+                    headers={"Cookie": cookie_header},
+                )
+                assert isinstance(rooms_resp, HttpResponse)
+                self.assertEqual(rooms_resp.status, 200)
+                self.assertEqual(len(json.loads(rooms_resp.body)["rooms"]), 1)
+
+                sse_resp = harness.app.dispatch(
+                    "GET",
+                    "/api/events?max_events=1",
+                    headers={"Cookie": cookie_header},
+                )
+                self.assertIsInstance(sse_resp, SseStreamResponse)
+                assert isinstance(sse_resp, SseStreamResponse)
+                joined_bytes = b"".join(sse_resp.chunks).decode("utf-8")
+                self.assertIn("event: snapshot", joined_bytes)
+                self.assertIn("prot-1", joined_bytes)
+            finally:
+                harness.close()
+
+    def test_room_link_serves_dark_html_to_browser_and_json_when_accept_is_json(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
-            tmp = Path(tmp_str)
-            git_fx = create_git_worktrees(tmp, {"a.py": "A = 1\n"})
-            harness = SwappableServerHarness(tmp / "xreview.db")
-            created = harness.client(harness.admin_token).create_session(
-                {
-                    "session_id": "s-lan-origin",
-                    "title": "LAN Origin check",
-                    "goal": "Allow browser Origin matching Host header",
-                    "repo_path": str(git_fx.origin_repo),
-                    "base_sha": git_fx.base_sha,
-                    "initial_head_sha": git_fx.base_sha,
-                }
-            )
-            human_tok = created["tokens"]["human"]
-            v0 = created["session"]["state_version"]
-
-            resp_ok = harness.app.dispatch(
-                "POST",
-                "/api/sessions/s-lan-origin/control",
-                headers={
-                    "Host": "192.0.2.10:8765",
-                    "Origin": "http://192.0.2.10:8765",
-                    "Content-Type": "application/json",
-                    "Authorization": f"Bearer {human_tok}",
-                },
-                body=f'{{"request_id":"r1","action":"pause","expected_state_version":{v0}}}'.encode(),
-            )
-            self.assertEqual(resp_ok.status, 200)
-
-            resp_bad = harness.app.dispatch(
-                "POST",
-                "/api/sessions/s-lan-origin/control",
-                headers={
-                    "Host": "192.0.2.10:8765",
-                    "Origin": "http://198.51.100.99:8765",
-                    "Content-Type": "application/json",
-                    "Authorization": f"Bearer {human_tok}",
-                },
-                body=f'{{"request_id":"r2","action":"unpause","expected_state_version":{v0 + 1}}}'.encode(),
-            )
-            self.assertEqual(resp_bad.status, 401)
-
-    def test_auto_push_and_git_remote_fetch_transfer_commit_between_separate_clones(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp_str:
-            tmp = Path(tmp_str)
-            bare_remote = tmp / "remote.git"
-            bare_remote.mkdir()
-            run_git(bare_remote, "init", "--bare", "-b", "main")
-
-            seed = tmp / "seed"
-            seed.mkdir()
-            run_git(seed, "init", "-b", "main")
-            run_git(seed, "config", "user.name", "Seed")
-            run_git(seed, "config", "user.email", "seed@example.local")
-            (seed / "lib.py").write_text("V = 1\n", encoding="utf-8")
-            run_git(seed, "add", "lib.py")
-            run_git(seed, "commit", "-m", "base")
-            base_sha = git_rev_parse(seed, "HEAD")
-            run_git(seed, "remote", "add", "origin", str(bare_remote))
-            run_git(seed, "push", "origin", "main")
-
-            # Machine A clone (developer) and Machine B clone (reviewer) share only bare_remote.
-            dev_clone = tmp / "machine-a-dev"
-            rev_clone = tmp / "machine-b-rev"
-            run_git(tmp, "clone", str(bare_remote), str(dev_clone))
-            run_git(dev_clone, "config", "user.name", "Dev")
-            run_git(dev_clone, "config", "user.email", "dev@example.local")
-            run_git(dev_clone, "checkout", "-b", "feat/remote-sync")
-
-            run_git(tmp, "clone", str(bare_remote), str(rev_clone))
-            run_git(rev_clone, "switch", "--detach", base_sha)
-
-            harness = SwappableServerHarness(tmp / "xreview.db")
-            created = harness.client(harness.admin_token).create_session(
-                {
-                    "session_id": "s-remote-sync",
-                    "title": "Cross-machine Git sync",
-                    "goal": "Reviewer fetches developer auto-pushed commit",
-                    "repo_path": "remote.git",
-                    "base_sha": base_sha,
-                    "initial_head_sha": base_sha,
-                }
-            )
-            tokens = created["tokens"]
-
-            def _dev_fn(inv: AdapterInvocation, cancel: threading.Event) -> dict[str, Any]:
-                (inv.worktree / "lib.py").write_text("V = 2\n", encoding="utf-8")
-                return {
-                    "decision": "ready",
-                    "summary": "Updated V = 2",
-                    "checks": [],
-                    "files": ["lib.py"],
-                }
-
-            def _rev_fn(inv: AdapterInvocation, cancel: threading.Event) -> dict[str, Any]:
-                self.assertEqual((inv.worktree / "lib.py").read_text(encoding="utf-8"), "V = 2\n")
-                return {
-                    "decision": "accept",
-                    "summary": "Fetched and verified V = 2",
-                    "checks": ["diff verified"],
-                    "findings": [],
-                }
-
-            dev_launcher = RoleLauncher(
-                client=harness.client(tokens["developer"]),
-                session_id="s-remote-sync",
-                role="developer",
-                worktree=dev_clone,
-                state_dir=tmp / "state-dev",
-                adapter=CallableAdapter(_dev_fn),
-                auto_commit=True,
-                auto_push=True,
-                git_remote="origin",
-            )
-            rev_launcher = RoleLauncher(
-                client=harness.client(tokens["reviewer"]),
-                session_id="s-remote-sync",
-                role="reviewer",
-                worktree=rev_clone,
-                state_dir=tmp / "state-rev",
-                adapter=CallableAdapter(_rev_fn),
-                git_remote="origin",
+            harness = SwappableServerHarness(Path(tmp_str) / "xreview.db")
+            harness.client(harness.admin_token).create_room(
+                title="Link negotiation",
+                developer_client="Antigravity",
+                room_id="lnk-1",
             )
 
-            s_dev = dev_launcher.step(wait_if_idle=False)
-            self.assertEqual(s_dev.session_status, "reviewer_turn")
-            s_rev = rev_launcher.step(wait_if_idle=False)
-            self.assertTrue(s_rev.done)
-            self.assertEqual(s_rev.session_status, "accepted")
+            html_resp = harness.app.dispatch(
+                "GET",
+                "/r/lnk-1",
+                headers={"Accept": "text/html,application/xhtml+xml"},
+            )
+            assert isinstance(html_resp, HttpResponse)
+            self.assertEqual(html_resp.status, 200)
+            self.assertIn("text/html", html_resp.headers["Content-Type"])
+            self.assertIn(b"xreview-hint", html_resp.body)
+
+            json_resp = harness.app.dispatch(
+                "GET",
+                "/r/lnk-1",
+                headers={"Accept": "application/json"},
+            )
+            assert isinstance(json_resp, HttpResponse)
+            self.assertEqual(json_resp.status, 200)
+            self.assertEqual(json.loads(json_resp.body)["room"]["room_id"], "lnk-1")
 
     def test_github_auto_deploy_waits_for_green_ci_before_activating_release(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:

@@ -1,26 +1,30 @@
-"""HTTP routing and local 127.0.0.1 server for the cross-review service."""
+"""HTTP server, REST endpoints, and Server-Sent Events (SSE) push stream for Cross-Review."""
 
 from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
 import os
 from pathlib import Path
 import re
-from typing import Any, Mapping
+import signal
+import threading
+from typing import Any, Iterator, Mapping
 from urllib.parse import parse_qs, urlparse
 
-from .store import AuthError, ConflictError, NotFoundError, ReviewStore
+from .store import AuthError, ConflictError, NotFoundError, ReviewStore, ValidationError
 from .ui import DASHBOARD_HTML
-from .validation import ProtocolValidationError
 
 LOGGER = logging.getLogger("xreview.server")
 
-SESSION_ROUTE_RE = re.compile(r"^/api/sessions/([A-Za-z0-9._:-]+)(?:/([a-z-]+))?$")
-MAX_BODY_BYTES = 1_048_576
+ROOM_API_RE = re.compile(r"^/api/rooms/([A-Za-z0-9._-]{2,64})(?:/([a-z-]+))?$")
+ROOM_PAGE_RE = re.compile(r"^/r/([A-Za-z0-9._-]{2,64})/?$")
+MAX_BODY_BYTES = 262_144
+AUTH_COOKIE_NAME = "xreview_auth"
 
 
 @dataclass(frozen=True)
@@ -30,26 +34,26 @@ class HttpResponse:
     body: bytes
 
 
-def _json_response(status: int, payload: dict[str, Any]) -> HttpResponse:
+@dataclass(frozen=True)
+class SseStreamResponse:
+    headers: dict[str, str]
+    chunks: Iterator[bytes]
+
+
+def _json_response(
+    status: int,
+    payload: dict[str, Any],
+    extra_headers: Mapping[str, str] | None = None,
+) -> HttpResponse:
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    return HttpResponse(
-        status=status,
-        headers={
-            "Content-Type": "application/json; charset=utf-8",
-            "Cache-Control": "no-store",
-            "X-Content-Type-Options": "nosniff",
-        },
-        body=body,
-    )
-
-
-def _extract_bearer_token(headers: Mapping[str, str]) -> str | None:
-    for key, value in headers.items():
-        if key.lower() == "authorization":
-            parts = value.strip().split(" ", 1)
-            if len(parts) == 2 and parts[0].lower() == "bearer":
-                return parts[1].strip()
-    return None
+    headers = {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+    }
+    if extra_headers:
+        headers.update(extra_headers)
+    return HttpResponse(status=status, headers=headers, body=body)
 
 
 def _get_header(headers: Mapping[str, str], target: str) -> str | None:
@@ -57,6 +61,32 @@ def _get_header(headers: Mapping[str, str], target: str) -> str | None:
     for key, value in headers.items():
         if key.lower() == target_low:
             return value
+    return None
+
+
+def _extract_bearer_token(headers: Mapping[str, str]) -> str | None:
+    auth_val = _get_header(headers, "Authorization")
+    if auth_val:
+        parts = auth_val.strip().split(" ", 1)
+        if len(parts) == 2 and parts[0].lower() == "bearer" and parts[1].strip():
+            return parts[1].strip()
+    return None
+
+
+def _extract_read_token(headers: Mapping[str, str]) -> str | None:
+    bearer = _extract_bearer_token(headers)
+    if bearer is not None:
+        return bearer
+    cookie_raw = _get_header(headers, "Cookie")
+    if cookie_raw:
+        jar = SimpleCookie()
+        try:
+            jar.load(cookie_raw)
+        except Exception:
+            return None
+        morsel = jar.get(AUTH_COOKIE_NAME)
+        if morsel is not None and morsel.value.strip():
+            return morsel.value.strip()
     return None
 
 
@@ -74,6 +104,15 @@ def _is_loopback_origin(origin: str) -> bool:
     )
 
 
+def _format_sse_frame(event: str, data: dict[str, Any], event_id: int | None = None) -> bytes:
+    lines: list[str] = [f"event: {event}"]
+    if event_id is not None:
+        lines.append(f"id: {event_id}")
+    encoded = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    lines.append(f"data: {encoded}")
+    return ("\n".join(lines) + "\n\n").encode("utf-8")
+
+
 def resolve_app_version() -> str:
     env_ver = os.environ.get("XREVIEW_VERSION", "").strip()
     if env_ver:
@@ -87,7 +126,7 @@ def resolve_app_version() -> str:
 
 
 class ReviewHTTPApp:
-    """Transport-independent HTTP application wrapping ReviewStore."""
+    """Transport-independent HTTP and SSE application wrapping ReviewStore."""
 
     def __init__(
         self,
@@ -95,11 +134,15 @@ class ReviewHTTPApp:
         require_read_auth: bool = False,
         allowed_origins: set[str] | None = None,
         version: str | None = None,
+        sse_keepalive_sec: float = 15.0,
+        stop_event: threading.Event | None = None,
     ) -> None:
         self.store = store
         self.require_read_auth = require_read_auth
         self.allowed_origins = allowed_origins
         self.version = version or resolve_app_version()
+        self.sse_keepalive_sec = sse_keepalive_sec
+        self.stop_event = stop_event or threading.Event()
 
     def dispatch(
         self,
@@ -107,95 +150,114 @@ class ReviewHTTPApp:
         raw_path: str,
         headers: Mapping[str, str],
         body: bytes = b"",
-    ) -> HttpResponse:
+    ) -> HttpResponse | SseStreamResponse:
         parsed = urlparse(raw_path)
         path = parsed.path
         query = parse_qs(parsed.query)
-        token = _extract_bearer_token(headers)
+        write_token = _extract_bearer_token(headers)
+        read_token = _extract_read_token(headers)
 
         try:
             if method == "GET" and path == "/api/health":
-                return _json_response(
-                    200,
-                    {"status": "ok", "version": self.version},
-                )
+                return _json_response(200, {"status": "ok", "version": self.version})
 
             if method == "GET" and path in ("/", "/index.html"):
-                return HttpResponse(
-                    status=200,
-                    headers={
-                        "Content-Type": "text/html; charset=utf-8",
-                        "Cache-Control": "no-store",
-                        "X-Content-Type-Options": "nosniff",
-                        "Content-Security-Policy": (
-                            "default-src 'self'; script-src 'unsafe-inline'; "
-                            "style-src 'unsafe-inline'; connect-src 'self'"
-                        ),
-                    },
-                    body=DASHBOARD_HTML.encode("utf-8"),
-                )
+                return self._html_shell_response()
 
-            if path == "/api/sessions":
-                if method == "GET":
-                    sessions = self.store.list_sessions(
-                        token=token,
-                        require_auth=self.require_read_auth,
+            page_match = ROOM_PAGE_RE.match(path)
+            if page_match and method == "GET":
+                room_id = page_match.group(1)
+                accept = (_get_header(headers, "Accept") or "").lower()
+                if "application/json" in accept and "text/html" not in accept:
+                    room = self.store.get_room(
+                        room_id, token=read_token, require_auth=self.require_read_auth
                     )
-                    return _json_response(200, {"sessions": sessions})
+                    return _json_response(200, {"room": room})
+                return self._html_shell_response()
+
+            if path == "/api/auth":
+                if method == "GET":
+                    authed = True
+                    if self.require_read_auth:
+                        try:
+                            self.store.verify_read_token(read_token)
+                        except AuthError:
+                            authed = False
+                    return _json_response(
+                        200,
+                        {
+                            "require_read_auth": self.require_read_auth,
+                            "authenticated": authed,
+                        },
+                    )
                 if method == "POST":
+                    self._verify_browser_origin(headers)
                     payload = self._parse_json_body(headers, body)
-                    created = self.store.create_session(payload, admin_token=token)
-                    return _json_response(201, created)
+                    submitted_tok = str(payload.get("token") or "").strip()
+                    self.store.verify_token(submitted_tok)
+                    cookie = (
+                        f"{AUTH_COOKIE_NAME}={self.store.browser_read_token}; "
+                        "HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000"
+                    )
+                    return _json_response(
+                        200,
+                        {"authenticated": True},
+                        extra_headers={"Set-Cookie": cookie},
+                    )
                 return _json_response(405, {"code": "method_not_allowed", "error": "Method not allowed"})
 
-            match = SESSION_ROUTE_RE.match(path)
-            if not match:
+            if path == "/api/events":
+                if method != "GET":
+                    return _json_response(405, {"code": "method_not_allowed", "error": "Method not allowed"})
+                return self._open_sse_stream(
+                    headers=headers, query=query, token=read_token, room_id=None
+                )
+
+            if path == "/api/rooms":
+                if method == "GET":
+                    rooms = self.store.list_rooms(
+                        token=read_token, require_auth=self.require_read_auth
+                    )
+                    return _json_response(200, {"rooms": rooms})
+                if method == "POST":
+                    payload = self._parse_json_body(headers, body)
+                    room = self.store.create_room(payload, token=write_token)
+                    return _json_response(201, {"room": room})
+                return _json_response(405, {"code": "method_not_allowed", "error": "Method not allowed"})
+
+            api_match = ROOM_API_RE.match(path)
+            if not api_match:
                 return _json_response(404, {"code": "not_found", "error": "Route not found"})
 
-            session_id, action = match.group(1), match.group(2)
+            room_id, action = api_match.group(1), api_match.group(2)
 
             if action is None:
                 if method != "GET":
                     return _json_response(405, {"code": "method_not_allowed", "error": "Method not allowed"})
-                if self.require_read_auth and token is None:
-                    raise AuthError("authorization token required")
-                auth_token = token if (self.require_read_auth or token is not None) else None
-                view = self.store.get_session(session_id, token=auth_token)
-                return _json_response(200, {"session": view})
+                room = self.store.get_room(
+                    room_id, token=read_token, require_auth=self.require_read_auth
+                )
+                return _json_response(200, {"room": room})
 
-            if action == "wait":
+            if action == "events":
                 if method != "GET":
                     return _json_response(405, {"code": "method_not_allowed", "error": "Method not allowed"})
-                after_version = int(query.get("after_version", ["0"])[0])
-                timeout_sec = float(query.get("timeout", ["25"])[0])
-                view = self.store.wait_for_change(
-                    session_id,
-                    token=token,
-                    after_version=after_version,
-                    timeout_sec=timeout_sec,
+                return self._open_sse_stream(
+                    headers=headers, query=query, token=read_token, room_id=room_id
                 )
-                return _json_response(200, {"session": view})
 
             if method != "POST":
                 return _json_response(405, {"code": "method_not_allowed", "error": "Method not allowed"})
 
             payload = self._parse_json_body(headers, body)
+            if action == "join":
+                return _json_response(200, self.store.join_room(room_id, payload, token=write_token))
+            if action == "turns":
+                return _json_response(200, self.store.add_turn(room_id, payload, token=write_token))
 
-            if action == "claim":
-                return _json_response(200, self.store.claim_turn(session_id, token, payload))
-            if action == "heartbeat":
-                return _json_response(200, self.store.heartbeat(session_id, token, payload))
-            if action == "submit":
-                return _json_response(200, self.store.submit_turn(session_id, token, payload))
-            if action == "ack-stop":
-                return _json_response(200, self.store.ack_stop(session_id, token, payload))
-            if action == "control":
-                self._verify_browser_origin(headers)
-                return _json_response(200, self.store.control_session(session_id, token, payload))
+            return _json_response(404, {"code": "not_found", "error": "Unknown room action"})
 
-            return _json_response(404, {"code": "not_found", "error": "Unknown session action"})
-
-        except ProtocolValidationError as exc:
+        except ValidationError as exc:
             return _json_response(400, {"code": "bad_request", "error": str(exc)})
         except ValueError as exc:
             return _json_response(400, {"code": "bad_request", "error": str(exc)})
@@ -209,20 +271,127 @@ class ReviewHTTPApp:
             LOGGER.exception("unhandled_server_error method=%s path=%s", method, path)
             return _json_response(500, {"code": "internal_error", "error": str(exc)})
 
+    @staticmethod
+    def _html_shell_response() -> HttpResponse:
+        return HttpResponse(
+            status=200,
+            headers={
+                "Content-Type": "text/html; charset=utf-8",
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": (
+                    "default-src 'self'; script-src 'unsafe-inline'; "
+                    "style-src 'unsafe-inline'; connect-src 'self'"
+                ),
+            },
+            body=DASHBOARD_HTML.encode("utf-8"),
+        )
+
+    def _open_sse_stream(
+        self,
+        headers: Mapping[str, str],
+        query: dict[str, list[str]],
+        token: str | None,
+        room_id: str | None,
+    ) -> SseStreamResponse:
+        if self.require_read_auth:
+            self.store.verify_read_token(token)
+
+        initial_room: dict[str, Any] | None = None
+        initial_rooms: list[dict[str, Any]] | None = None
+        seq_floor = self.store.current_event_seq()
+
+        if room_id is not None:
+            initial_room = self.store.get_room(room_id)
+            snapshot_seq = max(seq_floor, int(initial_room["event_seq"]))
+        else:
+            initial_rooms = self.store.list_rooms()
+            snapshot_seq = max([seq_floor] + [int(r["event_seq"]) for r in initial_rooms])
+
+        raw_after = _get_header(headers, "Last-Event-ID")
+        if raw_after is None and "after_seq" in query:
+            raw_after = query["after_seq"][0]
+
+        resume_after: int | None = None
+        if raw_after is not None and raw_after.strip() != "":
+            resume_after = max(0, int(raw_after.strip()))
+
+        max_events: int | None = None
+        if "max_events" in query and query["max_events"][0].strip():
+            max_events = max(1, int(query["max_events"][0].strip()))
+
+        include_turns = room_id is not None
+
+        def _generate() -> Iterator[bytes]:
+            emitted = 0
+            yield b"retry: 2000\n\n"
+
+            if resume_after is None:
+                if room_id is not None:
+                    assert initial_room is not None
+                    yield _format_sse_frame(
+                        "snapshot",
+                        {"event_seq": snapshot_seq, "room": initial_room},
+                        event_id=snapshot_seq,
+                    )
+                else:
+                    assert initial_rooms is not None
+                    yield _format_sse_frame(
+                        "snapshot",
+                        {"event_seq": snapshot_seq, "rooms": initial_rooms},
+                        event_id=snapshot_seq,
+                    )
+                cursor = snapshot_seq
+                emitted += 1
+                if max_events is not None and emitted >= max_events:
+                    return
+            else:
+                cursor = resume_after
+
+            while not self.stop_event.is_set():
+                events = self.store.wait_for_events(
+                    after_seq=cursor,
+                    timeout_sec=self.sse_keepalive_sec,
+                    room_id=room_id,
+                    include_turns=include_turns,
+                    stop_event=self.stop_event,
+                )
+                if self.stop_event.is_set():
+                    return
+                if not events:
+                    yield b": keepalive\n\n"
+                    continue
+                for ev in events:
+                    cursor = int(ev["event_seq"])
+                    yield _format_sse_frame("room_update", ev, event_id=cursor)
+                    emitted += 1
+                    if max_events is not None and emitted >= max_events:
+                        return
+
+        return SseStreamResponse(
+            headers={
+                "Content-Type": "text/event-stream; charset=utf-8",
+                "Cache-Control": "no-cache, no-store",
+                "X-Content-Type-Options": "nosniff",
+                "X-Accel-Buffering": "no",
+            },
+            chunks=_generate(),
+        )
+
     def _parse_json_body(self, headers: Mapping[str, str], body: bytes) -> dict[str, Any]:
         if len(body) > MAX_BODY_BYTES:
-            raise ProtocolValidationError("request body exceeds 1 MiB limit")
+            raise ValidationError("request body exceeds 256 KiB limit")
         ctype = _get_header(headers, "Content-Type") or ""
         if not ctype.lower().startswith("application/json"):
-            raise ProtocolValidationError("Content-Type must be application/json")
+            raise ValidationError("Content-Type must be application/json")
         if not body:
-            raise ProtocolValidationError("empty JSON body")
+            raise ValidationError("empty JSON body")
         try:
             parsed = json.loads(body.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise ProtocolValidationError(f"invalid JSON: {exc}") from exc
+            raise ValidationError(f"invalid JSON: {exc}") from exc
         if not isinstance(parsed, dict):
-            raise ProtocolValidationError("JSON body must be an object")
+            raise ValidationError("JSON body must be an object")
         return parsed
 
     def _verify_browser_origin(self, headers: Mapping[str, str]) -> None:
@@ -244,6 +413,27 @@ class ReviewHTTPApp:
         raise AuthError(f"Origin {origin} does not match Host {host_header!r}")
 
 
+class DaemonThreadingHTTPServer(ThreadingHTTPServer):
+    """Multi-threaded HTTP server that shuts down SSE threads cleanly."""
+
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        handler_cls: type[BaseHTTPRequestHandler],
+        app: ReviewHTTPApp,
+    ) -> None:
+        super().__init__(server_address, handler_cls)
+        self.app = app
+
+    def server_close(self) -> None:
+        self.app.stop_event.set()
+        self.app.store.notify_all()
+        super().server_close()
+
+
 def make_handler_class(app: ReviewHTTPApp) -> type[BaseHTTPRequestHandler]:
     class _ReviewRequestHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -260,8 +450,9 @@ def make_handler_class(app: ReviewHTTPApp) -> type[BaseHTTPRequestHandler]:
                 length = int(length_str)
             except ValueError:
                 length = -1
+
             if length < 0 or length > MAX_BODY_BYTES:
-                resp = _json_response(
+                result: HttpResponse | SseStreamResponse = _json_response(
                     413 if length > MAX_BODY_BYTES else 400,
                     {
                         "code": "payload_too_large" if length > MAX_BODY_BYTES else "bad_request",
@@ -270,14 +461,33 @@ def make_handler_class(app: ReviewHTTPApp) -> type[BaseHTTPRequestHandler]:
                 )
             else:
                 body = self.rfile.read(length) if length > 0 else b""
-                resp = app.dispatch(method, self.path, dict(self.headers.items()), body)
-            self.send_response(resp.status)
-            self.send_header("Content-Length", str(len(resp.body)))
+                result = app.dispatch(method, self.path, dict(self.headers.items()), body)
+
+            if isinstance(result, SseStreamResponse):
+                self.send_response(200)
+                self.send_header("Connection", "close")
+                for key, value in result.headers.items():
+                    self.send_header(key, value)
+                self.end_headers()
+                self.wfile.flush()
+                try:
+                    for chunk in result.chunks:
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                finally:
+                    self.close_connection = True
+                return
+
+            self.send_response(result.status)
+            self.send_header("Content-Length", str(len(result.body)))
             self.send_header("Connection", "close")
-            for key, value in resp.headers.items():
+            for key, value in result.headers.items():
                 self.send_header(key, value)
             self.end_headers()
-            self.wfile.write(resp.body)
+            self.wfile.write(result.body)
+            self.close_connection = True
 
         def log_message(self, fmt: str, *args: Any) -> None:
             LOGGER.debug("http " + fmt, *args)
@@ -292,15 +502,19 @@ def create_http_server(
     require_read_auth: bool = False,
     allowed_origins: set[str] | None = None,
     version: str | None = None,
-) -> ThreadingHTTPServer:
+    sse_keepalive_sec: float = 15.0,
+) -> DaemonThreadingHTTPServer:
+    stop_event = threading.Event()
     app = ReviewHTTPApp(
         store,
         require_read_auth=require_read_auth,
         allowed_origins=allowed_origins,
         version=version,
+        sse_keepalive_sec=sse_keepalive_sec,
+        stop_event=stop_event,
     )
     handler_cls = make_handler_class(app)
-    return ThreadingHTTPServer((host, port), handler_cls)
+    return DaemonThreadingHTTPServer((host, port), handler_cls, app=app)
 
 
 def _env_bool(name: str, default: bool = False) -> bool:
@@ -311,7 +525,7 @@ def _env_bool(name: str, default: bool = False) -> bool:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Start cross-review HTTP server")
+    parser = argparse.ArgumentParser(description="Start cross-review HTTP and SSE server")
     parser.add_argument(
         "--db",
         default=os.environ.get("XREVIEW_DB"),
@@ -337,7 +551,7 @@ def main(argv: list[str] | None = None) -> int:
         "--require-read-auth",
         action="store_true",
         default=_env_bool("XREVIEW_REQUIRE_READ_AUTH", False),
-        help="Require valid token to list or view sessions",
+        help="Require valid token or session cookie to list or view rooms",
     )
     parser.add_argument(
         "--allowed-origin",
@@ -381,6 +595,12 @@ def main(argv: list[str] | None = None) -> int:
         require_read_auth=args.require_read_auth,
         allowed_origins=origins,
     )
+
+    def _handle_sigterm(signum: int, frame: Any) -> None:
+        threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+
     actual_host, actual_port = httpd.server_address[:2]
     LOGGER.info(
         "server_started url=http://%s:%s db=%s require_read_auth=%s version=%s",
@@ -396,6 +616,7 @@ def main(argv: list[str] | None = None) -> int:
         LOGGER.info("server_stopping reason=keyboard_interrupt")
     finally:
         httpd.server_close()
+        store.close()
     return 0
 
 

@@ -1,14 +1,12 @@
-"""Shared test fixtures for creating real Git worktrees and HTTP wire clients."""
+"""Shared test helpers for Git repositories and HTTP/SSE wire harnesses."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from pathlib import Path
 import subprocess
 from typing import Callable
 
-from xreview.client import ReviewClient, socketpair_http_transport
-from xreview.git_ops import git_rev_parse
+from xreview.client import ReviewClient, socketpair_http_transport, socketpair_sse_opener
 from xreview.server import ReviewHTTPApp
 from xreview.store import ReviewStore
 
@@ -22,42 +20,6 @@ def run_git(cwd: Path, *args: str) -> str:
     return proc.stdout.decode("utf-8", errors="replace").strip()
 
 
-@dataclass
-class GitWorktreeFixture:
-    origin_repo: Path
-    dev_worktree: Path
-    rev_worktree: Path
-    base_sha: str
-
-
-def create_git_worktrees(root: Path, initial_files: dict[str, str]) -> GitWorktreeFixture:
-    origin = root / "repo"
-    origin.mkdir(parents=True, exist_ok=True)
-    run_git(origin, "init", "-b", "main")
-    run_git(origin, "config", "user.name", "Test User")
-    run_git(origin, "config", "user.email", "test@example.local")
-
-    for rel_path, content in initial_files.items():
-        target = origin / rel_path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
-
-    run_git(origin, "add", "-A")
-    run_git(origin, "commit", "-m", "Base commit")
-    base_sha = git_rev_parse(origin, "HEAD")
-
-    dev_wt = root / "wt-developer"
-    rev_wt = root / "wt-reviewer"
-    run_git(origin, "worktree", "add", "-b", "feat/task", str(dev_wt), base_sha)
-    run_git(origin, "worktree", "add", "--detach", str(rev_wt), base_sha)
-    return GitWorktreeFixture(
-        origin_repo=origin,
-        dev_worktree=dev_wt,
-        rev_worktree=rev_wt,
-        base_sha=base_sha,
-    )
-
-
 def commit_files(worktree: Path, files: dict[str, str], message: str) -> str:
     for rel_path, content in files.items():
         target = worktree / rel_path
@@ -65,33 +27,55 @@ def commit_files(worktree: Path, files: dict[str, str], message: str) -> str:
         target.write_text(content, encoding="utf-8")
     run_git(worktree, "add", "-A", "--", *files.keys())
     run_git(worktree, "commit", "-m", message)
-    return git_rev_parse(worktree, "HEAD")
+    return run_git(worktree, "rev-parse", "HEAD")
 
 
 class SwappableServerHarness:
-    """Hosts ReviewStore + ReviewHTTPApp over real HTTP/1.1 socketpair transport."""
+    """Hosts ReviewStore + ReviewHTTPApp over real HTTP/1.1 socketpair transport and SSE."""
 
-    def __init__(self, db_path: Path, admin_token: str = "admin-secret-token") -> None:
+    def __init__(
+        self,
+        db_path: Path,
+        admin_token: str = "admin-secret-token",
+        require_read_auth: bool = False,
+        sse_keepalive_sec: float = 15.0,
+    ) -> None:
         self.db_path = db_path
         self.admin_token = admin_token
+        self.require_read_auth = require_read_auth
+        self.sse_keepalive_sec = sse_keepalive_sec
         self.store = ReviewStore(db_path, admin_token=admin_token)
-        self.app = ReviewHTTPApp(self.store)
+        self.app = ReviewHTTPApp(
+            self.store,
+            require_read_auth=require_read_auth,
+            sse_keepalive_sec=sse_keepalive_sec,
+        )
         self.transport = socketpair_http_transport(self._get_app)
+        self.sse_opener = socketpair_sse_opener(self._get_app)
 
     def _get_app(self) -> ReviewHTTPApp:
         return self.app
 
+    def close(self) -> None:
+        self.app.stop_event.set()
+        self.store.close()
+
     def restart(self, clock: Callable[[], float] | None = None) -> None:
-        kwargs = {"admin_token": self.admin_token}
+        self.close()
         if clock is not None:
             self.store = ReviewStore(self.db_path, clock=clock, admin_token=self.admin_token)
         else:
             self.store = ReviewStore(self.db_path, admin_token=self.admin_token)
-        self.app = ReviewHTTPApp(self.store)
+        self.app = ReviewHTTPApp(
+            self.store,
+            require_read_auth=self.require_read_auth,
+            sse_keepalive_sec=self.sse_keepalive_sec,
+        )
 
     def client(self, token: str | None = None) -> ReviewClient:
         return ReviewClient(
             base_url="http://127.0.0.1:8765",
             token=token,
             transport=self.transport,
+            sse_opener=self.sse_opener,
         )
