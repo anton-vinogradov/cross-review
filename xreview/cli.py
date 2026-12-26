@@ -761,6 +761,8 @@ def _compact_room_summary(room: Any) -> dict[str, Any] | None:
 
 
 def _compact_primary_room(room: dict[str, Any]) -> dict[str, Any]:
+    if not room.get("project_id"):
+        return room
     out = dict(room)
     turns = out.get("turns")
     if isinstance(turns, list):
@@ -879,9 +881,19 @@ def _print_opponent_timeout(
     is_project: bool = False,
     explicit_watched_room_id: str | None = None,
 ) -> int:
-    role_flag = "author" if normalize_role(role, "role") == "developer" else "reviewer"
+    canonical_role = normalize_role(role, "role")
+    role_flag = "author" if canonical_role == "developer" else "reviewer"
     no_claim_part = "" if claim else " --no-claim"
-    room_id_part = f" --room-id {explicit_watched_room_id}" if (is_project and explicit_watched_room_id) else ""
+    eff_hint_room_id = explicit_watched_room_id
+    if (
+        is_project
+        and canonical_role == "developer"
+        and not eff_hint_room_id
+        and isinstance(exc.room, dict)
+        and exc.room.get("room_id")
+    ):
+        eff_hint_room_id = str(exc.room["room_id"])
+    room_id_part = f" --room-id {eff_hint_room_id}" if (is_project and eff_hint_room_id) else ""
     room_url = (
         f"{server_url}/r/{exc.room['room_id']}"
         if server_url
@@ -1618,6 +1630,7 @@ def cmd_join(args: argparse.Namespace) -> int:
                 claim=claim,
                 server_url=server_url,
                 is_project=True,
+                explicit_watched_room_id=watched_rid,
             )
         except ListenTimeoutError as exc:
             return _print_listen_timeout(

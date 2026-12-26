@@ -588,6 +588,7 @@ class ReviewStore:
                     ball_activity_at REAL,
                     timeout_notified_activity_at REAL,
                     pickup_notified_activity_at REAL,
+                    pickup_timeout_message_id INTEGER,
                     timeout_message_id INTEGER,
                     timeout_kind TEXT,
                     project_id TEXT REFERENCES projects(project_id),
@@ -672,6 +673,8 @@ class ReviewStore:
                 conn.execute("ALTER TABLE rooms ADD COLUMN timeout_notified_activity_at REAL")
             if "pickup_notified_activity_at" not in room_cols:
                 conn.execute("ALTER TABLE rooms ADD COLUMN pickup_notified_activity_at REAL")
+            if "pickup_timeout_message_id" not in room_cols:
+                conn.execute("ALTER TABLE rooms ADD COLUMN pickup_timeout_message_id INTEGER")
             if "timeout_message_id" not in room_cols:
                 conn.execute("ALTER TABLE rooms ADD COLUMN timeout_message_id INTEGER")
             if "timeout_kind" not in room_cols:
@@ -920,6 +923,22 @@ class ReviewStore:
                     END
                 )
                 WHERE ball_activity_at IS NULL
+                """
+            )
+            conn.execute(
+                """
+                UPDATE rooms
+                SET pickup_timeout_message_id = COALESCE(
+                    (
+                        SELECT MAX(m.message_id)
+                        FROM operator_messages m
+                        WHERE m.room_id = rooms.room_id
+                          AND m.request_id LIKE 'sys-pickup-%'
+                    ),
+                    CASE WHEN timeout_kind = 'pickup_timeout' THEN timeout_message_id ELSE NULL END
+                )
+                WHERE pickup_notified_activity_at IS NOT NULL
+                  AND pickup_timeout_message_id IS NULL
                 """
             )
             self._sync_next_timeout_deadline_from_conn(conn)
@@ -1225,11 +1244,80 @@ class ReviewStore:
         )
         raw_tmo_kind = room_row["timeout_kind"] if "timeout_kind" in room_keys else None
         timeout_kind: str | None = None
+        timeout_msg_id: int | None = None
+        timeout_msg_text: str | None = None
         if is_timed_out:
-            timeout_kind = str(raw_tmo_kind or ("opponent_timeout" if opp_active else "pickup_timeout"))
+            if opp_active:
+                timeout_kind = "opponent_timeout"
+                raw_opp_id = room_row["timeout_message_id"] if "timeout_message_id" in room_keys else None
+                if raw_opp_id is not None:
+                    timeout_msg_id = int(raw_opp_id)
+                else:
+                    fb_opp = conn.execute(
+                        """
+                        SELECT message_id FROM operator_messages
+                        WHERE room_id = ? AND request_id LIKE 'sys-timeout-%'
+                        ORDER BY message_id DESC LIMIT 1
+                        """,
+                        (room_id,),
+                    ).fetchone()
+                    if fb_opp is not None:
+                        timeout_msg_id = int(fb_opp["message_id"])
+            else:
+                timeout_kind = "pickup_timeout"
+                raw_pick_id = (
+                    room_row["pickup_timeout_message_id"]
+                    if "pickup_timeout_message_id" in room_keys
+                    else None
+                )
+                if raw_pick_id is None and raw_tmo_kind == "pickup_timeout":
+                    raw_pick_id = (
+                        room_row["timeout_message_id"] if "timeout_message_id" in room_keys else None
+                    )
+                if raw_pick_id is not None:
+                    timeout_msg_id = int(raw_pick_id)
+                else:
+                    fb_pick = conn.execute(
+                        """
+                        SELECT message_id FROM operator_messages
+                        WHERE room_id = ? AND request_id LIKE 'sys-pickup-%'
+                        ORDER BY message_id DESC LIMIT 1
+                        """,
+                        (room_id,),
+                    ).fetchone()
+                    if fb_pick is not None:
+                        timeout_msg_id = int(fb_pick["message_id"])
+            if timeout_msg_id is not None:
+                tmo_row = conn.execute(
+                    "SELECT text FROM operator_messages WHERE message_id = ?",
+                    (timeout_msg_id,),
+                ).fetchone()
+                if tmo_row is not None:
+                    timeout_msg_text = str(tmo_row["text"])
 
         prev_rev_num = (rev_num - 1) if (proj_id is not None and rev_num is not None and rev_num >= 1) else -1
-        if is_timed_out:
+        if is_timed_out and timeout_msg_id is not None:
+            if proj_id is not None and prev_rev_num >= 0:
+                latest_op_row = conn.execute(
+                    """
+                    SELECT * FROM operator_messages
+                    WHERE (room_id = ? OR (project_id = ? AND room_id IS NULL AND after_review_number = ?))
+                      AND (COALESCE(message_kind, 'operator') = 'operator' OR message_id = ?)
+                    ORDER BY message_id DESC LIMIT 1
+                    """,
+                    (room_id, proj_id, prev_rev_num, timeout_msg_id),
+                ).fetchone()
+            else:
+                latest_op_row = conn.execute(
+                    """
+                    SELECT * FROM operator_messages
+                    WHERE room_id = ?
+                      AND (COALESCE(message_kind, 'operator') = 'operator' OR message_id = ?)
+                    ORDER BY message_id DESC LIMIT 1
+                    """,
+                    (room_id, timeout_msg_id),
+                ).fetchone()
+        elif is_timed_out:
             if proj_id is not None and prev_rev_num >= 0:
                 latest_op_row = conn.execute(
                     """
@@ -1269,14 +1357,6 @@ class ReviewStore:
             if latest_op_row is not None
             else None
         )
-        raw_timeout_msg_id = (
-            room_row["timeout_message_id"] if "timeout_message_id" in room_keys else None
-        )
-        timeout_msg_id = (
-            int(raw_timeout_msg_id)
-            if (is_timed_out and raw_timeout_msg_id is not None)
-            else None
-        )
         timeout_waiting_role = (
             ("author" if room_row["ball"] == "reviewer" else "reviewer")
             if is_timed_out
@@ -1308,6 +1388,7 @@ class ReviewStore:
             "timeout_kind": timeout_kind,
             "timeout_waiting_role": timeout_waiting_role,
             "timeout_message_id": timeout_msg_id,
+            "timeout_message": timeout_msg_text,
             "latest_turn": latest_turn,
         }
         if include_turns:
@@ -1395,7 +1476,18 @@ class ReviewStore:
         last_op_id = int(max_op_row["m"]) if max_op_row is not None else 0
 
         ar_timed_out = bool(active_room_view and active_room_view.get("opponent_timed_out"))
-        if ar_timed_out:
+        ar_tmo_msg_id = active_room_view.get("timeout_message_id") if ar_timed_out and active_room_view else None
+        if ar_timed_out and ar_tmo_msg_id is not None:
+            latest_op_row = conn.execute(
+                """
+                SELECT * FROM operator_messages
+                WHERE project_id = ?
+                  AND (COALESCE(message_kind, 'operator') = 'operator' OR message_id = ?)
+                ORDER BY message_id DESC LIMIT 1
+                """,
+                (project_id, int(ar_tmo_msg_id)),
+            ).fetchone()
+        elif ar_timed_out:
             latest_op_row = conn.execute(
                 "SELECT * FROM operator_messages WHERE project_id = ? ORDER BY message_id DESC LIMIT 1",
                 (project_id,),
@@ -1560,11 +1652,23 @@ class ReviewStore:
         hydrated.setdefault("timeout_kind", None)
         hydrated.setdefault("timeout_waiting_role", None)
         hydrated.setdefault("timeout_message_id", None)
+        hydrated.setdefault("timeout_message", None)
         hydrated["turns"] = turns_full
         hydrated["latest_turn"] = turns_full[-1] if turns_full else None
         hydrated["operator_messages"] = ops_full
         if hydrated.get("opponent_timed_out"):
-            hydrated["latest_operator_message"] = ops_full[-1] if ops_full else None
+            active_tmo_id = hydrated.get("timeout_message_id")
+            if active_tmo_id is not None:
+                hydrated["latest_operator_message"] = next(
+                    (
+                        m
+                        for m in reversed(ops_full)
+                        if m.get("kind") != "opponent_timeout" or m.get("id") == active_tmo_id
+                    ),
+                    None,
+                )
+            else:
+                hydrated["latest_operator_message"] = ops_full[-1] if ops_full else None
         else:
             hydrated["latest_operator_message"] = next(
                 (m for m in reversed(ops_full) if m.get("kind") != "opponent_timeout"),
@@ -1999,13 +2103,14 @@ class ReviewStore:
                 if changed:
                     next_claimed_at = now if should_claim else row["ball_claimed_at"]
                     next_subtask = new_subtask if can_edit_subtask else (row["subtask"] or "")
+                    next_opp_notif = None if reset_activity else row["timeout_notified_activity_at"]
+                    next_opp_msg_id = None if reset_activity else row["timeout_message_id"]
                     next_pickup_notif = None if is_now_claimed else row["pickup_notified_activity_at"]
-                    keep_pickup_msg = (not is_now_claimed) and (row["timeout_kind"] == "pickup_timeout")
-                    next_tmo_msg_id = row["timeout_message_id"] if keep_pickup_msg else (
-                        None if reset_activity else row["timeout_message_id"]
-                    )
-                    next_tmo_kind = row["timeout_kind"] if keep_pickup_msg else (
-                        None if reset_activity else row["timeout_kind"]
+                    next_pickup_msg_id = None if is_now_claimed else row["pickup_timeout_message_id"]
+                    next_tmo_kind = (
+                        "opponent_timeout"
+                        if next_opp_notif is not None
+                        else ("pickup_timeout" if next_pickup_notif is not None else None)
                     )
                     if reset_activity:
                         conn.execute(
@@ -2013,7 +2118,8 @@ class ReviewStore:
                             UPDATE rooms
                             SET {col} = ?, subtask = ?, ball_claimed_turn_seq = ?, ball_claimed_at = ?,
                                 ball_activity_at = ?, timeout_notified_activity_at = NULL,
-                                pickup_notified_activity_at = ?, timeout_message_id = ?, timeout_kind = ?,
+                                pickup_notified_activity_at = ?, pickup_timeout_message_id = ?,
+                                timeout_message_id = ?, timeout_kind = ?,
                                 updated_at = ?
                             WHERE room_id = ?
                             """,
@@ -2024,7 +2130,8 @@ class ReviewStore:
                                 next_claimed_at,
                                 now,
                                 next_pickup_notif,
-                                next_tmo_msg_id,
+                                next_pickup_msg_id,
+                                next_opp_msg_id,
                                 next_tmo_kind,
                                 now,
                                 room_id,
@@ -2035,7 +2142,8 @@ class ReviewStore:
                             f"""
                             UPDATE rooms
                             SET {col} = ?, subtask = ?, ball_claimed_turn_seq = ?, ball_claimed_at = ?,
-                                pickup_notified_activity_at = ?, timeout_message_id = ?, timeout_kind = ?,
+                                pickup_notified_activity_at = ?, pickup_timeout_message_id = ?,
+                                timeout_message_id = ?, timeout_kind = ?,
                                 updated_at = ?
                             WHERE room_id = ?
                             """,
@@ -2045,7 +2153,8 @@ class ReviewStore:
                                 next_claimed_seq,
                                 next_claimed_at,
                                 next_pickup_notif,
-                                next_tmo_msg_id,
+                                next_pickup_msg_id,
+                                next_opp_msg_id,
                                 next_tmo_kind,
                                 now,
                                 room_id,
@@ -2452,7 +2561,8 @@ class ReviewStore:
                             is_final_review = ?, map_snapshot_json = ?,
                             ball_claimed_turn_seq = NULL, ball_claimed_at = NULL,
                             ball_activity_at = ?, timeout_notified_activity_at = NULL,
-                            pickup_notified_activity_at = NULL, timeout_message_id = NULL, timeout_kind = NULL,
+                            pickup_notified_activity_at = NULL, pickup_timeout_message_id = NULL,
+                            timeout_message_id = NULL, timeout_kind = NULL,
                             updated_at = ?, ball_updated_at = ?
                         WHERE room_id = ?
                         """,
@@ -2477,7 +2587,8 @@ class ReviewStore:
                             is_final_review = ?, map_snapshot_json = ?,
                             ball_claimed_turn_seq = NULL, ball_claimed_at = NULL,
                             ball_activity_at = ?, timeout_notified_activity_at = NULL,
-                            pickup_notified_activity_at = NULL, timeout_message_id = NULL, timeout_kind = NULL,
+                            pickup_notified_activity_at = NULL, pickup_timeout_message_id = NULL,
+                            timeout_message_id = NULL, timeout_kind = NULL,
                             updated_at = ?, ball_updated_at = ?
                         WHERE room_id = ?
                         """,
@@ -2815,13 +2926,13 @@ class ReviewStore:
                 if changed:
                     next_act_at = now if did_real_work else room_row["ball_activity_at"]
                     next_opp_notif = None if did_real_work else room_row["timeout_notified_activity_at"]
+                    next_opp_msg_id = None if did_real_work else room_row["timeout_message_id"]
                     next_pickup_notif = None if is_now_claimed else room_row["pickup_notified_activity_at"]
-                    keep_pickup_msg = (not is_now_claimed) and (room_row["timeout_kind"] == "pickup_timeout")
-                    next_tmo_msg_id = room_row["timeout_message_id"] if keep_pickup_msg else (
-                        None if did_real_work else room_row["timeout_message_id"]
-                    )
-                    next_tmo_kind = room_row["timeout_kind"] if keep_pickup_msg else (
-                        None if did_real_work else room_row["timeout_kind"]
+                    next_pickup_msg_id = None if is_now_claimed else room_row["pickup_timeout_message_id"]
+                    next_tmo_kind = (
+                        "opponent_timeout"
+                        if next_opp_notif is not None
+                        else ("pickup_timeout" if next_pickup_notif is not None else None)
                     )
                     conn.execute(
                         f"""
@@ -2829,7 +2940,8 @@ class ReviewStore:
                         SET {role_col} = ?, subtask = ?, is_final_review = ?, map_snapshot_json = ?,
                             ball_claimed_turn_seq = ?, ball_claimed_at = ?,
                             ball_activity_at = ?, timeout_notified_activity_at = ?,
-                            pickup_notified_activity_at = ?, timeout_message_id = ?, timeout_kind = ?,
+                            pickup_notified_activity_at = ?, pickup_timeout_message_id = ?,
+                            timeout_message_id = ?, timeout_kind = ?,
                             updated_at = ?
                         WHERE room_id = ?
                         """,
@@ -2843,7 +2955,8 @@ class ReviewStore:
                             next_act_at,
                             next_opp_notif,
                             next_pickup_notif,
-                            next_tmo_msg_id,
+                            next_pickup_msg_id,
+                            next_opp_msg_id,
                             next_tmo_kind,
                             now,
                             room_id,
@@ -3504,13 +3617,14 @@ class ReviewStore:
                     if room_changed:
                         next_claimed_at = now if should_claim else ar_row["ball_claimed_at"]
                         next_subtask = new_subtask if can_edit_subtask else (ar_row["subtask"] or "")
+                        next_opp_notif = None if reset_activity else ar_row["timeout_notified_activity_at"]
+                        next_opp_msg_id = None if reset_activity else ar_row["timeout_message_id"]
                         next_pickup_notif = None if is_now_claimed else ar_row["pickup_notified_activity_at"]
-                        keep_pickup_msg = (not is_now_claimed) and (ar_row["timeout_kind"] == "pickup_timeout")
-                        next_tmo_msg_id = ar_row["timeout_message_id"] if keep_pickup_msg else (
-                            None if reset_activity else ar_row["timeout_message_id"]
-                        )
-                        next_tmo_kind = ar_row["timeout_kind"] if keep_pickup_msg else (
-                            None if reset_activity else ar_row["timeout_kind"]
+                        next_pickup_msg_id = None if is_now_claimed else ar_row["pickup_timeout_message_id"]
+                        next_tmo_kind = (
+                            "opponent_timeout"
+                            if next_opp_notif is not None
+                            else ("pickup_timeout" if next_pickup_notif is not None else None)
                         )
                         if reset_activity:
                             conn.execute(
@@ -3518,7 +3632,8 @@ class ReviewStore:
                                 UPDATE rooms
                                 SET {col} = ?, subtask = ?, ball_claimed_turn_seq = ?, ball_claimed_at = ?,
                                     ball_activity_at = ?, timeout_notified_activity_at = NULL,
-                                    pickup_notified_activity_at = ?, timeout_message_id = ?, timeout_kind = ?,
+                                    pickup_notified_activity_at = ?, pickup_timeout_message_id = ?,
+                                    timeout_message_id = ?, timeout_kind = ?,
                                     updated_at = ?
                                 WHERE room_id = ?
                                 """,
@@ -3529,7 +3644,8 @@ class ReviewStore:
                                     next_claimed_at,
                                     now,
                                     next_pickup_notif,
-                                    next_tmo_msg_id,
+                                    next_pickup_msg_id,
+                                    next_opp_msg_id,
                                     next_tmo_kind,
                                     now,
                                     active_rid,
@@ -3540,7 +3656,8 @@ class ReviewStore:
                                 f"""
                                 UPDATE rooms
                                 SET {col} = ?, subtask = ?, ball_claimed_turn_seq = ?, ball_claimed_at = ?,
-                                    pickup_notified_activity_at = ?, timeout_message_id = ?, timeout_kind = ?,
+                                    pickup_notified_activity_at = ?, pickup_timeout_message_id = ?,
+                                    timeout_message_id = ?, timeout_kind = ?,
                                     updated_at = ?
                                 WHERE room_id = ?
                                 """,
@@ -3550,7 +3667,8 @@ class ReviewStore:
                                     next_claimed_seq,
                                     next_claimed_at,
                                     next_pickup_notif,
-                                    next_tmo_msg_id,
+                                    next_pickup_msg_id,
+                                    next_opp_msg_id,
                                     next_tmo_kind,
                                     now,
                                     active_rid,
@@ -5011,7 +5129,11 @@ class ReviewStore:
                         conn.execute(
                             """
                             UPDATE rooms
-                            SET pickup_notified_activity_at = ?, timeout_message_id = ?, timeout_kind = 'pickup_timeout'
+                            SET pickup_notified_activity_at = ?, pickup_timeout_message_id = ?,
+                                timeout_kind = CASE
+                                    WHEN timeout_notified_activity_at IS NOT NULL THEN 'opponent_timeout'
+                                    ELSE 'pickup_timeout'
+                                END
                             WHERE room_id = ?
                             """,
                             (hand_off_at, msg_id, room_id),

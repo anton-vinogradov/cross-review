@@ -84,11 +84,12 @@ def _extract_opponent_timeout_for_role(
     if msg_id <= ignore_timeout_msg_id:
         return None
 
-    msg_text = ""
-    for item in room.get("operator_messages") or []:
-        if isinstance(item, dict) and int(item.get("id") or 0) == msg_id:
-            msg_text = str(item.get("text") or "")
-            break
+    msg_text = str(room.get("timeout_message") or "")
+    if not msg_text:
+        for item in room.get("operator_messages") or []:
+            if isinstance(item, dict) and int(item.get("id") or 0) == msg_id:
+                msg_text = str(item.get("text") or "")
+                break
     if not msg_text:
         latest_op = room.get("latest_operator_message")
         if isinstance(latest_op, dict) and int(latest_op.get("id") or 0) == msg_id:

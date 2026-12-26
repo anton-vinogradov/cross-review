@@ -2864,6 +2864,641 @@ vm.runInContext(uiCode, sandbox);
                 f"Node Turn 6 UI test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
             )
 
+    def test_standalone_room_cli_preserves_all_turn_details_while_project_cli_compacts_history(
+        self,
+    ) -> None:
+        """Turn 8 P2 #1: standalone `/r/<id>` CLI responses keep all `turns[i].details`, while project rooms stay compact."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            harness = SwappableServerHarness(tmp_path / "t8_p2_1.sqlite3")
+            state_dir = tmp_path / "cli"
+            c = harness.client()
+            try:
+                c.create_room(
+                    title="Standalone 3-Turn Room",
+                    room_id="r-stand3",
+                    developer_client="Antigravity",
+                    initial_turn={
+                        "action": "review",
+                        "summary_primary": "S1",
+                        "summary_next": "N1",
+                        "details": "STAND_TURN_1_DETAILS",
+                    },
+                )
+                c.send_turn(
+                    "r-stand3",
+                    "reviewer",
+                    1,
+                    "S2",
+                    "N2",
+                    details="STAND_TURN_2_DETAILS",
+                    action="return",
+                )
+                c.send_turn(
+                    "r-stand3",
+                    "author",
+                    2,
+                    "S3",
+                    "N3",
+                    details="STAND_TURN_3_DETAILS",
+                    action="review",
+                )
+                room_url = "http://127.0.0.1:8765/r/r-stand3"
+                expected_details = [
+                    "STAND_TURN_1_DETAILS",
+                    "STAND_TURN_2_DETAILS",
+                    "STAND_TURN_3_DETAILS",
+                ]
+
+                rc_j, docs_j = self._run_cli(
+                    harness,
+                    state_dir,
+                    ["join", room_url, "--client", "Codex", "--role", "reviewer", "--no-claim", "--listen"],
+                )
+                self.assertEqual(rc_j, 0)
+                self.assertEqual(
+                    [t["details"] for t in docs_j[0]["room"]["turns"]],
+                    expected_details,
+                )
+
+                rc_l, docs_l = self._run_cli(
+                    harness,
+                    state_dir,
+                    ["listen", "--room", room_url, "--role", "reviewer", "--no-claim"],
+                )
+                self.assertEqual(rc_l, 0)
+                self.assertEqual(
+                    [t["details"] for t in docs_l[0]["room"]["turns"]],
+                    expected_details,
+                )
+
+                rc_p, docs_p = self._run_cli(
+                    harness,
+                    state_dir,
+                    ["progress"],
+                    payload={
+                        "room": room_url,
+                        "role": "reviewer",
+                        "expected_seq": 3,
+                        "subtask": "Checking standalone 3-turn history",
+                    },
+                )
+                self.assertEqual(rc_p, 0)
+                self.assertEqual(
+                    [t["details"] for t in docs_p[0]["room"]["turns"]],
+                    expected_details,
+                )
+            finally:
+                harness.close()
+
+    def test_author_timeout_resume_hint_binds_timed_out_review_room_while_reviewer_hint_stays_project_wide(
+        self,
+    ) -> None:
+        """Turn 8 P2 #2: author timeout `resume_listen_hint` includes `--room-id <r1>` even without explicit `--room-id`."""
+        import shlex
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            now = [100_000.0]
+            harness = SwappableServerHarness(
+                tmp_path / "t8_p2_2.sqlite3",
+                clock=lambda: now[0],
+                opponent_timeout_sec=14400.0,
+                pickup_timeout_sec=900.0,
+            )
+            state_dir = tmp_path / "cli"
+            c = harness.client()
+            try:
+                c.create_project(
+                    title="Resume Hint Project",
+                    goal="Ensure author resume_listen_hint stays bound to r1 while reviewer listens to project",
+                    remaining_items=["Part 1", "Part 2"],
+                    project_id="p-hint",
+                    room_id="p-hint-r1",
+                    reviewer_client="Codex",
+                    initial_turn={
+                        "action": "review",
+                        "summary_primary": "R1 ready",
+                        "summary_next": "Part 2",
+                    },
+                )
+                proj_url = "http://127.0.0.1:8765/p/p-hint"
+
+                # Fire 15m `pickup_timeout` on `p-hint-r1`:
+                now[0] += 901.0
+
+                # 1. `listen --room /p/p-hint --role author` (WITHOUT `--room-id`) must include `--room-id p-hint-r1`!
+                rc_la, docs_la = self._run_cli(
+                    harness,
+                    state_dir,
+                    ["listen", "--room", proj_url, "--role", "author"],
+                )
+                self.assertEqual(rc_la, 0)
+                self.assertEqual(docs_la[0]["event"], "opponent_timeout")
+                hint_listen = docs_la[0]["resume_listen_hint"]
+                self.assertIn("--room-id p-hint-r1", hint_listen)
+
+                # 2. `join /p/p-hint --role author --listen` must ALSO include `--room-id p-hint-r1`!
+                rc_ja, docs_ja = self._run_cli(
+                    harness,
+                    state_dir,
+                    ["join", proj_url, "--client", "Antigravity", "--role", "author", "--listen"],
+                )
+                self.assertEqual(rc_ja, 0)
+                self.assertEqual(docs_ja[-1]["event"], "opponent_timeout")
+                self.assertIn("--room-id p-hint-r1", docs_ja[-1]["resume_listen_hint"])
+
+                # 3. Close `p-hint-r1`, open `p-hint-r2`, and return `p-hint-r2` to `author` (`handed_off`).
+                c.send_turn("p-hint-r1", "reviewer", 1, "R1 approved", "Proceed", action="done")
+                c.start_project_review(
+                    "p-hint",
+                    room_id="p-hint-r2",
+                    expected_state_version=2,
+                    done_items=["Part 1", "Part 2"],
+                    remaining_items=[],
+                    summary_primary="R2 ready",
+                    summary_next="Check",
+                )
+                c.send_turn("p-hint-r2", "reviewer", 1, "R2 remarks", "Fix", action="return")
+                self.assertEqual(c.get_room("p-hint-r2")["work_state"], "handed_off")
+
+                # Execute the exact `resume_listen_hint` printed earlier -> returns `p-hint-r1` (`done`)
+                # and leaves `p-hint-r2` untouched (`handed_off`, NOT `in_progress`)!
+                hint_argv = shlex.split(hint_listen)[1:]  # strip leading `bin/xreview`
+                rc_res, docs_res = self._run_cli(harness, state_dir, hint_argv)
+                self.assertEqual(rc_res, 0)
+                self.assertEqual(docs_res[0]["event"], "ball_ready")
+                self.assertEqual(docs_res[0]["room"]["room_id"], "p-hint-r1")
+                self.assertEqual(docs_res[0]["room"]["ball"], "done")
+                self.assertEqual(c.get_room("p-hint-r2")["work_state"], "handed_off")
+
+                # 4. When `p-hint-r2` times out on `author`, `reviewer`'s `resume_listen_hint` stays project-wide (no `--room-id`).
+                now[0] += 14401.0
+                rc_lr, docs_lr = self._run_cli(
+                    harness,
+                    state_dir,
+                    ["listen", "--room", proj_url, "--role", "reviewer", "--no-claim"],
+                )
+                self.assertEqual(rc_lr, 0)
+                self.assertEqual(docs_lr[0]["event"], "opponent_timeout")
+                self.assertNotIn("--room-id", docs_lr[0]["resume_listen_hint"])
+                self.assertIn("--no-claim", docs_lr[0]["resume_listen_hint"])
+            finally:
+                harness.close()
+
+    def test_dual_pickup_and_opponent_timeouts_keep_consistent_kind_id_and_text_after_no_claim_progress_and_operator_message(
+        self,
+    ) -> None:
+        """Turn 8 P2 #3: after 15m pickup_timeout #1 and 4h opponent_timeout #2, `progress --no-claim` keeps #1 ID & text."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            now = [200_000.0]
+            harness = SwappableServerHarness(
+                tmp_path / "t8_p2_3.sqlite3",
+                clock=lambda: now[0],
+                opponent_timeout_sec=14400.0,
+                pickup_timeout_sec=900.0,
+            )
+            state_dir = tmp_path / "cli"
+            c = harness.client()
+            try:
+                c.create_project(
+                    title="Dual Timeout Consistency Project",
+                    goal="Preserve pickup_timeout ID and message text across 4h timeout, no-claim progress, and operator message",
+                    remaining_items=["Task 1"],
+                    project_id="p-dual",
+                    room_id="p-dual-r1",
+                    reviewer_client="Codex",
+                    initial_turn={
+                        "action": "review",
+                        "summary_primary": "Handed off",
+                        "summary_next": "Review",
+                    },
+                )
+                proj_url = "http://127.0.0.1:8765/p/p-dual"
+
+                # 1. After 15 minutes, `pickup_timeout` #1 fires:
+                now[0] += 900.0
+                fired_1 = harness.store.check_expired_opponent_timeouts()
+                self.assertEqual(len(fired_1), 1)
+                self.assertEqual(fired_1[0]["timeout_kind"], "pickup_timeout")
+                pickup_msg_id = fired_1[0]["timeout_message_id"]
+                self.assertIsNotNone(pickup_msg_id)
+
+                # 2. After 4 hours (still `handed_off`), `opponent_timeout` #2 fires:
+                now[0] += 13_500.0
+                fired_2 = harness.store.check_expired_opponent_timeouts()
+                self.assertEqual(len(fired_2), 1)
+                self.assertEqual(fired_2[0]["timeout_kind"], "opponent_timeout")
+                opp_msg_id = fired_2[0]["timeout_message_id"]
+                self.assertGreater(opp_msg_id, pickup_msg_id)
+
+                # 3. Reviewer calls `progress` with `claim=False` and a new subtask (clears 4h silence, keeps 15m unclaimed!):
+                now[0] += 10.0
+                c.update_progress(
+                    "p-dual-r1",
+                    actor="reviewer",
+                    expected_turn_seq=1,
+                    claim=False,
+                    subtask="Updated subtask without claiming turn",
+                )
+                r_after_noclaim = c.get_room("p-dual-r1")
+                self.assertTrue(r_after_noclaim["opponent_timed_out"])
+                self.assertEqual(r_after_noclaim["timeout_kind"], "pickup_timeout")
+                self.assertEqual(r_after_noclaim["timeout_message_id"], pickup_msg_id)
+                self.assertIn("progress", r_after_noclaim["timeout_message"])
+                self.assertNotIn("4 ч", r_after_noclaim["timeout_message"])
+
+                # `listen` prints `pickup_timeout` #1 (15m text and `pickup_msg_id`, NOT 4h text #2!):
+                rc_l1, docs_l1 = self._run_cli(
+                    harness,
+                    state_dir,
+                    ["listen", "--room", proj_url, "--role", "author"],
+                )
+                self.assertEqual(rc_l1, 0)
+                self.assertEqual(docs_l1[0]["event"], "opponent_timeout")
+                self.assertEqual(docs_l1[0]["timeout_kind"], "pickup_timeout")
+                self.assertEqual(docs_l1[0]["timeout_message_id"], pickup_msg_id)
+                self.assertIn("progress", docs_l1[0]["message"])
+                self.assertNotIn("4 ч", docs_l1[0]["message"])
+
+                # 4. Human operator posts message #3 -> `listen` STILL reports `pickup_timeout` #1 (never skips warning!):
+                op3 = c.send_project_operator_message("p-dual", text="Оператор: проверь окно Codex")
+                self.assertGreater(op3["message"]["id"], opp_msg_id)
+                rc_l2, docs_l2 = self._run_cli(
+                    harness,
+                    state_dir,
+                    ["listen", "--room", proj_url, "--role", "author"],
+                )
+                self.assertEqual(rc_l2, 0)
+                self.assertEqual(docs_l2[0]["event"], "opponent_timeout")
+                self.assertEqual(docs_l2[0]["timeout_kind"], "pickup_timeout")
+                self.assertEqual(docs_l2[0]["timeout_message_id"], pickup_msg_id)
+                self.assertIn("progress", docs_l2[0]["message"])
+
+                # 5. Claiming via `progress` (`claim=True`) clears the active warning completely.
+                claimed = c.update_progress(
+                    "p-dual-r1",
+                    actor="reviewer",
+                    expected_turn_seq=1,
+                    claim=True,
+                    subtask="Claimed work",
+                )
+                self.assertFalse(claimed["room"]["opponent_timed_out"])
+                self.assertIsNone(claimed["room"]["timeout_kind"])
+                self.assertIsNone(claimed["room"]["timeout_message_id"])
+            finally:
+                harness.close()
+
+    def test_sse_reconnect_after_server_restart_without_new_events_syncs_cleared_cli_presence(
+        self,
+    ) -> None:
+        """Turn 8 P2 #4 (server): reconnecting SSE with `Last-Event-ID` after abrupt restart emits `presence_sync`."""
+        with tempfile.TemporaryDirectory() as tmp:
+            harness = SwappableServerHarness(
+                Path(tmp) / "t8_p2_4.sqlite3",
+                sse_keepalive_sec=0.2,
+            )
+            c = harness.client()
+            try:
+                c.create_project(
+                    title="Restart Presence Sync",
+                    goal="Clear stale cli_reviewer_connected on browser Last-Event-ID reconnect with zero new DB events",
+                    remaining_items=["Task 1"],
+                    project_id="p-rst",
+                    reviewer_client="Codex",
+                )
+
+                stop_cli = threading.Event()
+                cli_connected = threading.Event()
+
+                def _hold_cli() -> None:
+                    try:
+                        with harness.client().stream_events(
+                            project_id="p-rst",
+                            role="reviewer",
+                            client_kind="cli",
+                            read_timeout=2.0,
+                        ) as evs:
+                            _ = next(evs)
+                            cli_connected.set()
+                            for _ in evs:
+                                if stop_cli.is_set():
+                                    break
+                    except Exception:
+                        pass
+
+                t_cli = threading.Thread(target=_hold_cli, daemon=True)
+                t_cli.start()
+                self.assertTrue(cli_connected.wait(timeout=2.0))
+
+                p_before = c.get_project("p-rst")
+                self.assertTrue(p_before["cli_reviewer_connected"])
+                last_seq = p_before["event_seq"]
+                ver_before = p_before["state_version"]
+
+                # Abrupt server restart (`store.close()` prevents `_unregister` from writing a final `cli_presence` row!):
+                harness.restart()
+                stop_cli.set()
+                t_cli.join(timeout=2.0)
+
+                # Verify zero new rows were written into `room_events` (`event_seq` is still `last_seq`):
+                p_after = c.get_project("p-rst")
+                self.assertFalse(p_after["cli_reviewer_connected"])
+                self.assertEqual(p_after["event_seq"], last_seq)
+                self.assertEqual(p_after["state_version"], ver_before)
+
+                # Browser `/api/events` reconnecting with `Last-Event-ID: last_seq` immediately receives `presence_sync`!
+                with c.stream_events(after_seq=last_seq, read_timeout=1.5) as global_evs:
+                    sync_ev = next(global_evs)
+                    self.assertEqual(sync_ev.event, "presence_sync")
+                    self.assertEqual(
+                        sync_ev.data["projects"],
+                        [
+                            {
+                                "project_id": "p-rst",
+                                "cli_author_connected": False,
+                                "cli_reviewer_connected": False,
+                            }
+                        ],
+                    )
+
+                # Per-project `/api/projects/p-rst/events` reconnect also emits `presence_sync`:
+                with c.stream_events(project_id="p-rst", after_seq=last_seq, read_timeout=1.5) as proj_evs:
+                    psync_ev = next(proj_evs)
+                    self.assertEqual(psync_ev.event, "presence_sync")
+                    self.assertFalse(psync_ev.data["projects"][0]["cli_reviewer_connected"])
+            finally:
+                harness.close()
+
+    def test_dashboard_ui_presence_sync_after_reconnect_and_archive_tab_historical_recipient_names(
+        self,
+    ) -> None:
+        """Turn 8 P2 #4 & #5 (UI): `presence_sync` updates indicator without losing draft, and archive tab uses `selRoom` names."""
+        node_bin = shutil.which("node")
+        if node_bin is None:
+            self.skipTest("node is not installed")
+
+        script_start = DASHBOARD_HTML.index("<script>") + len("<script>")
+        script_end = DASHBOARD_HTML.rindex("</script>")
+        ui_js = DASHBOARD_HTML[script_start:script_end]
+
+        harness_js = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const uiCode = fs.readFileSync(process.argv[2], "utf8");
+
+class Element {
+  constructor(tag) {
+    this.tagName = tag.toUpperCase();
+    this.className = "";
+    this._text = "";
+    this.children = [];
+    this.dataset = {};
+    this.style = {};
+    this.listeners = {};
+    this.open = false;
+    this.value = "";
+    this.id = "";
+    this.disabled = false;
+    this.readOnly = false;
+    this.selectionStart = 0;
+    this.selectionEnd = 0;
+    const self = this;
+    this.classList = {
+      add(c) {
+        const parts = new Set(self.className.split(/\s+/).filter(Boolean));
+        parts.add(c);
+        self.className = Array.from(parts).join(" ");
+      },
+      remove(c) {
+        self.className = self.className.split(/\s+/).filter(x => x && x !== c).join(" ");
+      }
+    };
+  }
+  set textContent(v) { this._text = String(v ?? ""); this.children = []; }
+  get textContent() {
+    if (this.children.length === 0) return this._text;
+    return this._text + this.children.map(c => c.textContent).join(" ");
+  }
+  append(...nodes) { for (const n of nodes) this.children.push(n); }
+  appendChild(n) { this.children.push(n); return n; }
+  replaceChildren(...nodes) { this.children = [...nodes]; this._text = ""; }
+  addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); }
+  trigger(ev, payload) {
+    for (const fn of (this.listeners[ev] || [])) fn(Object.assign({ preventDefault() {} }, payload || {}));
+  }
+  click() { this.trigger("click"); }
+  focus() { documentObj.activeElement = this; }
+  setSelectionRange(s, e) { this.selectionStart = s; this.selectionEnd = e; }
+  select() {}
+}
+
+const byId = {
+  homeBtn: new Element("button"),
+  topCountTag: new Element("span"),
+  topRoomRoles: new Element("span"),
+  ssePill: new Element("span"),
+  sseText: new Element("span"),
+  appRoot: new Element("main"),
+};
+
+let activeES = null;
+class FakeEventSource {
+  constructor(url) { this.url = url; this.handlers = {}; activeES = this; }
+  addEventListener(type, fn) { (this.handlers[type] = this.handlers[type] || []).push(fn); }
+  emit(type, obj) { for (const fn of (this.handlers[type] || [])) fn({ data: JSON.stringify(obj) }); }
+  close() {}
+}
+
+const windowObj = {
+  location: { pathname: "/", origin: "http://example.test:8765" },
+  history: { pushState(_s, _t, url) { windowObj.location.pathname = url; } },
+  listeners: {},
+  addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); }
+};
+
+const documentObj = {
+  title: "",
+  body: new Element("body"),
+  activeElement: null,
+  createElement(tag) { return new Element(tag); },
+  getElementById(id) {
+    if (byId[id]) return byId[id];
+    const stack = [byId.appRoot];
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      if (cur && cur.id === id) return cur;
+      for (const ch of (cur && cur.children || [])) stack.push(ch);
+    }
+    return null;
+  },
+  querySelectorAll() { return []; },
+  execCommand() {}
+};
+documentObj.body.removeChild = function() {};
+
+const archRev1 = {
+  room_id: "p8-r1",
+  project_id: "p-ui8",
+  review_number: 1,
+  is_final_review: false,
+  title: "Project 8 · Ревью № 1",
+  subtask: "Этап 1",
+  developer_client: "OldAuthor",
+  reviewer_client: "OldName",
+  ball: "done",
+  work_state: "done",
+  turn_count: 2,
+  event_seq: 10,
+  updated_at: 100,
+  ball_updated_at: 100,
+  latest_turn: {
+    seq: 2, actor: "reviewer", client_name: "OldName", action: "done",
+    ball_after: "done", summary_primary: "Одобрено OldName", summary_next: "К этапу 2", created_at: 100
+  },
+  turns: [
+    {
+      seq: 1, actor: "developer", client_name: "OldAuthor", action: "review",
+      ball_after: "reviewer", summary_primary: "Шаг 1", summary_next: "Шаг 2", details: "D1", created_at: 90
+    },
+    {
+      seq: 2, actor: "reviewer", client_name: "OldName", action: "done",
+      ball_after: "done", summary_primary: "Одобрено OldName", summary_next: "К этапу 2", details: "D2", created_at: 100
+    }
+  ],
+  operator_messages: [
+    {
+      id: 11,
+      room_id: "p8-r1",
+      project_id: "p-ui8",
+      after_turn_seq: 1,
+      after_review_number: 1,
+      author_name: "Оператор",
+      target_role: "reviewer",
+      kind: "operator",
+      text: "@OldName проверь схему индексов",
+      created_at: 95
+    }
+  ]
+};
+
+const proj8 = {
+  project_id: "p-ui8",
+  title: "Project 8",
+  goal: "Проверить presence_sync и исторические имена в архиве",
+  current_stage: "Этап 2",
+  developer_client: "Antigravity",
+  reviewer_client: "NewName",
+  status: "active",
+  phase: "developing",
+  completed_by: null,
+  approved_by_reviewer: false,
+  completion_summary: "",
+  done_items: ["Этап 1"],
+  remaining_items: ["Этап 2"],
+  deferred_items: [],
+  review_count: 1,
+  active_room_id: null,
+  state_version: 3,
+  event_seq: 20,
+  last_operator_msg_id: 11,
+  latest_operator_message: archRev1.operator_messages[0],
+  cli_author_connected: false,
+  cli_reviewer_connected: true,
+  created_at: 80,
+  updated_at: 120,
+  completed_at: null,
+  active_room: null,
+  latest_room: archRev1,
+  reviews: [archRev1],
+  operator_messages: archRev1.operator_messages
+};
+
+let fetchHandler = async (url) => {
+  if (url === "/api/auth") {
+    return { ok: true, status: 200, async json() { return { require_read_auth: false, authenticated: true }; } };
+  }
+  if (url === "/api/projects/p-ui8") {
+    return { ok: true, status: 200, async json() { return { project: proj8 }; } };
+  }
+  throw new Error("unexpected fetch: " + url);
+};
+
+const sandbox = {
+  window: windowObj,
+  document: documentObj,
+  navigator: { clipboard: { async writeText() {} } },
+  EventSource: FakeEventSource,
+  fetch: (url, opts) => fetchHandler(url, opts),
+  setInterval: () => 1,
+  setTimeout: () => 1,
+  Date, Number, String, Boolean, Object, Array, Set, Map, Math, JSON, encodeURIComponent,
+};
+
+vm.createContext(sandbox);
+vm.runInContext(uiCode, sandbox);
+
+(async () => {
+  await new Promise(r => setTimeout(r, 10));
+  activeES.emit("snapshot", { event_seq: 20, rooms: [archRev1], projects: [proj8] });
+
+  windowObj.location.pathname = "/p/p-ui8";
+  windowObj.listeners.popstate[0]();
+  await new Promise(r => setTimeout(r, 10));
+
+  // 1. Before restart: CLI SSE indicator is shown, and archive #1 displays historical `OldName` (NOT `NewName`!)
+  assert(byId.topRoomRoles.textContent.includes("NewName"), "top bar shows active project reviewer NewName");
+  assert(byId.topRoomRoles.textContent.includes("SSE"), "top bar shows CLI SSE badge before restart");
+  assert(byId.appRoot.textContent.includes("Открыто SSE-соединение CLI (NewName)"), "banner shows live CLI SSE hint");
+  assert(byId.appRoot.textContent.includes("Оператор → Ревьюеру (OldName)"), "archive #1 message must show historical OldName");
+  assert(!byId.appRoot.textContent.includes("Оператор → Ревьюеру (NewName)"), "archive #1 message must NOT rewrite to NewName");
+
+  // Type an unsent draft directed to `@NewName` in the active project composer:
+  let ta = documentObj.getElementById("operatorMsgInput");
+  ta.value = "@NewName черновик переживает presence_sync";
+  ta.trigger("input");
+  assert.strictEqual(
+    documentObj.getElementById("composerTargetTag").textContent,
+    "Адресат: Ревьюер (NewName)",
+    "active composer targets current project reviewer NewName"
+  );
+
+  // 2. Server restarted without new DB events; reconnect delivers `presence_sync` with `cli_reviewer_connected: false`:
+  activeES.emit("presence_sync", {
+    projects: [{ project_id: "p-ui8", cli_author_connected: false, cli_reviewer_connected: false }]
+  });
+  await new Promise(r => setTimeout(r, 5));
+
+  assert(!byId.topRoomRoles.textContent.includes("SSE"), "stale SSE badge cleared after presence_sync");
+  assert(byId.appRoot.textContent.includes("Пауза на разработку без тайм-аута"), "banner switches to offline dev hint");
+  assert(byId.appRoot.textContent.includes("версия v3"), "roadmap state_version unchanged");
+  ta = documentObj.getElementById("operatorMsgInput");
+  assert.strictEqual(ta.value, "@NewName черновик переживает presence_sync", "unsent draft preserved intact");
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            ui_path = Path(tmp) / "ui.js"
+            harness_path = Path(tmp) / "harness_turn8.js"
+            ui_path.write_text(ui_js, encoding="utf-8")
+            harness_path.write_text(harness_js, encoding="utf-8")
+            proc = subprocess.run(
+                [node_bin, str(harness_path), str(ui_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"Node Turn 8 UI test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

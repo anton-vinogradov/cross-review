@@ -659,6 +659,37 @@ class ReviewHTTPApp:
                             emitted += 1
                             if max_events is not None and emitted >= max_events:
                                 return
+                        if project_id is not None and initial_project is not None:
+                            yield _format_sse_frame(
+                                "presence_sync",
+                                {
+                                    "projects": [
+                                        {
+                                            "project_id": initial_project["project_id"],
+                                            "cli_author_connected": bool(
+                                                initial_project.get("cli_author_connected")
+                                            ),
+                                            "cli_reviewer_connected": bool(
+                                                initial_project.get("cli_reviewer_connected")
+                                            ),
+                                        }
+                                    ]
+                                },
+                            )
+                        elif room_id is None and initial_projects:
+                            yield _format_sse_frame(
+                                "presence_sync",
+                                {
+                                    "projects": [
+                                        {
+                                            "project_id": p["project_id"],
+                                            "cli_author_connected": bool(p.get("cli_author_connected")),
+                                            "cli_reviewer_connected": bool(p.get("cli_reviewer_connected")),
+                                        }
+                                        for p in initial_projects
+                                    ]
+                                },
+                            )
 
                 while not self.stop_event.is_set() and not (abort_check and abort_check()):
                     events = self.store.wait_for_events(

@@ -4456,7 +4456,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         if (entry.kind === "operator_msg") {
           const m = entry.msg;
           const isTimeoutNotice = m.kind === "opponent_timeout";
-          const tRole = m.target_role || inferDraftTargetRole(proj, m.text);
+          const tRole = m.target_role || inferDraftTargetRole(selRoom, m.text);
+          const roomDevName = selRoom.developer_client || proj.developer_client || "Автор";
+          const roomRevName = selRoom.reviewer_client || proj.reviewer_client || "Ревьюер";
           const card = document.createElement("div");
           card.className = isTimeoutNotice ? "turn-card turn-op" : "turn-card turn-user-msg";
           const head = document.createElement("div");
@@ -4467,20 +4469,20 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           const pill = document.createElement("span");
           if (isTimeoutNotice) {
             if (tRole === "author") {
-              authorSpan.textContent = "Сервер → Автору (" + (proj.developer_client || "Автор") + ")";
+              authorSpan.textContent = "Сервер → Автору (" + roomDevName + ")";
             } else if (tRole === "reviewer") {
-              authorSpan.textContent = "Сервер → Ревьюеру (" + (proj.reviewer_client || "Ревьюер") + ")";
+              authorSpan.textContent = "Сервер → Ревьюеру (" + roomRevName + ")";
             } else {
               authorSpan.textContent = "Сервер → Обеим моделям";
             }
             pill.className = "role-pill role-op";
             pill.textContent = "Автопроверка";
           } else if (tRole === "author") {
-            authorSpan.textContent = (m.author_name || "Оператор") + " → Автору (" + (proj.developer_client || "Автор") + ")";
+            authorSpan.textContent = (m.author_name || "Оператор") + " → Автору (" + roomDevName + ")";
             pill.className = "role-pill role-dev";
             pill.textContent = "Сообщение автору #" + m.id;
           } else if (tRole === "reviewer") {
-            authorSpan.textContent = (m.author_name || "Оператор") + " → Ревьюеру (" + (proj.reviewer_client || "Ревьюер") + ")";
+            authorSpan.textContent = (m.author_name || "Оператор") + " → Ревьюеру (" + roomRevName + ")";
             pill.className = "role-pill role-rev";
             pill.textContent = "Сообщение ревьюеру #" + m.id;
           } else {
@@ -4776,6 +4778,45 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             } else if (rid && payload.room && rid === payload.room.room_id) {
               loadRoomDetail(rid);
             }
+          }
+        } catch (e) {}
+      });
+
+      es.addEventListener("presence_sync", (ev) => {
+        setSseIndicator(true);
+        try {
+          const payload = JSON.parse(ev.data);
+          let changed = false;
+          (payload.projects || []).forEach((item) => {
+            if (!item || !item.project_id) return;
+            const aConn = Boolean(item.cli_author_connected);
+            const rConn = Boolean(item.cli_reviewer_connected);
+            const idx = projects.findIndex((p) => p.project_id === item.project_id);
+            if (idx >= 0) {
+              const cur = projects[idx];
+              if (Boolean(cur.cli_author_connected) !== aConn || Boolean(cur.cli_reviewer_connected) !== rConn) {
+                projects[idx] = Object.assign({}, cur, {
+                  cli_author_connected: aConn,
+                  cli_reviewer_connected: rConn
+                });
+                changed = true;
+              }
+            }
+            if (activeProjectDetail && activeProjectDetail.project_id === item.project_id) {
+              if (
+                Boolean(activeProjectDetail.cli_author_connected) !== aConn
+                || Boolean(activeProjectDetail.cli_reviewer_connected) !== rConn
+              ) {
+                activeProjectDetail = Object.assign({}, activeProjectDetail, {
+                  cli_author_connected: aConn,
+                  cli_reviewer_connected: rConn
+                });
+                changed = true;
+              }
+            }
+          });
+          if (changed) {
+            render();
           }
         } catch (e) {}
       });
