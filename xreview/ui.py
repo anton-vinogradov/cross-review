@@ -1759,6 +1759,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     const pendingMessageReqIds = new Map();
     const selectedProjectReviewByProject = new Map();
     const projectFeedOrderByProject = new Map();
+    const knownCompletedProjectIds = new Set();
     let authTokenDraft = "";
     let createFormOpen = false;
     let createFormMode = "project";
@@ -2545,7 +2546,103 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         older.latest_operator_message,
         fresher.latest_operator_message
       );
+      if (older.ball === "done" && merged.ball !== "done") {
+        merged.ball = "done";
+        merged.work_state = "done";
+      }
       return merged;
+    }
+
+    function applyIrreversibleProjectCompletion(projObj, fallbackProj) {
+      if (!projObj || !projObj.project_id) return projObj;
+      const pid = projObj.project_id;
+      const fb = (fallbackProj && fallbackProj.project_id === pid) ? fallbackProj : null;
+      const isObjDone = projObj.status === "completed" || projObj.phase === "completed";
+      const isFbDone = Boolean(fb && (fb.status === "completed" || fb.phase === "completed"));
+      if (isObjDone || isFbDone) {
+        knownCompletedProjectIds.add(pid);
+      }
+      if (!knownCompletedProjectIds.has(pid)) {
+        return projObj;
+      }
+      const nextCompletedBy = projObj.completed_by || (fb && fb.completed_by) || null;
+      const nextApproved = Boolean(projObj.approved_by_reviewer === true || (fb && fb.approved_by_reviewer === true));
+      const nextCompletedAt = projObj.completed_at || (fb && fb.completed_at) || null;
+      const nextSummary = projObj.completion_summary || (fb && fb.completion_summary) || "";
+      if (
+        projObj.status === "completed"
+        && projObj.phase === "completed"
+        && !projObj.active_room_id
+        && !projObj.active_room
+        && projObj.completed_by === nextCompletedBy
+        && Boolean(projObj.approved_by_reviewer) === nextApproved
+        && projObj.completed_at === nextCompletedAt
+        && (projObj.completion_summary || "") === nextSummary
+      ) {
+        return projObj;
+      }
+      return Object.assign({}, projObj, {
+        status: "completed",
+        phase: "completed",
+        active_room_id: null,
+        active_room: null,
+        completed_by: nextCompletedBy,
+        approved_by_reviewer: nextApproved,
+        completed_at: nextCompletedAt,
+        completion_summary: nextSummary
+      });
+    }
+
+    function isDetailCaughtUpToProject(detProj, mergedProj) {
+      if (!detProj || !mergedProj || detProj.project_id !== mergedProj.project_id) {
+        return false;
+      }
+      const mergedDone = mergedProj.status === "completed" || mergedProj.phase === "completed";
+      if (mergedDone) {
+        const detHasCompletionMeta = Boolean(
+          (detProj.status === "completed" || detProj.phase === "completed")
+          && (detProj.completed_by || detProj.approved_by_reviewer === true || detProj.completed_at || detProj.completion_summary)
+        );
+        if (!detHasCompletionMeta) {
+          return false;
+        }
+      }
+      const detSeq = Number(detProj.event_seq || 0);
+      const curSeq = Number(mergedProj.event_seq || 0);
+      if (detSeq < curSeq) {
+        // Only cli_presence increments project.event_seq without altering state_version, review_count,
+        // status, active_room_id, participants, last_operator_msg_id, updated_at, or any room's event_seq.
+        if (
+          Number(mergedProj.state_version || 0) !== Number(detProj.state_version || 0)
+          || Number(mergedProj.review_count || 0) !== Number(detProj.review_count || 0)
+          || String(mergedProj.status || "") !== String(detProj.status || "")
+          || String(mergedProj.phase || "") !== String(detProj.phase || "")
+          || String(mergedProj.active_room_id || "") !== String(detProj.active_room_id || "")
+          || String(mergedProj.developer_client || "") !== String(detProj.developer_client || "")
+          || String(mergedProj.reviewer_client || "") !== String(detProj.reviewer_client || "")
+          || Number(mergedProj.last_operator_msg_id || 0) !== Number(detProj.last_operator_msg_id || 0)
+          || Number(mergedProj.updated_at || 0) !== Number(detProj.updated_at || 0)
+        ) {
+          return false;
+        }
+      }
+      const detRevs = Array.isArray(detProj.reviews) ? detProj.reviews : [];
+      const mergedRevs = Array.isArray(mergedProj.reviews) ? mergedProj.reviews : [];
+      if (mergedRevs.length < Number(mergedProj.review_count || 0) || detRevs.length < mergedRevs.length) {
+        return false;
+      }
+      const detRevById = new Map();
+      detRevs.forEach((dr) => {
+        if (dr && dr.room_id) detRevById.set(dr.room_id, dr);
+      });
+      for (let i = 0; i < mergedRevs.length; i += 1) {
+        const mr = mergedRevs[i];
+        const dr = mr && mr.room_id ? detRevById.get(mr.room_id) : null;
+        if (!dr) return false;
+        if (Number(mr.event_seq || 0) > Number(dr.event_seq || 0)) return false;
+        if ((dr.turns || []).length < Number(mr.turn_count || 0)) return false;
+      }
+      return true;
     }
 
     function sortProjects(list) {
@@ -2559,6 +2656,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     function upsertProjectSummary(updated) {
       if (!updated || !updated.project_id) return;
+      if (updated.status === "completed" || updated.phase === "completed") {
+        knownCompletedProjectIds.add(updated.project_id);
+      }
       if (updated.active_room) {
         upsertRoomSummary(updated.active_room);
       }
@@ -2569,6 +2669,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const idx = projects.findIndex((p) => p.project_id === updated.project_id);
       if (idx >= 0) {
         const prev = projects[idx];
+        if (prev.status === "completed" || prev.phase === "completed") {
+          knownCompletedProjectIds.add(updated.project_id);
+        }
         const prevSeq = Number(prev.event_seq || 0);
         const nextSeq = Number(updated.event_seq || 0);
         if (nextSeq < prevSeq) {
@@ -2602,9 +2705,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             merged.operator_messages = accOps;
           }
         }
-        projects[idx] = merged;
+        projects[idx] = applyIrreversibleProjectCompletion(merged, prev);
       } else {
-        projects.push(updated);
+        projects.push(applyIrreversibleProjectCompletion(updated, null));
       }
       projects = sortProjects(projects);
     }
@@ -2619,7 +2722,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         const hydratedOnlyDet = (detProj.reviews || []).map(
           (r) => combineRoomViews(mergeRoomForDetailView(r.room_id), r)
         );
-        return Object.assign({}, detProj, { reviews: hydratedOnlyDet });
+        return applyIrreversibleProjectCompletion(
+          Object.assign({}, detProj, { reviews: hydratedOnlyDet }),
+          detProj
+        );
       }
       if (!detProj) {
         const fbMap = new Map();
@@ -2638,11 +2744,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         const fbActiveRoom = sumProj.active_room_id
           ? (fbMap.get(sumProj.active_room_id) || combineRoomViews(null, sumProj.active_room))
           : null;
-        return Object.assign({}, sumProj, {
-          active_room: fbActiveRoom,
-          reviews: fbRevs,
-          operator_messages: fbOps
-        });
+        return applyIrreversibleProjectCompletion(
+          Object.assign({}, sumProj, {
+            active_room: fbActiveRoom,
+            reviews: fbRevs,
+            operator_messages: fbOps
+          }),
+          sumProj
+        );
       }
       const sumSeq = Number(sumProj.event_seq || 0);
       const detSeq = Number(detProj.event_seq || 0);
@@ -2696,7 +2805,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       mergedProj.active_room = mergedActiveRoom;
       mergedProj.reviews = mergedReviews;
       mergedProj.operator_messages = baseOps;
-      return mergedProj;
+      return applyIrreversibleProjectCompletion(mergedProj, detProj);
     }
 
     async function submitProjectOperatorMessage(projectId) {
@@ -2744,22 +2853,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             resp.status === 409 && Boolean(latestProj && latestProj.status === "completed")
           );
           if (gotProjectClosedCode) {
+            knownCompletedProjectIds.add(projectId);
             const pIdx = projects.findIndex((p) => p.project_id === projectId);
             if (pIdx >= 0) {
-              projects[pIdx] = Object.assign({}, projects[pIdx], {
-                status: "completed",
-                phase: "completed",
-                active_room_id: null,
-                active_room: null
-              });
+              projects[pIdx] = applyIrreversibleProjectCompletion(projects[pIdx], null);
             }
             if (activeProjectDetail && activeProjectDetail.project_id === projectId) {
-              activeProjectDetail = Object.assign({}, activeProjectDetail, {
-                status: "completed",
-                phase: "completed",
-                active_room_id: null,
-                active_room: null
-              });
+              activeProjectDetail = applyIrreversibleProjectCompletion(activeProjectDetail, null);
             }
             if (currentRouteProjectId() === projectId) {
               loadProjectDetail(projectId);
@@ -2796,13 +2896,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           expandedComposerRooms.delete(draftKey);
         }
         if (data && data.project) {
-          upsertProjectSummary(data.project);
+          const sanitizedPostProj = applyIrreversibleProjectCompletion(data.project, activeProjectDetail);
+          upsertProjectSummary(sanitizedPostProj);
           if (currentRouteProjectId() === projectId) {
             const curSeq = (activeProjectDetail && activeProjectDetail.project_id === projectId)
               ? Number(activeProjectDetail.event_seq || 0)
               : 0;
-            if (!activeProjectDetail || activeProjectDetail.project_id !== projectId || Number(data.project.event_seq || 0) >= curSeq) {
-              activeProjectDetail = data.project;
+            if (!activeProjectDetail || activeProjectDetail.project_id !== projectId || Number(sanitizedPostProj.event_seq || 0) >= curSeq) {
+              activeProjectDetail = sanitizedPostProj;
             } else if (activeProjectDetail && data.message) {
               const ops = (activeProjectDetail.operator_messages || []).slice();
               if (!ops.some((m) => m.id === data.message.id)) {
@@ -5182,8 +5283,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     function renderProject(root, projectId) {
       activeMentionRefreshFn = null;
       const proj = mergeProjectForDetailView(projectId);
-      const hasFullDetailLoaded = Boolean(proj && activeProjectDetail && activeProjectDetail.project_id === proj.project_id);
-      const isHistoryComplete = Boolean(hasFullDetailLoaded && !projectLoadError);
+      const isDetailCaughtUp = isDetailCaughtUpToProject(activeProjectDetail, proj);
+      const isHistoryComplete = Boolean(isDetailCaughtUp && !projectLoadError);
       const reviews = proj ? (proj.reviews || []) : [];
       const sortedAscReviews = reviews.slice().sort(
         (a, b) => (Number(a.review_number || 0) - Number(b.review_number || 0))
@@ -5761,7 +5862,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
       let selectedRoomId = selectedProjectReviewByProject.get(proj.project_id) || null;
       if (selectedRoomId && !reviews.some((r) => r.room_id === selectedRoomId)) {
-        if (hasFullDetailLoaded) {
+        if (isHistoryComplete) {
           selectedProjectReviewByProject.delete(proj.project_id);
         }
         selectedRoomId = null;
@@ -6614,16 +6715,25 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           return;
         }
         if (data && data.project) {
-          upsertProjectSummary(data.project);
+          const incomingCompleted = Boolean(data.project.status === "completed" || data.project.phase === "completed");
+          if (incomingCompleted) {
+            knownCompletedProjectIds.add(projectId);
+          }
+          const sanitizedProj = applyIrreversibleProjectCompletion(data.project, activeProjectDetail);
+          upsertProjectSummary(sanitizedProj);
           const curSeq = activeProjectDetail && activeProjectDetail.project_id === projectId
             ? Number(activeProjectDetail.event_seq || 0)
             : 0;
-          const gotSeq = Number(data.project.event_seq || 0);
+          const gotSeq = Number(sanitizedProj.event_seq || 0);
           if (!activeProjectDetail || activeProjectDetail.project_id !== projectId || gotSeq >= curSeq) {
-            activeProjectDetail = data.project;
+            activeProjectDetail = sanitizedProj;
           }
           const latestKnown = projects.find((p) => p.project_id === projectId);
-          if (!latestKnown || gotSeq >= Number(latestKnown.event_seq || 0)) {
+          const caughtUpNow = isDetailCaughtUpToProject(activeProjectDetail, mergeProjectForDetailView(projectId));
+          if (
+            (!latestKnown || gotSeq >= Number(latestKnown.event_seq || 0) || caughtUpNow)
+            && (!knownCompletedProjectIds.has(projectId) || incomingCompleted)
+          ) {
             projectLoadError = "";
           }
           activeProjectMissing = false;
@@ -6692,7 +6802,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             const pid = currentRouteProjectId();
             const rid = currentRouteRoomId();
             if (pid && payload.project && pid === payload.project.project_id) {
-              if (!(payload.event_type === "cli_presence" && activeProjectDetail && activeProjectDetail.project_id === pid)) {
+              const caughtUpOnPresence = Boolean(
+                payload.event_type === "cli_presence"
+                && !projectLoadError
+                && isDetailCaughtUpToProject(activeProjectDetail, mergeProjectForDetailView(pid))
+              );
+              if (!caughtUpOnPresence) {
                 loadProjectDetail(pid);
               }
             } else if (rid && payload.room && rid === payload.room.room_id) {

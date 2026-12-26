@@ -7232,6 +7232,404 @@ vm.runInNewContext(uiCode, {
 """
         )
 
+    def test_ui_fresher_snapshot_marks_counts_incomplete_when_messages_or_turns_advance_beyond_loaded_detail_while_cli_presence_stays_clean(
+        self,
+    ) -> None:
+        """Fresher SSE snapshot ahead of loaded GET marks partial message/turn counts incomplete until 200, while cli_presence adds no false warning."""
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [1_000.0]
+            store = ReviewStore(Path(tmp) / "fresher_snap.db", clock=lambda: now[0])
+            store.create_project(
+                {
+                    "project_id": "p-gap",
+                    "title": "GapCheckProj",
+                    "goal": "G",
+                    "developer_client": "Antigravity",
+                    "reviewer_client": "Codex",
+                    "remaining_items": ["S1", "S2"],
+                }
+            )
+            now[0] += 1.0
+            store.start_project_review(
+                "p-gap",
+                {
+                    "room_id": "r-gap-1",
+                    "expected_state_version": 1,
+                    "done_items": ["S1"],
+                    "remaining_items": ["S2"],
+                    "final_review": False,
+                    "initial_turn": {"summary_primary": "GAP_R1_T1", "summary_next": "N"},
+                },
+            )
+            now[0] += 1.0
+            store.add_operator_message("r-gap-1", {"text": "GAP_MSG_1", "target_role": "both"})
+            now[0] += 1.0
+            store.add_turn(
+                "r-gap-1",
+                {
+                    "actor": "reviewer",
+                    "client_name": "Codex",
+                    "expected_turn_seq": 1,
+                    "seen_operator_msg_id": 1,
+                    "action": "done",
+                    "summary_primary": "GAP_R1_T2",
+                    "summary_next": "OK",
+                },
+            )
+            now[0] += 1.0
+            store.add_project_operator_message("p-gap", {"text": "GAP_MSG_2", "target_role": "author"})
+            now[0] += 1.0
+            store.start_project_review(
+                "p-gap",
+                {
+                    "room_id": "r-gap-2",
+                    "expected_state_version": 3,
+                    "done_items": ["S1", "S2"],
+                    "remaining_items": [],
+                    "final_review": False,
+                    "initial_turn": {"summary_primary": "GAP_R2_T1", "summary_next": "Check"},
+                },
+            )
+            now[0] += 1.0
+            store.add_operator_message("r-gap-2", {"text": "GAP_MSG_3", "target_role": "reviewer"})
+
+            # Initial full GET: 3 turns (2 in R1 + 1 in R2) and 3 operator messages:
+            initial_full = store.get_project("p-gap")
+            seq_after_init = int(initial_full["event_seq"])
+
+            # Standalone cli_presence event (increments project.event_seq without changing history):
+            now[0] += 1.0
+            store._record_project_presence_event("p-gap")
+            presence_ev = [
+                e for e in store.events_since(seq_after_init) if e.get("event_type") == "cli_presence"
+            ][0]
+
+            # Add 2 messages (#4 and #5) AND 2 turns (#2 and #3) in active session r-gap-2:
+            now[0] += 1.0
+            store.add_operator_message("r-gap-2", {"text": "GAP_MSG_4_SKIPPED_IN_SUMMARY", "target_role": "both"})
+            now[0] += 1.0
+            store.add_operator_message("r-gap-2", {"text": "GAP_MSG_5_IN_SUMMARY", "target_role": "both"})
+            now[0] += 1.0
+            store.add_turn(
+                "r-gap-2",
+                {
+                    "actor": "reviewer",
+                    "client_name": "Codex",
+                    "expected_turn_seq": 1,
+                    "seen_operator_msg_id": 5,
+                    "action": "return",
+                    "summary_primary": "GAP_R2_T2_SKIPPED_IN_SUMMARY",
+                    "summary_next": "Fix",
+                },
+            )
+            now[0] += 1.0
+            store.add_turn(
+                "r-gap-2",
+                {
+                    "actor": "developer",
+                    "client_name": "Antigravity",
+                    "expected_turn_seq": 2,
+                    "seen_operator_msg_id": 5,
+                    "action": "review",
+                    "summary_primary": "GAP_R2_T3_IN_SUMMARY",
+                    "summary_next": "Recheck",
+                },
+            )
+            snap_seq, snap_rooms, snap_projs = store.list_dashboard_snapshot()
+            fresher_snap = {"event_seq": snap_seq, "rooms": snap_rooms, "projects": snap_projs}
+            caught_up_full = store.get_project("p-gap")
+            data_json = json.dumps(
+                {
+                    "initFull": initial_full,
+                    "presenceEv": presence_ev,
+                    "fresherSnap": fresher_snap,
+                    "caughtUpFull": caught_up_full,
+                },
+                ensure_ascii=False,
+            )
+
+        self._run_dashboard_node_harness(
+            f"const DATA = {data_json};\n"
+            + r"""
+const { doc, byId } = makeDom();
+let activeES = null;
+function FakeES() { this.listeners = {}; activeES = this; }
+FakeES.prototype.addEventListener = function(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); };
+FakeES.prototype.close = function() {};
+FakeES.prototype.emit = function(ev, obj) { (this.listeners[ev] || []).forEach(fn => fn({ data: JSON.stringify(obj) })); };
+
+const win = {
+  location: { pathname: "/p/p-gap", origin: "http://example.test:8765" },
+  history: { replaceState() {}, pushState() {} },
+  addEventListener() {}
+};
+
+let projGetCalls = 0;
+let delayedResolvers = [];
+async function fetchMock(url) {
+  if (url === "/api/auth") return { ok: true, status: 200, async json() { return { require_read_auth: false, authenticated: true }; } };
+  if (url === "/api/projects/p-gap") {
+    projGetCalls += 1;
+    if (projGetCalls === 1) {
+      return { ok: true, status: 200, async json() { return { project: DATA.initFull }; } };
+    }
+    return new Promise(resolve => delayedResolvers.push(resolve));
+  }
+  throw new Error("unexpected fetch: " + url);
+}
+
+vm.runInNewContext(uiCode, {
+  window: win, document: doc, navigator: {}, EventSource: FakeES, fetch: fetchMock,
+  setInterval: () => 1, setTimeout: () => 1,
+  Date, Number, String, Boolean, Object, Array, Set, Map, Math, JSON, encodeURIComponent
+});
+
+(async () => {
+  await new Promise(r => setTimeout(r, 15));
+
+  // 1. Initial GET loaded first (3 messages + 3 turns = 6 exact):
+  assert(byId.appRoot.textContent.includes("Ревью: 2 · сообщений оператора: 3"), "initial exact 3 messages");
+  assert.strictEqual(doc.getElementById("reviewTab_all").textContent, "Всё общение (6)", "initial exact 6 comm items");
+
+  // 2. Standalone cli_presence event bumps project.event_seq without GET -> must NOT mark counts incomplete or trigger GET!
+  activeES.emit("room_update", {
+    event_seq: DATA.presenceEv.event_seq,
+    event_type: "cli_presence",
+    project: DATA.presenceEv.project
+  });
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(projGetCalls, 1, "cli_presence on caught-up detail does not trigger extra GET");
+  assert(!byId.appRoot.textContent.includes("неполная история"), "cli_presence must not leave false incomplete-history marker");
+  assert(byId.appRoot.textContent.includes("Ревью: 2 · сообщений оператора: 3"), "header stays exact after cli_presence");
+  assert.strictEqual(doc.getElementById("reviewTab_all").textContent, "Всё общение (6)", "tab stays exact after cli_presence");
+
+  // 3. Fresher SSE snapshot arrives after 2 new messages (#4, #5) and 2 new turns (#2, #3), while follow-up GET is delayed:
+  activeES.emit("snapshot", DATA.fresherSnap);
+  await new Promise(r => setTimeout(r, 10));
+  const duringLagTxt = byId.appRoot.textContent;
+  // Known history (GAP_MSG_1..3, GAP_R1_T1..2, GAP_R2_T1) + latest summary items (GAP_MSG_5_IN_SUMMARY, GAP_R2_T3_IN_SUMMARY) render right away:
+  assert(duringLagTxt.includes("GAP_MSG_1") && duringLagTxt.includes("GAP_MSG_5_IN_SUMMARY") && duringLagTxt.includes("GAP_R2_T3_IN_SUMMARY"), "known + summary items shown immediately");
+  assert(!duringLagTxt.includes("GAP_MSG_4_SKIPPED_IN_SUMMARY") && !duringLagTxt.includes("GAP_R2_T2_SKIPPED_IN_SUMMARY"), "skipped middle items not yet loaded");
+  // Counts MUST be marked incomplete (≥4 messages, ≥8 items, показано переходов: 2 из 3) rather than pretending 4 and 8 are exact!
+  assert(duringLagTxt.includes("Ревью: 2 · сообщений оператора: ≥4 (неполная история)"), "header marks ≥4 incomplete while snapshot leads GET: " + duringLagTxt);
+  assert(doc.getElementById("reviewTab_all").textContent.includes("≥8 · неполная история"), "tab marks ≥8 incomplete while snapshot leads GET");
+  assert(doc.getElementById("projectChapter_r-gap-2").textContent.includes("показано переходов: 2 из 3"), "active chapter marks 2 of 3 turns shown");
+
+  // 4. Delayed GET resolves with 200 -> all 5 messages and 5 turns visible, exact 5 and 10 shown!
+  while (delayedResolvers.length > 0) {
+    delayedResolvers.shift()({ ok: true, status: 200, async json() { return { project: DATA.caughtUpFull }; } });
+  }
+  await new Promise(r => setTimeout(r, 15));
+  const after200Txt = byId.appRoot.textContent;
+  assert(!after200Txt.includes("неполная история"), "incomplete markers cleared once GET catches up");
+  assert(after200Txt.includes("GAP_MSG_4_SKIPPED_IN_SUMMARY") && after200Txt.includes("GAP_R2_T2_SKIPPED_IN_SUMMARY"), "middle skipped items now visible");
+  assert(after200Txt.includes("Ревью: 2 · сообщений оператора: 5"), "exact 5 messages after 200");
+  assert.strictEqual(doc.getElementById("reviewTab_all").textContent, "Всё общение (10)", "exact 10 items after 200");
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+        )
+
+    def test_ui_late_pre_close_sse_events_never_reopen_closed_project_or_unlock_composer_in_either_delivery_order(
+        self,
+    ) -> None:
+        """Irreversible project completion survives delayed pre-close SSE progress_updated after 409+503 and out-of-order delivery while keeping draft."""
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [5_000.0]
+            store = ReviewStore(Path(tmp) / "irreversible_close.db", clock=lambda: now[0])
+            for pid, rid in [("p-ord1", "r-ord1"), ("p-ord2", "r-ord2")]:
+                store.create_project(
+                    {
+                        "project_id": pid,
+                        "title": f"OrderProj_{pid}",
+                        "goal": "G",
+                        "developer_client": "Antigravity",
+                        "reviewer_client": "Codex",
+                        "remaining_items": ["S1"],
+                    }
+                )
+                now[0] += 1.0
+                store.start_project_review(
+                    pid,
+                    {
+                        "room_id": rid,
+                        "expected_state_version": 1,
+                        "done_items": ["S1"],
+                        "remaining_items": [],
+                        "final_review": True,
+                        "initial_turn": {"summary_primary": f"{pid}_T1", "summary_next": "Approve"},
+                    },
+                )
+
+            open1 = store.get_project("p-ord1")
+            open2 = store.get_project("p-ord2")
+            seq1_before = int(open1["event_seq"])
+            seq2_before = int(open2["event_seq"])
+
+            # On server, reviewer calls progress (#8) then final done (#9) for both projects:
+            now[0] += 1.0
+            store.update_progress("r-ord1", {"actor": "reviewer", "expected_turn_seq": 1, "subtask": "Проверяю финал 1"})
+            now[0] += 1.0
+            store.add_turn(
+                "r-ord1",
+                {
+                    "actor": "reviewer",
+                    "client_name": "Codex",
+                    "expected_turn_seq": 1,
+                    "seen_operator_msg_id": 0,
+                    "action": "done",
+                    "summary_primary": "ORD1_FINAL_APPROVED",
+                    "summary_next": "Done",
+                },
+            )
+            evs1 = store.events_since(seq1_before, project_id="p-ord1")
+            closed1 = store.get_project("p-ord1")
+
+            now[0] += 1.0
+            store.update_progress("r-ord2", {"actor": "reviewer", "expected_turn_seq": 1, "subtask": "Проверяю финал 2"})
+            now[0] += 1.0
+            store.add_turn(
+                "r-ord2",
+                {
+                    "actor": "reviewer",
+                    "client_name": "Codex",
+                    "expected_turn_seq": 1,
+                    "seen_operator_msg_id": 0,
+                    "action": "done",
+                    "summary_primary": "ORD2_FINAL_APPROVED",
+                    "summary_next": "Done",
+                },
+            )
+            evs2 = store.events_since(seq2_before, project_id="p-ord2")
+            closed2 = store.get_project("p-ord2")
+
+            data_json = json.dumps(
+                {
+                    "open1": open1,
+                    "evs1": evs1,
+                    "closed1": closed1,
+                    "open2": open2,
+                    "evs2": evs2,
+                    "closed2": closed2,
+                },
+                ensure_ascii=False,
+            )
+
+        self._run_dashboard_node_harness(
+            f"const DATA = {data_json};\n"
+            + r"""
+const { doc, byId } = makeDom();
+function hasElapsedTimer(node) {
+  if (!node) return false;
+  const cls = String(node.className || "");
+  if (cls.split(/\s+/).includes("js-elapsed")) return true;
+  return (node.children || []).some(hasElapsedTimer);
+}
+let activeES = null;
+function FakeES() { this.listeners = {}; activeES = this; }
+FakeES.prototype.addEventListener = function(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); };
+FakeES.prototype.close = function() {};
+FakeES.prototype.emit = function(ev, obj) { (this.listeners[ev] || []).forEach(fn => fn({ data: JSON.stringify(obj) })); };
+
+const winListeners = {};
+const win = {
+  location: { pathname: "/p/p-ord1", origin: "http://example.test:8765" },
+  history: {
+    replaceState(_s, _t, u) { if (u) win.location.pathname = u; },
+    pushState(_s, _t, u) { if (u) win.location.pathname = u; }
+  },
+  addEventListener(ev, fn) { (winListeners[ev] = winListeners[ev] || []).push(fn); }
+};
+
+let mode1 = "open";
+let mode2 = "open";
+async function fetchMock(url, opts) {
+  if (url === "/api/auth") return { ok: true, status: 200, async json() { return { require_read_auth: false, authenticated: true }; } };
+  if (url === "/api/projects/p-ord1") {
+    if (mode1 === "open") return { ok: true, status: 200, async json() { return { project: DATA.open1 }; } };
+    if (mode1 === "503") return { ok: false, status: 503, async json() { return { error: "down" }; } };
+    return { ok: true, status: 200, async json() { return { project: DATA.closed1 }; } };
+  }
+  if (url === "/api/projects/p-ord2") {
+    if (mode2 === "open") return { ok: true, status: 200, async json() { return { project: DATA.open2 }; } };
+    return { ok: true, status: 200, async json() { return { project: DATA.closed2 }; } };
+  }
+  if ((url === "/api/projects/p-ord1/messages" || url === "/api/projects/p-ord2/messages") && opts && opts.method === "POST") {
+    return { ok: false, status: 409, async json() { return { code: "project_closed", error: "closed" }; } };
+  }
+  throw new Error("unexpected fetch: " + url);
+}
+
+vm.runInNewContext(uiCode, {
+  window: win, document: doc, navigator: {}, EventSource: FakeES, fetch: fetchMock,
+  setInterval: () => 1, setTimeout: () => 1,
+  Date, Number, String, Boolean, Object, Array, Set, Map, Math, JSON, encodeURIComponent
+});
+
+(async () => {
+  await new Promise(r => setTimeout(r, 15));
+  assert.strictEqual(DATA.evs1.length, 2, "expected progress_updated + project_approved events");
+
+  // --- Order 1: 409 project_closed + GET 503 -> SSE progress_updated (#1) -> SSE project_approved (#2) -> GET 200 ---
+  const ta1 = doc.getElementById("operatorMsgInput");
+  ta1.value = "DRAFT_ORD1_MUST_STAY_READONLY";
+  ta1.trigger("input");
+  mode1 = "503";
+  ta1.trigger("keydown", { metaKey: true, key: "Enter" });
+  await new Promise(r => setTimeout(r, 15));
+
+  assert.strictEqual(doc.getElementById("operatorMsgInput").readOnly, true, "draft locked read-only after 409");
+  assert(!hasElapsedTimer(byId.appRoot), "timer extinguished after 409");
+
+  // Deliver intermediate SSE event #1 (progress_updated, where project snapshot still had status='active') while GET is still 503:
+  activeES.emit("room_update", DATA.evs1[0]);
+  await new Promise(r => setTimeout(r, 15));
+
+  assert(!byId.appRoot.textContent.includes("В работе"), "closed project MUST NOT revert to 'В работе' on late progress_updated");
+  assert(!hasElapsedTimer(byId.appRoot), "timer MUST NOT reappear in unified view on late progress_updated");
+  assert.strictEqual(doc.getElementById("projectStandaloneCompletionCard"), null, "still no false between-session completion card");
+  assert.strictEqual(doc.getElementById("operatorMsgInput").readOnly, true, "composer MUST stay read-only on late progress_updated");
+  assert.strictEqual(doc.getElementById("operatorMsgInput").value, "DRAFT_ORD1_MUST_STAY_READONLY", "draft intact after late progress_updated");
+  assert.strictEqual(doc.getElementById("projectSendMsgBtn"), null, "send button MUST NOT reappear on closed project");
+
+  doc.getElementById("reviewTab_1").click();
+  assert(!hasElapsedTimer(byId.appRoot), "timer MUST NOT reappear in single-session tab on late progress_updated");
+  doc.getElementById("reviewTab_all").click();
+
+  // Now deliver SSE event #2 (project_approved) while GET recovers to 200:
+  mode1 = "closed";
+  activeES.emit("room_update", DATA.evs1[1]);
+  await new Promise(r => setTimeout(r, 15));
+
+  const feed1 = doc.getElementById("projectUnifiedFeed").textContent;
+  assert.strictEqual(countOcc(feed1, "ORD1_FINAL_APPROVED"), 1, "final approval shown once in feed");
+  assert.strictEqual(doc.getElementById("projectStandaloneCompletionCard"), null, "no duplicate completion card");
+  assert.strictEqual(doc.getElementById("operatorMsgInput").readOnly, true, "draft remains read-only after project_approved");
+  assert.strictEqual(doc.getElementById("operatorMsgInput").value, "DRAFT_ORD1_MUST_STAY_READONLY", "draft remains intact");
+  assert(!byId.appRoot.textContent.includes("неполная история") && !byId.appRoot.textContent.includes("HTTP 503"), "history complete after 200");
+
+  // --- Order 2: Navigate to /p/p-ord2, type draft, deliver project_approved FIRST, then out-of-order progress_updated SECOND ---
+  win.location.pathname = "/p/p-ord2";
+  winListeners.popstate[0]({ state: null });
+  await new Promise(r => setTimeout(r, 15));
+
+  const ta2 = doc.getElementById("operatorMsgInput");
+  ta2.value = "DRAFT_ORD2_REVERSED_EVENTS";
+  ta2.trigger("input");
+  mode2 = "closed";
+
+  activeES.emit("room_update", DATA.evs2[1]);
+  activeES.emit("room_update", DATA.evs2[0]);
+  await new Promise(r => setTimeout(r, 15));
+
+  assert(!byId.appRoot.textContent.includes("В работе"), "out-of-order progress_updated after project_approved never reopens project");
+  assert(!hasElapsedTimer(byId.appRoot), "zero timers after reversed events");
+  assert.strictEqual(countOcc(doc.getElementById("projectUnifiedFeed").textContent, "ORD2_FINAL_APPROVED"), 1, "final approval shown once");
+  assert.strictEqual(doc.getElementById("operatorMsgInput").readOnly, true, "draft read-only on p-ord2");
+  assert.strictEqual(doc.getElementById("operatorMsgInput").value, "DRAFT_ORD2_REVERSED_EVENTS", "draft preserved on p-ord2");
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
