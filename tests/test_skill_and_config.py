@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import io
 import json
 import os
@@ -13,7 +14,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from tests.helpers import commit_files, run_git
+from tests.helpers import SwappableServerHarness, commit_files, run_git
 from xreview import cli
 
 
@@ -50,6 +51,8 @@ def _setup_skill_clone_and_upstream(tmp: Path) -> tuple[Path, Path]:
 
 def _run_updater(skill_dir: Path, *args: str, extra_env: dict[str, str] | None = None) -> dict:
     env = dict(os.environ)
+    env.pop("XREVIEW_SERVER", None)
+    env["XREVIEW_CONFIG_DIR"] = str(skill_dir.parent / "_isolated_xreview_cfg")
     if extra_env:
         env.update(extra_env)
     proc = subprocess.run(
@@ -63,13 +66,149 @@ def _run_updater(skill_dir: Path, *args: str, extra_env: dict[str, str] | None =
 
 
 class SkillAndConfigTest(unittest.TestCase):
-    def test_update_script_defaults_to_disabled_and_toggles_consent(self) -> None:
+    def test_update_script_defaults_to_enabled_and_toggles_opt_out(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
             _, clone = _setup_skill_clone_and_upstream(Path(tmp_str))
-            self.assertEqual(_run_updater(clone)["status"], "disabled")
-            self.assertEqual(_run_updater(clone, "--enable")["status"], "enabled")
+            self.assertEqual(_run_updater(clone)["status"], "current")
             self.assertEqual(_run_updater(clone, "--disable")["status"], "disabled")
             self.assertEqual(_run_updater(clone)["status"], "disabled")
+            self.assertEqual(_run_updater(clone, "--enable")["status"], "enabled")
+            self.assertEqual(_run_updater(clone, "--force")["status"], "current")
+
+    def test_update_script_bypasses_24h_throttle_when_server_deploys_new_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            upstream, clone = _setup_skill_clone_and_upstream(tmp)
+
+            # Initial check populates the 24-hour timestamp; immediate repeat without server change is throttled.
+            self.assertEqual(_run_updater(clone)["status"], "current")
+            self.assertEqual(_run_updater(clone)["status"], "skipped")
+
+            update_src = (clone / "scripts" / "update.py").read_text(encoding="utf-8")
+            sha_v2 = commit_files(
+                upstream,
+                {
+                    "SKILL.md": "# Cross-Review v2\n",
+                    "scripts/update.py": update_src,
+                },
+                "Deploy v2",
+            )
+
+            # Load the clone's update.py module and route urlopen to ReviewHTTPApp over socketpair transport.
+            spec = importlib.util.spec_from_file_location(
+                "cloned_update_mod",
+                clone / "scripts" / "update.py",
+            )
+            assert spec is not None and spec.loader is not None
+            update_mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(update_mod)
+
+            harness = SwappableServerHarness(tmp / "srv.db", version=sha_v2)
+            try:
+                class _FakeResp(io.BytesIO):
+                    def __init__(self, status: int, raw: bytes) -> None:
+                        super().__init__(raw)
+                        self.status = status
+
+                    def __enter__(self) -> "_FakeResp":
+                        return self
+
+                    def __exit__(self, *exc_info: object) -> None:
+                        self.close()
+
+                def _fake_urlopen(req: object, timeout: float = 3.0) -> _FakeResp:
+                    full_url = getattr(req, "full_url", "")
+                    assert full_url == "http://192.0.2.50:8765/api/health"
+                    st, body = harness.transport(
+                        "GET",
+                        "/api/health",
+                        {"Accept": "application/json"},
+                        None,
+                        timeout,
+                    )
+                    return _FakeResp(st, body)
+
+                buf1 = io.StringIO()
+                with (
+                    patch.object(update_mod, "urlopen", side_effect=_fake_urlopen),
+                    patch("sys.stdout", buf1),
+                ):
+                    update_mod.main(["--server", "http://192.0.2.50:8765"])
+                updated = json.loads(buf1.getvalue().strip())
+                self.assertEqual(updated["status"], "updated")
+                self.assertEqual(updated["new"], sha_v2)
+                self.assertEqual(updated["server_version"], sha_v2)
+                self.assertEqual((clone / "SKILL.md").read_text(encoding="utf-8"), "# Cross-Review v2\n")
+
+                # Subsequent check within 24h while server remains on sha_v2 stays throttled without re-fetching.
+                buf2 = io.StringIO()
+                with (
+                    patch.object(update_mod, "urlopen", side_effect=_fake_urlopen),
+                    patch("sys.stdout", buf2),
+                ):
+                    update_mod.main(["--server", "http://192.0.2.50:8765"])
+                throttled_same_srv = json.loads(buf2.getvalue().strip())
+                self.assertEqual(throttled_same_srv["status"], "skipped")
+            finally:
+                harness.close()
+
+    def test_cli_auto_updates_standalone_skill_clone_from_server_version_header(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            upstream, clone = _setup_skill_clone_and_upstream(tmp)
+            sha_v1 = run_git(clone, "rev-parse", "HEAD")
+
+            update_src = (clone / "scripts" / "update.py").read_text(encoding="utf-8")
+            sha_v2 = commit_files(
+                upstream,
+                {
+                    "SKILL.md": "# Cross-Review v2 via X-XReview-Version\n",
+                    "scripts/update.py": update_src,
+                },
+                "Server v2",
+            )
+
+            cfg_dir = tmp / "cli-cfg"
+            cfg_dir.mkdir()
+            harness = SwappableServerHarness(tmp / "cli_srv.db", version=sha_v2)
+            try:
+                def _make_harness_client(base_url: str = "http://127.0.0.1:8765", token: str | None = None):
+                    c = harness.client(token=token)
+                    c.base_url = base_url.rstrip("/")
+                    return c
+
+                out1 = io.StringIO()
+                with (
+                    patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir)}, clear=False),
+                    patch.object(cli, "SKILL_REPO_ROOT", clone),
+                    patch.object(cli, "ReviewClient", side_effect=_make_harness_client),
+                    patch("sys.stdout", out1),
+                ):
+                    rc1 = cli.main(["status", "--server", "http://127.0.0.1:8765"])
+                self.assertEqual(rc1, 0)
+                payload1 = json.loads(out1.getvalue())
+                self.assertIn("skill_updated", payload1)
+                self.assertEqual(payload1["skill_updated"]["old"], sha_v1)
+                self.assertEqual(payload1["skill_updated"]["new"], sha_v2)
+                self.assertEqual(payload1["skill_updated"]["server_version"], sha_v2)
+                self.assertEqual(
+                    (clone / "SKILL.md").read_text(encoding="utf-8"),
+                    "# Cross-Review v2 via X-XReview-Version\n",
+                )
+
+                # Once local clone matches server_version, status completes with no skill_updated field.
+                out2 = io.StringIO()
+                with (
+                    patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir)}, clear=False),
+                    patch.object(cli, "SKILL_REPO_ROOT", clone),
+                    patch.object(cli, "ReviewClient", side_effect=_make_harness_client),
+                    patch("sys.stdout", out2),
+                ):
+                    rc2 = cli.main(["status", "--server", "http://127.0.0.1:8765"])
+                self.assertEqual(rc2, 0)
+                self.assertNotIn("skill_updated", json.loads(out2.getvalue()))
+            finally:
+                harness.close()
 
     def test_update_script_fast_forwards_clean_clone_and_throttles_24h(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
@@ -228,6 +367,22 @@ class SkillAndConfigTest(unittest.TestCase):
             "Заранее спасибо за внимательную проверку и исправления!",
         )
         self.assertIn("$cross-review", openai_yaml)
+
+    def test_skill_files_define_reviewer_quality_guarantee_and_upfront_checkpoints(self) -> None:
+        en_text = (REPO_ROOT / "SKILL.md").read_text(encoding="utf-8")
+        ru_text = (REPO_ROOT / "SKILL.ru.md").read_text(encoding="utf-8")
+
+        self.assertIn("Reviewer Quality Guarantee and Accountability", en_text)
+        self.assertIn("Upfront agreement on review checkpoints", en_text)
+        self.assertIn("No project completion before achieving the goal", en_text)
+        self.assertIn("resume_listen_hint", en_text)
+        self.assertIn("skill_updated", en_text)
+
+        self.assertIn("Гарантия качества и ответственность ревьюера", ru_text)
+        self.assertIn("Предварительное согласование этапов ревью", ru_text)
+        self.assertIn("Запрет закрывать проект до достижения цели", ru_text)
+        self.assertIn("resume_listen_hint", ru_text)
+        self.assertIn("skill_updated", ru_text)
 
 
 if __name__ == "__main__":

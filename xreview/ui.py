@@ -186,6 +186,79 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       font-weight: 500;
       flex-shrink: 0;
     }
+    .top-screen-nav {
+      display: inline-flex;
+      align-items: center;
+      background: #0b1019;
+      border: 1px solid #243145;
+      border-radius: 9px;
+      padding: 2px;
+      gap: 2px;
+    }
+    .top-screen-btn {
+      background: transparent;
+      border: none;
+      color: #93a3b8;
+      font-size: 12.5px;
+      font-weight: 650;
+      padding: 5px 12px;
+      border-radius: 7px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .top-screen-btn:hover {
+      color: #e6edf3;
+    }
+    .top-screen-btn.active {
+      background: #1b283d;
+      color: #f0f6fc;
+    }
+    .screen-switcher {
+      display: inline-flex;
+      align-items: center;
+      background: #101622;
+      border: 1px solid #253347;
+      border-radius: 11px;
+      padding: 4px;
+      gap: 4px;
+      margin-bottom: 16px;
+      flex-wrap: wrap;
+    }
+    .screen-switch-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      background: transparent;
+      border: 1px solid transparent;
+      color: #94a3b8;
+      font-size: 13.5px;
+      font-weight: 700;
+      padding: 7px 15px;
+      border-radius: 8px;
+      cursor: pointer;
+    }
+    .screen-switch-btn:hover {
+      color: #f0f6fc;
+    }
+    .screen-switch-btn.active {
+      background: #1b283d;
+      border-color: #388bfd;
+      color: #f0f6fc;
+    }
+    .screen-switch-count {
+      font-size: 11.5px;
+      font-weight: 650;
+      padding: 1px 7px;
+      border-radius: 999px;
+      background: #0d131f;
+      border: 1px solid #263449;
+      color: #9fb0c7;
+    }
+    .screen-switch-btn.active .screen-switch-count {
+      background: #11223b;
+      border-color: #2f5685;
+      color: #cae8ff;
+    }
     .filter-tabs {
       display: inline-flex;
       align-items: center;
@@ -1720,6 +1793,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             </svg>
             <span>Cross-Review</span>
           </button>
+          <nav class="top-screen-nav" id="topScreenNav" aria-label="Экраны панели">
+            <button type="button" class="top-screen-btn active" id="navProjectsScreenBtn">Проекты</button>
+            <button type="button" class="top-screen-btn" id="navSessionsScreenBtn">Разовые сессии</button>
+          </nav>
           <span class="brand-tag" id="topCountTag">загрузка...</span>
         </div>
         <div class="brand-right">
@@ -1748,7 +1825,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     const projectReqCounterById = new Map();
     let needsLogin = false;
     let eventSource = null;
-    let overviewFilter = "active";
+    const overviewFilterByScreen = { projects: "active", sessions: "active" };
     let mentionMenuIndex = 0;
     let activeMentionRefreshFn = null;
     const openDetailsKeys = new Set();
@@ -1942,6 +2019,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       return m ? m[1] : null;
     }
 
+    function currentOverviewScreen() {
+      return /^\\/sessions\\/?$/.test(String(window.location.pathname || "")) ? "sessions" : "projects";
+    }
+
     function formatProjectHeading(proj) {
       if (!proj) return "";
       const base = String(proj.title || "").trim();
@@ -2021,16 +2102,20 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         }
       }
       const activeProj = projects.find((p) => p.status !== "completed");
+      if (currentOverviewScreen() === "sessions") {
+        const activeWithSub = rooms.find((r) => !r.project_id && r.ball !== "done" && String(r.subtask || "").trim());
+        if (activeWithSub) {
+          document.title = formatChatHeading(activeWithSub) + " — Cross-Review";
+          return;
+        }
+        document.title = "Разовые сессии — Cross-Review";
+        return;
+      }
       if (activeProj) {
         document.title = formatProjectHeading(activeProj) + " — Cross-Review";
         return;
       }
-      const activeWithSub = rooms.find((r) => !r.project_id && r.ball !== "done" && String(r.subtask || "").trim());
-      if (activeWithSub) {
-        document.title = formatChatHeading(activeWithSub) + " — Cross-Review";
-        return;
-      }
-      document.title = "Cross-Review — Чаты и переходы";
+      document.title = "Проекты — Cross-Review";
     }
 
     function applyRouteChange(roomId, projectId) {
@@ -2052,8 +2137,29 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
     }
 
+    function navigateToScreen(screen) {
+      const nextScreen = screen === "sessions" ? "sessions" : "projects";
+      const targetPath = nextScreen === "sessions" ? "/sessions" : "/";
+      if (createFormOpen) {
+        createFormMode = nextScreen === "sessions" ? "room" : "project";
+      }
+      const alreadyOnTargetOverview = (
+        !currentRouteRoomId()
+        && !currentRouteProjectId()
+        && currentOverviewScreen() === nextScreen
+      );
+      if (!alreadyOnTargetOverview && window.location.pathname !== targetPath) {
+        window.history.pushState({ overviewScreen: nextScreen }, "", targetPath);
+      }
+      applyRouteChange(null, null);
+    }
+
     function navigateTo(roomId) {
-      const targetPath = roomId ? ("/r/" + encodeURIComponent(roomId)) : "/";
+      if (!roomId) {
+        navigateToScreen("projects");
+        return;
+      }
+      const targetPath = "/r/" + encodeURIComponent(roomId);
       if (window.location.pathname !== targetPath) {
         window.history.pushState(null, "", targetPath);
       }
@@ -2081,6 +2187,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     window.addEventListener("popstate", (ev) => {
       const projId = currentRouteProjectId();
+      const roomId = currentRouteRoomId();
       if (projId) {
         const st = (ev && ev.state !== undefined) ? ev.state : (window.history && window.history.state);
         if (st && st.selectedReviewRoomId) {
@@ -2088,8 +2195,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         } else {
           selectedProjectReviewByProject.delete(projId);
         }
+      } else if (!roomId && createFormOpen) {
+        createFormMode = currentOverviewScreen() === "sessions" ? "room" : "project";
       }
-      applyRouteChange(currentRouteRoomId(), projId);
+      applyRouteChange(roomId, projId);
     });
 
     function formatClock(tsSec) {
@@ -3262,9 +3371,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     function renderTopBar() {
       const standaloneRooms = rooms.filter((r) => !r.project_id);
       const activeRoomsList = standaloneRooms.filter((r) => r.ball !== "done");
-      const activeProjList = projects.filter((p) => p.status !== "completed");
-      const activeTotal = activeRoomsList.length + activeProjList.length;
-      const doneTotal = (standaloneRooms.length - activeRoomsList.length) + (projects.length - activeProjList.length);
+      const activeProjList = projects.filter((p) => p.status !== "completed" && p.phase !== "completed");
       const countTag = document.getElementById("topCountTag");
       if (needsLogin) {
         countTag.textContent = "требуется вход";
@@ -3273,11 +3380,31 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           + " · сессий: " + activeRoomsList.length + "/" + standaloneRooms.length;
       }
 
+      const routeProjId = currentRouteProjectId();
+      const routeId = currentRouteRoomId();
+      const navProjBtn = document.getElementById("navProjectsScreenBtn");
+      const navSessBtn = document.getElementById("navSessionsScreenBtn");
+      if (navProjBtn && navSessBtn) {
+        let activeScreenCtx = currentOverviewScreen();
+        if (routeProjId) {
+          activeScreenCtx = "projects";
+        } else if (routeId) {
+          const curR = mergeRoomForDetailView(routeId);
+          activeScreenCtx = (curR && curR.project_id) ? "projects" : "sessions";
+        }
+        navProjBtn.textContent = needsLogin
+          ? "Проекты"
+          : ("Проекты (" + activeProjList.length + "/" + projects.length + ")");
+        navSessBtn.textContent = needsLogin
+          ? "Разовые сессии"
+          : ("Разовые сессии (" + activeRoomsList.length + "/" + standaloneRooms.length + ")");
+        navProjBtn.className = "top-screen-btn" + (activeScreenCtx === "projects" ? " active" : "");
+        navSessBtn.className = "top-screen-btn" + (activeScreenCtx === "sessions" ? " active" : "");
+      }
+
       const topRoles = document.getElementById("topRoomRoles");
       if (topRoles) {
         topRoles.replaceChildren();
-        const routeProjId = currentRouteProjectId();
-        const routeId = currentRouteRoomId();
         if (!needsLogin && routeProjId) {
           const proj = mergeProjectForDetailView(routeProjId);
           if (proj) {
@@ -3451,9 +3578,15 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
 
     function openCreateForm(mode) {
-      createFormMode = mode === "room" ? "room" : "project";
+      const targetMode = mode === "room" ? "room" : "project";
+      const targetScreen = targetMode === "room" ? "sessions" : "projects";
+      createFormMode = targetMode;
       createFormOpen = true;
-      render();
+      if (currentRouteRoomId() || currentRouteProjectId() || currentOverviewScreen() !== targetScreen) {
+        navigateToScreen(targetScreen);
+      } else {
+        render();
+      }
       const targetInputId = createFormMode === "project" ? "createProjTitleInput" : "createRoomTitleInput";
       const inp = document.getElementById(targetInputId);
       if (inp && !inp.disabled) inp.focus();
@@ -3588,8 +3721,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       tabProj.className = "create-mode-tab" + (mode === "project" ? " active" : "");
       tabProj.textContent = "Проект (/p/…)";
       tabProj.addEventListener("click", () => {
-        createFormMode = "project";
-        render();
+        openCreateForm("project");
       });
 
       const tabRoom = document.createElement("button");
@@ -3598,8 +3730,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       tabRoom.className = "create-mode-tab" + (mode === "room" ? " active" : "");
       tabRoom.textContent = "Разовая сессия (/r/…)";
       tabRoom.addEventListener("click", () => {
-        createFormMode = "room";
-        render();
+        openCreateForm("room");
       });
       modeTabs.append(tabProj, tabRoom);
 
@@ -3948,6 +4079,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
 
     function renderOverview(root) {
+      const screen = currentOverviewScreen();
+      const curFilter = overviewFilterByScreen[screen] || "active";
       const linkedRoomsByProject = new Map();
       rooms.forEach((r) => {
         if (!r || !r.project_id) return;
@@ -3975,18 +4108,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const doneRooms = standaloneRooms.filter((r) => r.ball === "done");
       const activeProjects = projects.filter((p) => !isProjCompleted(p));
       const doneProjects = projects.filter((p) => isProjCompleted(p));
-      const totalItemsCount = standaloneRooms.length + projects.length;
-      const activeTotalCount = activeRooms.length + activeProjects.length;
       const doneProjectsCount = doneProjects.length;
       const doneRoomsCount = doneRooms.length;
-      const doneTotalCount = doneProjectsCount + doneRoomsCount;
 
       const pausedRoomsCount = activeRooms.filter((r) => r.ball === "operator_dev" || r.ball === "operator_rev").length;
       const pausedProjCount = activeProjects.filter((p) => {
         const ar = p.active_room;
         return Boolean(ar && (ar.ball === "operator_dev" || ar.ball === "operator_rev"));
       }).length;
-      const pausedCount = pausedRoomsCount + pausedProjCount;
 
       const inProgressRooms = activeRooms.filter((r) => resolveWorkState(r) === "in_progress").length;
       const inProgressProjs = activeProjects.filter((p) => {
@@ -4009,60 +4138,97 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         return !p.developer_client || !hasPlan;
       }).length;
 
-      const visibleProjects = sortProjects(
-        overviewFilter === "active"
-          ? activeProjects
-          : (overviewFilter === "done" ? doneProjects : projects)
-      );
-      const visibleRooms = sortRooms(
-        overviewFilter === "active"
-          ? activeRooms
-          : (overviewFilter === "done" ? doneRooms : standaloneRooms)
-      );
+      const screenBar = document.createElement("div");
+      screenBar.id = "overviewScreenSwitcher";
+      screenBar.className = "screen-switcher";
+
+      const scrProjBtn = document.createElement("button");
+      scrProjBtn.type = "button";
+      scrProjBtn.id = "screenProjectsBtn";
+      scrProjBtn.className = "screen-switch-btn" + (screen === "projects" ? " active" : "");
+      const scrProjLbl = document.createElement("span");
+      scrProjLbl.textContent = "Проекты";
+      const scrProjCnt = document.createElement("span");
+      scrProjCnt.className = "screen-switch-count";
+      scrProjCnt.textContent = activeProjects.length + "/" + projects.length;
+      scrProjBtn.append(scrProjLbl, scrProjCnt);
+      scrProjBtn.addEventListener("click", () => navigateToScreen("projects"));
+
+      const scrSessBtn = document.createElement("button");
+      scrSessBtn.type = "button";
+      scrSessBtn.id = "screenSessionsBtn";
+      scrSessBtn.className = "screen-switch-btn" + (screen === "sessions" ? " active" : "");
+      const scrSessLbl = document.createElement("span");
+      scrSessLbl.textContent = "Разовые сессии";
+      const scrSessCnt = document.createElement("span");
+      scrSessCnt.className = "screen-switch-count";
+      scrSessCnt.textContent = activeRooms.length + "/" + standaloneRooms.length;
+      scrSessBtn.append(scrSessLbl, scrSessCnt);
+      scrSessBtn.addEventListener("click", () => navigateToScreen("sessions"));
+
+      screenBar.append(scrProjBtn, scrSessBtn);
+      root.appendChild(screenBar);
+
+      const isProjectsScreen = screen === "projects";
+      const screenActiveCount = isProjectsScreen ? activeProjects.length : activeRooms.length;
+      const screenDoneCount = isProjectsScreen ? doneProjectsCount : doneRoomsCount;
+      const screenTotalCount = isProjectsScreen ? projects.length : standaloneRooms.length;
+      const screenPausedCount = isProjectsScreen ? pausedProjCount : pausedRoomsCount;
+      const screenInProgressCount = isProjectsScreen ? inProgressProjs : inProgressRooms;
+      const screenWaitingCount = isProjectsScreen ? waitingPickupProjs : waitingPickupRooms;
 
       const head = document.createElement("div");
       head.className = "section-head";
       const h1 = document.createElement("h1");
       h1.className = "section-title";
-      h1.textContent = overviewFilter === "active"
-        ? "Активные ревью и проекты"
-        : (overviewFilter === "done" ? "Завершённые ревью и проекты" : "Все проекты и сессии кросс-ревью");
+      if (isProjectsScreen) {
+        h1.textContent = curFilter === "active"
+          ? "Активные проекты"
+          : (curFilter === "done" ? "Завершённые проекты" : "Все проекты");
+      } else {
+        h1.textContent = curFilter === "active"
+          ? "Активные разовые сессии"
+          : (curFilter === "done" ? "Завершённые разовые сессии" : "Все разовые сессии");
+      }
 
       const headRight = document.createElement("div");
       headRight.className = "section-head-right";
 
-      if (activeTotalCount > 0) {
+      if (screenActiveCount > 0) {
         const stats = document.createElement("div");
         stats.className = "overview-stats";
-        if (pausedCount > 0) {
+        if (screenPausedCount > 0) {
           const pAlert = document.createElement("span");
           pAlert.className = "stat-pill is-alert";
-          pAlert.textContent = "Нужен ответ человека: " + pausedCount;
+          pAlert.textContent = "Нужен ответ человека: " + screenPausedCount;
           stats.appendChild(pAlert);
         }
         const pWork = document.createElement("span");
         pWork.className = "stat-pill";
-        pWork.textContent = "В работе: " + (inProgressRooms + inProgressProjs) + " · ожидает подхвата: " + (waitingPickupRooms + waitingPickupProjs);
+        pWork.textContent = "В работе: " + screenInProgressCount + " · ожидает подхвата: " + screenWaitingCount;
         stats.appendChild(pWork);
         headRight.appendChild(stats);
       }
 
       const createGroup = document.createElement("div");
       createGroup.className = "create-trigger-group";
-      const newProjBtn = document.createElement("button");
-      newProjBtn.type = "button";
-      newProjBtn.id = "openCreateProjectBtn";
-      newProjBtn.className = "create-btn-primary";
-      newProjBtn.textContent = "+ Новый проект";
-      newProjBtn.addEventListener("click", () => openCreateForm("project"));
-
-      const newRoomBtn = document.createElement("button");
-      newRoomBtn.type = "button";
-      newRoomBtn.id = "openCreateRoomBtn";
-      newRoomBtn.className = "create-btn-secondary";
-      newRoomBtn.textContent = "+ Разовая сессия";
-      newRoomBtn.addEventListener("click", () => openCreateForm("room"));
-      createGroup.append(newProjBtn, newRoomBtn);
+      if (isProjectsScreen) {
+        const newProjBtn = document.createElement("button");
+        newProjBtn.type = "button";
+        newProjBtn.id = "openCreateProjectBtn";
+        newProjBtn.className = "create-btn-primary";
+        newProjBtn.textContent = "+ Новый проект";
+        newProjBtn.addEventListener("click", () => openCreateForm("project"));
+        createGroup.appendChild(newProjBtn);
+      } else {
+        const newRoomBtn = document.createElement("button");
+        newRoomBtn.type = "button";
+        newRoomBtn.id = "openCreateRoomBtn";
+        newRoomBtn.className = "create-btn-primary";
+        newRoomBtn.textContent = "+ Разовая сессия";
+        newRoomBtn.addEventListener("click", () => openCreateForm("room"));
+        createGroup.appendChild(newRoomBtn);
+      }
       headRight.appendChild(createGroup);
 
       const filterBar = document.createElement("div");
@@ -4070,30 +4236,30 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const btnActive = document.createElement("button");
       btnActive.type = "button";
       btnActive.id = "filterActiveBtn";
-      btnActive.className = "filter-tab" + (overviewFilter === "active" ? " active" : "");
-      btnActive.textContent = "Только активные (" + activeTotalCount + ")";
+      btnActive.className = "filter-tab" + (curFilter === "active" ? " active" : "");
+      btnActive.textContent = "Только активные (" + screenActiveCount + ")";
       btnActive.addEventListener("click", () => {
-        overviewFilter = "active";
+        overviewFilterByScreen[screen] = "active";
         render();
       });
 
       const btnDone = document.createElement("button");
       btnDone.type = "button";
       btnDone.id = "filterDoneBtn";
-      btnDone.className = "filter-tab" + (overviewFilter === "done" ? " active" : "");
-      btnDone.textContent = "Только завершённые (" + doneTotalCount + ")";
+      btnDone.className = "filter-tab" + (curFilter === "done" ? " active" : "");
+      btnDone.textContent = "Только завершённые (" + screenDoneCount + ")";
       btnDone.addEventListener("click", () => {
-        overviewFilter = "done";
+        overviewFilterByScreen[screen] = "done";
         render();
       });
 
       const btnAll = document.createElement("button");
       btnAll.type = "button";
       btnAll.id = "filterAllBtn";
-      btnAll.className = "filter-tab" + (overviewFilter === "all" ? " active" : "");
-      btnAll.textContent = "Все (" + totalItemsCount + ")";
+      btnAll.className = "filter-tab" + (curFilter === "all" ? " active" : "");
+      btnAll.textContent = "Все (" + screenTotalCount + ")";
       btnAll.addEventListener("click", () => {
-        overviewFilter = "all";
+        overviewFilterByScreen[screen] = "all";
         render();
       });
       filterBar.append(btnActive, btnDone, btnAll);
@@ -4106,197 +4272,217 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         root.appendChild(renderCreatePanel());
       }
 
-      // Zone 1: Projects (/p/<id>) with nested linked review sessions
-      const projZone = document.createElement("section");
-      projZone.id = "overviewProjectsZone";
-      projZone.className = "overview-zone";
-      const projZoneHead = document.createElement("div");
-      projZoneHead.className = "zone-head";
-      const projTitleWrap = document.createElement("div");
-      projTitleWrap.className = "zone-title-wrap";
-      const projH2 = document.createElement("h2");
-      projH2.className = "zone-title";
-      projH2.textContent = "Проекты";
-      const projCountPill = document.createElement("span");
-      projCountPill.className = "zone-count-pill";
-      projCountPill.textContent = overviewFilter === "active"
-        ? ("активных: " + activeProjects.length + (doneProjectsCount > 0 ? (" · завершено: " + doneProjectsCount) : ""))
-        : (overviewFilter === "done"
-          ? ("завершено: " + doneProjectsCount + (activeProjects.length > 0 ? (" · активных: " + activeProjects.length) : ""))
-          : ("всего: " + projects.length));
-      projTitleWrap.append(projH2, projCountPill);
-      projZoneHead.appendChild(projTitleWrap);
-      projZone.appendChild(projZoneHead);
+      if (isProjectsScreen) {
+        const visibleProjects = sortProjects(
+          curFilter === "active"
+            ? activeProjects
+            : (curFilter === "done" ? doneProjects : projects)
+        );
+        const projZone = document.createElement("section");
+        projZone.id = "overviewProjectsZone";
+        projZone.className = "overview-zone";
+        const projZoneHead = document.createElement("div");
+        projZoneHead.className = "zone-head";
+        const projTitleWrap = document.createElement("div");
+        projTitleWrap.className = "zone-title-wrap";
+        const projH2 = document.createElement("h2");
+        projH2.className = "zone-title";
+        projH2.textContent = "Проекты";
+        const projCountPill = document.createElement("span");
+        projCountPill.className = "zone-count-pill";
+        projCountPill.textContent = curFilter === "active"
+          ? ("активных: " + activeProjects.length + (doneProjectsCount > 0 ? (" · завершено: " + doneProjectsCount) : ""))
+          : (curFilter === "done"
+            ? ("завершено: " + doneProjectsCount + (activeProjects.length > 0 ? (" · активных: " + activeProjects.length) : ""))
+            : ("всего: " + projects.length));
+        projTitleWrap.append(projH2, projCountPill);
+        projZoneHead.appendChild(projTitleWrap);
+        projZone.appendChild(projZoneHead);
 
-      if (visibleProjects.length === 0) {
-        const emptyProj = document.createElement("div");
-        emptyProj.className = "zone-empty-card";
-        const msg = document.createElement("span");
-        if (overviewFilter === "done") {
-          msg.textContent = activeProjects.length > 0
-            ? ("Завершённых проектов пока нет (активных: " + activeProjects.length + ").")
-            : "Завершённых проектов пока нет.";
-        } else if (projects.length === 0) {
-          msg.textContent = "Проектов пока нет. Заведи проект для многоэтапной разработки с картой «Сделано / Осталось» и автоматическими связанными сессиями ревью.";
-        } else {
-          msg.textContent = "Активных проектов сейчас нет (завершённых: " + doneProjectsCount + ").";
-        }
-        const actWrap = document.createElement("div");
-        actWrap.className = "zone-empty-actions";
-        if (projects.length > 0 && overviewFilter === "active") {
-          const showDoneP = document.createElement("button");
-          showDoneP.type = "button";
-          showDoneP.className = "copy-btn";
-          showDoneP.textContent = "Показать завершённые (" + doneProjectsCount + ")";
-          showDoneP.addEventListener("click", () => {
-            overviewFilter = "done";
-            render();
-          });
-          actWrap.appendChild(showDoneP);
-        } else if (activeProjects.length > 0 && overviewFilter === "done") {
-          const showActiveP = document.createElement("button");
-          showActiveP.type = "button";
-          showActiveP.className = "copy-btn";
-          showActiveP.textContent = "Показать активные (" + activeProjects.length + ")";
-          showActiveP.addEventListener("click", () => {
-            overviewFilter = "active";
-            render();
-          });
-          actWrap.appendChild(showActiveP);
-        }
-        if (overviewFilter !== "done") {
-          const addProjInline = document.createElement("button");
-          addProjInline.type = "button";
-          addProjInline.className = "create-btn-primary";
-          addProjInline.textContent = "+ Завести проект";
-          addProjInline.addEventListener("click", () => openCreateForm("project"));
-          actWrap.appendChild(addProjInline);
-        }
-        emptyProj.append(msg, actWrap);
-        projZone.appendChild(emptyProj);
-      } else {
-        const projList = document.createElement("div");
-        projList.className = "room-list";
-        visibleProjects.forEach((proj) => {
-          const info = describeProjectStatus(proj);
-          const sum = describeProjectOverviewSummary(proj);
-          const ar = proj.active_room;
-          const linkedSessions = linkedRoomsByProject.get(proj.project_id) || [];
-
-          const card = document.createElement("div");
-          card.id = "projectCard_" + proj.project_id;
-          card.className = "room-card" + (info.tone === "tone-op" && proj.status !== "completed" ? " is-op" : "");
-          card.addEventListener("click", () => navigateToProject(proj.project_id));
-
-          const top = document.createElement("div");
-          top.className = "room-top";
-
-          const titleWrap = document.createElement("div");
-          titleWrap.className = "room-title-wrap";
-          const title = document.createElement("h3");
-          title.className = "room-title";
-          populateProjectHeadingNode(title, proj, true);
-          const meta = document.createElement("div");
-          meta.className = "room-meta";
-          makeRoleBadgesNodes(proj, {
-            effectiveBall: ar ? ar.ball : null,
-            phase: proj.phase,
-            cliAuthorConnected: Boolean(proj.cli_author_connected),
-            cliReviewerConnected: Boolean(proj.cli_reviewer_connected)
-          }).forEach((b) => meta.appendChild(b));
-          titleWrap.append(title, meta);
-
-          const badge = document.createElement("div");
-          badge.className = "ball-badge " + info.tone;
-          const dot = document.createElement("span");
-          dot.className = "ball-chip-dot" + (info.hollowDot ? " is-hollow" : "");
-          const bText = document.createElement("span");
-          bText.className = "ball-chip-who";
-          bText.textContent = info.badge;
-          const bTime = document.createElement("span");
-          bTime.className = "ball-badge-time mono ball-chip-who";
-          if (proj.status === "completed") {
-            bTime.textContent = "(сессий: " + proj.review_count + ")";
+        if (visibleProjects.length === 0) {
+          const emptyProj = document.createElement("div");
+          emptyProj.className = "zone-empty-card";
+          const msg = document.createElement("span");
+          if (curFilter === "done") {
+            msg.textContent = activeProjects.length > 0
+              ? ("Завершённых проектов пока нет (активных: " + activeProjects.length + ").")
+              : "Завершённых проектов пока нет.";
+          } else if (projects.length === 0) {
+            msg.textContent = "Проектов пока нет. Заведи проект для многоэтапной разработки с картой «Сделано / Осталось» и автоматическими связанными сессиями ревью.";
           } else {
-            bTime.classList.add("js-elapsed");
-            bTime.dataset.since = String(info.since || "");
-            bTime.textContent = "(" + formatDuration(info.since) + ")";
+            msg.textContent = "Активных проектов сейчас нет (завершённых: " + doneProjectsCount + ").";
           }
-          badge.append(dot, bText, bTime);
-          top.append(titleWrap, badge);
-
-          const grid = makeSummaryGrid(sum.leftLabel, sum.leftText, sum.rightLabel, sum.rightText);
-          card.append(top, grid);
-
-          const linkedBox = document.createElement("div");
-          linkedBox.className = "linked-sessions-box";
-          const linkedHead = document.createElement("div");
-          linkedHead.className = "linked-sessions-head";
-          linkedHead.textContent = "Связанные сессии кросс-ревью (" + linkedSessions.length + ")";
-          linkedBox.appendChild(linkedHead);
-
-          if (linkedSessions.length === 0) {
-            const linkedEmpty = document.createElement("div");
-            linkedEmpty.className = "linked-sessions-empty";
-            linkedEmpty.textContent = proj.status === "completed"
-              ? "Проект завершён без открытия сессий ревью."
-              : "Сессий пока нет — модель-автор сама откроет Сессию № 1, когда этап будет готов к ревью.";
-            linkedBox.appendChild(linkedEmpty);
-          } else {
-            const chipsRow = document.createElement("div");
-            chipsRow.className = "linked-sessions-list";
-            linkedSessions.forEach((sess) => {
-              const chipMeta = describeLinkedSessionChip(sess, proj);
-              const chipBtn = document.createElement("button");
-              chipBtn.type = "button";
-              chipBtn.id = "linkedSessionChip_" + proj.project_id + "_" + (sess.review_number || sess.room_id);
-              chipBtn.className = "linked-session-chip" + (chipMeta.cls ? (" " + chipMeta.cls) : "");
-              const sDot = document.createElement("span");
-              sDot.className = "linked-session-dot";
-              const sTxt = document.createElement("span");
-              sTxt.textContent = chipMeta.text;
-              chipBtn.append(sDot, sTxt);
-              chipBtn.addEventListener("click", (ev) => {
-                if (ev && typeof ev.stopPropagation === "function") {
-                  ev.stopPropagation();
-                }
-                navigateToProject(proj.project_id, sess.room_id);
-              });
-              chipsRow.appendChild(chipBtn);
+          const actWrap = document.createElement("div");
+          actWrap.className = "zone-empty-actions";
+          if (projects.length > 0 && curFilter === "active") {
+            const showDoneP = document.createElement("button");
+            showDoneP.type = "button";
+            showDoneP.className = "copy-btn";
+            showDoneP.textContent = "Показать завершённые (" + doneProjectsCount + ")";
+            showDoneP.addEventListener("click", () => {
+              overviewFilterByScreen.projects = "done";
+              render();
             });
-            linkedBox.appendChild(chipsRow);
+            actWrap.appendChild(showDoneP);
+          } else if (activeProjects.length > 0 && curFilter === "done") {
+            const showActiveP = document.createElement("button");
+            showActiveP.type = "button";
+            showActiveP.className = "copy-btn";
+            showActiveP.textContent = "Показать активные (" + activeProjects.length + ")";
+            showActiveP.addEventListener("click", () => {
+              overviewFilterByScreen.projects = "active";
+              render();
+            });
+            actWrap.appendChild(showActiveP);
           }
-          card.appendChild(linkedBox);
+          if (standaloneRooms.length > 0) {
+            const goSessBtn = document.createElement("button");
+            goSessBtn.type = "button";
+            goSessBtn.className = "copy-btn";
+            goSessBtn.textContent = "К разовым сессиям (" + standaloneRooms.length + ") →";
+            goSessBtn.addEventListener("click", () => navigateToScreen("sessions"));
+            actWrap.appendChild(goSessBtn);
+          }
+          if (curFilter !== "done") {
+            const addProjInline = document.createElement("button");
+            addProjInline.type = "button";
+            addProjInline.className = "create-btn-primary";
+            addProjInline.textContent = "+ Завести проект";
+            addProjInline.addEventListener("click", () => openCreateForm("project"));
+            actWrap.appendChild(addProjInline);
+          }
+          emptyProj.append(msg, actWrap);
+          projZone.appendChild(emptyProj);
+        } else {
+          const projList = document.createElement("div");
+          projList.className = "room-list";
+          visibleProjects.forEach((proj) => {
+            const info = describeProjectStatus(proj);
+            const sum = describeProjectOverviewSummary(proj);
+            const ar = proj.active_room;
+            const linkedSessions = linkedRoomsByProject.get(proj.project_id) || [];
 
-          const latestOp = proj.latest_operator_message;
-          if (latestOp) {
-            const isTimeoutMsg = latestOp.kind === "opponent_timeout";
-            const arTimedOut = Boolean(ar && ar.opponent_timed_out);
-            if (!isTimeoutMsg || arTimedOut) {
-              const opStrip = document.createElement("div");
-              opStrip.className = "op-note-strip" + (isTimeoutMsg ? " is-timeout-strip" : "");
-              opStrip.textContent = (isTimeoutMsg ? "Автопроверка: " : "Твоё сообщение в проект: ") + String(latestOp.text || "").replace(/\\s+/g, " ");
-              card.appendChild(opStrip);
+            const card = document.createElement("div");
+            card.id = "projectCard_" + proj.project_id;
+            card.className = "room-card" + (info.tone === "tone-op" && proj.status !== "completed" ? " is-op" : "");
+            card.addEventListener("click", () => navigateToProject(proj.project_id));
+
+            const top = document.createElement("div");
+            top.className = "room-top";
+
+            const titleWrap = document.createElement("div");
+            titleWrap.className = "room-title-wrap";
+            const title = document.createElement("h3");
+            title.className = "room-title";
+            populateProjectHeadingNode(title, proj, true);
+            const meta = document.createElement("div");
+            meta.className = "room-meta";
+            makeRoleBadgesNodes(proj, {
+              effectiveBall: ar ? ar.ball : null,
+              phase: proj.phase,
+              cliAuthorConnected: Boolean(proj.cli_author_connected),
+              cliReviewerConnected: Boolean(proj.cli_reviewer_connected)
+            }).forEach((b) => meta.appendChild(b));
+            titleWrap.append(title, meta);
+
+            const badge = document.createElement("div");
+            badge.className = "ball-badge " + info.tone;
+            const dot = document.createElement("span");
+            dot.className = "ball-chip-dot" + (info.hollowDot ? " is-hollow" : "");
+            const bText = document.createElement("span");
+            bText.className = "ball-chip-who";
+            bText.textContent = info.badge;
+            const bTime = document.createElement("span");
+            bTime.className = "ball-badge-time mono ball-chip-who";
+            if (proj.status === "completed") {
+              bTime.textContent = "(сессий: " + proj.review_count + ")";
+            } else {
+              bTime.classList.add("js-elapsed");
+              bTime.dataset.since = String(info.since || "");
+              bTime.textContent = "(" + formatDuration(info.since) + ")";
             }
-          }
+            badge.append(dot, bText, bTime);
+            top.append(titleWrap, badge);
 
-          const foot = document.createElement("div");
-          foot.className = "room-foot";
-          const fLeft = document.createElement("span");
-          fLeft.textContent = "Обновлено в " + formatClock(proj.updated_at) + " · связанных сессий: " + proj.review_count;
-          const fRight = document.createElement("span");
-          fRight.className = "drill-link";
-          fRight.textContent = "Открыть проект →";
-          foot.append(fLeft, fRight);
+            const grid = makeSummaryGrid(sum.leftLabel, sum.leftText, sum.rightLabel, sum.rightText);
+            card.append(top, grid);
 
-          card.appendChild(foot);
-          projList.appendChild(card);
-        });
-        projZone.appendChild(projList);
+            const linkedBox = document.createElement("div");
+            linkedBox.className = "linked-sessions-box";
+            const linkedHead = document.createElement("div");
+            linkedHead.className = "linked-sessions-head";
+            linkedHead.textContent = "Связанные сессии кросс-ревью (" + linkedSessions.length + ")";
+            linkedBox.appendChild(linkedHead);
+
+            if (linkedSessions.length === 0) {
+              const linkedEmpty = document.createElement("div");
+              linkedEmpty.className = "linked-sessions-empty";
+              linkedEmpty.textContent = proj.status === "completed"
+                ? "Проект завершён без открытия сессий ревью."
+                : "Сессий пока нет — модель-автор сама откроет Сессию № 1, когда этап будет готов к ревью.";
+              linkedBox.appendChild(linkedEmpty);
+            } else {
+              const chipsRow = document.createElement("div");
+              chipsRow.className = "linked-sessions-list";
+              linkedSessions.forEach((sess) => {
+                const chipMeta = describeLinkedSessionChip(sess, proj);
+                const chipBtn = document.createElement("button");
+                chipBtn.type = "button";
+                chipBtn.id = "linkedSessionChip_" + proj.project_id + "_" + (sess.review_number || sess.room_id);
+                chipBtn.className = "linked-session-chip" + (chipMeta.cls ? (" " + chipMeta.cls) : "");
+                const sDot = document.createElement("span");
+                sDot.className = "linked-session-dot";
+                const sTxt = document.createElement("span");
+                sTxt.textContent = chipMeta.text;
+                chipBtn.append(sDot, sTxt);
+                chipBtn.addEventListener("click", (ev) => {
+                  if (ev && typeof ev.stopPropagation === "function") {
+                    ev.stopPropagation();
+                  }
+                  navigateToProject(proj.project_id, sess.room_id);
+                });
+                chipsRow.appendChild(chipBtn);
+              });
+              linkedBox.appendChild(chipsRow);
+            }
+            card.appendChild(linkedBox);
+
+            const latestOp = proj.latest_operator_message;
+            if (latestOp) {
+              const isTimeoutMsg = latestOp.kind === "opponent_timeout";
+              const arTimedOut = Boolean(ar && ar.opponent_timed_out);
+              if (!isTimeoutMsg || arTimedOut) {
+                const opStrip = document.createElement("div");
+                opStrip.className = "op-note-strip" + (isTimeoutMsg ? " is-timeout-strip" : "");
+                opStrip.textContent = (isTimeoutMsg ? "Автопроверка: " : "Твоё сообщение в проект: ") + String(latestOp.text || "").replace(/\\s+/g, " ");
+                card.appendChild(opStrip);
+              }
+            }
+
+            const foot = document.createElement("div");
+            foot.className = "room-foot";
+            const fLeft = document.createElement("span");
+            fLeft.textContent = "Обновлено в " + formatClock(proj.updated_at) + " · связанных сессий: " + proj.review_count;
+            const fRight = document.createElement("span");
+            fRight.className = "drill-link";
+            fRight.textContent = "Открыть проект →";
+            foot.append(fLeft, fRight);
+
+            card.appendChild(foot);
+            projList.appendChild(card);
+          });
+          projZone.appendChild(projList);
+        }
+        root.appendChild(projZone);
+        return;
       }
-      root.appendChild(projZone);
 
-      // Zone 2: Standalone Cross-Review Sessions (/r/<id> with project_id == null)
+      // Screen 2 (/sessions): Standalone Cross-Review Sessions (/r/<id> with project_id == null)
+      const visibleRooms = sortRooms(
+        curFilter === "active"
+          ? activeRooms
+          : (curFilter === "done" ? doneRooms : standaloneRooms)
+      );
       const sessZone = document.createElement("section");
       sessZone.id = "overviewSessionsZone";
       sessZone.className = "overview-zone";
@@ -4306,12 +4492,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       sessTitleWrap.className = "zone-title-wrap";
       const sessH2 = document.createElement("h2");
       sessH2.className = "zone-title";
-      sessH2.textContent = "Отдельные сессии";
+      sessH2.textContent = "Разовые сессии";
       const sessCountPill = document.createElement("span");
       sessCountPill.className = "zone-count-pill";
-      sessCountPill.textContent = overviewFilter === "active"
+      sessCountPill.textContent = curFilter === "active"
         ? ("активных: " + activeRooms.length + (doneRoomsCount > 0 ? (" · завершено: " + doneRoomsCount) : ""))
-        : (overviewFilter === "done"
+        : (curFilter === "done"
           ? ("завершено: " + doneRoomsCount + (activeRooms.length > 0 ? (" · активных: " + activeRooms.length) : ""))
           : ("всего: " + standaloneRooms.length));
       sessTitleWrap.append(sessH2, sessCountPill);
@@ -4322,42 +4508,50 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         const emptySess = document.createElement("div");
         emptySess.className = "zone-empty-card";
         const sMsg = document.createElement("span");
-        if (overviewFilter === "done") {
+        if (curFilter === "done") {
           sMsg.textContent = activeRooms.length > 0
-            ? ("Завершённых отдельных сессий пока нет (активных: " + activeRooms.length + ").")
-            : "Завершённых отдельных сессий пока нет.";
+            ? ("Завершённых разовых сессий пока нет (активных: " + activeRooms.length + ").")
+            : "Завершённых разовых сессий пока нет.";
         } else if (standaloneRooms.length === 0) {
-          sMsg.textContent = "Отдельных сессий пока нет. Заведи разовую сессию для быстрой проверки задачи, плана или PR.";
+          sMsg.textContent = "Разовых сессий пока нет. Заведи разовую сессию для быстрой проверки задачи, плана или PR.";
         } else {
-          sMsg.textContent = "Активных отдельных сессий сейчас нет (завершённых: " + doneRoomsCount + ").";
+          sMsg.textContent = "Активных разовых сессий сейчас нет (завершённых: " + doneRoomsCount + ").";
         }
         const sActWrap = document.createElement("div");
         sActWrap.className = "zone-empty-actions";
-        if (standaloneRooms.length > 0 && overviewFilter === "active") {
+        if (standaloneRooms.length > 0 && curFilter === "active") {
           const showDoneR = document.createElement("button");
           showDoneR.type = "button";
           showDoneR.className = "copy-btn";
           showDoneR.textContent = "Показать завершённые (" + doneRoomsCount + ")";
           showDoneR.addEventListener("click", () => {
-            overviewFilter = "done";
+            overviewFilterByScreen.sessions = "done";
             render();
           });
           sActWrap.appendChild(showDoneR);
-        } else if (activeRooms.length > 0 && overviewFilter === "done") {
+        } else if (activeRooms.length > 0 && curFilter === "done") {
           const showActiveR = document.createElement("button");
           showActiveR.type = "button";
           showActiveR.className = "copy-btn";
           showActiveR.textContent = "Показать активные (" + activeRooms.length + ")";
           showActiveR.addEventListener("click", () => {
-            overviewFilter = "active";
+            overviewFilterByScreen.sessions = "active";
             render();
           });
           sActWrap.appendChild(showActiveR);
         }
-        if (overviewFilter !== "done") {
+        if (projects.length > 0) {
+          const goProjBtn = document.createElement("button");
+          goProjBtn.type = "button";
+          goProjBtn.className = "copy-btn";
+          goProjBtn.textContent = "К проектам (" + projects.length + ") →";
+          goProjBtn.addEventListener("click", () => navigateToScreen("projects"));
+          sActWrap.appendChild(goProjBtn);
+        }
+        if (curFilter !== "done") {
           const addRoomInline = document.createElement("button");
           addRoomInline.type = "button";
-          addRoomInline.className = "create-btn-secondary";
+          addRoomInline.className = "create-btn-primary";
           addRoomInline.textContent = "+ Завести разовую сессию";
           addRoomInline.addEventListener("click", () => openCreateForm("room"));
           sActWrap.appendChild(addRoomInline);
@@ -4456,8 +4650,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         backBtn.textContent = "← К проекту";
         backBtn.addEventListener("click", () => navigateToProject(room.project_id, room.room_id));
       } else {
-        backBtn.textContent = "← Ко всем чатам";
-        backBtn.addEventListener("click", () => navigateTo(null));
+        backBtn.textContent = "← К разовым сессиям";
+        backBtn.addEventListener("click", () => navigateToScreen("sessions"));
       }
       backLeft.appendChild(backBtn);
 
@@ -5331,8 +5525,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const backBtn = document.createElement("button");
       backBtn.type = "button";
       backBtn.className = "back-btn";
-      backBtn.textContent = "← Ко всем чатам";
-      backBtn.addEventListener("click", () => navigateTo(null));
+      backBtn.textContent = "← К проектам";
+      backBtn.addEventListener("click", () => navigateToScreen("projects"));
       backLeft.appendChild(backBtn);
 
       if (proj) {
@@ -6890,7 +7084,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       });
     }, 1000);
 
-    document.getElementById("homeBtn").addEventListener("click", () => navigateTo(null));
+    document.getElementById("homeBtn").addEventListener("click", () => navigateToScreen("projects"));
+    const topNavProj = document.getElementById("navProjectsScreenBtn");
+    if (topNavProj) topNavProj.addEventListener("click", () => navigateToScreen("projects"));
+    const topNavSess = document.getElementById("navSessionsScreenBtn");
+    if (topNavSess) topNavSess.addEventListener("click", () => navigateToScreen("sessions"));
     boot();
   </script>
 </body>

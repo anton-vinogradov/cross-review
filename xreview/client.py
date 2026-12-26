@@ -183,7 +183,10 @@ def _read_body_until_deadline(
     return b"".join(chunks)
 
 
-def urllib_transport(base_url: str) -> TransportCallable:
+def urllib_transport(
+    base_url: str,
+    on_response_headers: Callable[[Any], None] | None = None,
+) -> TransportCallable:
     clean_base = base_url.rstrip("/")
 
     def _send(
@@ -201,10 +204,14 @@ def urllib_transport(base_url: str) -> TransportCallable:
             if init_rem <= 0:
                 raise TimeoutError("HTTP request timed out before send")
             resp = urlopen(req, timeout=max(0.005, init_rem))
+            if on_response_headers is not None and getattr(resp, "headers", None) is not None:
+                on_response_headers(resp.headers)
             sock = _extract_response_socket(resp)
             raw = _read_body_until_deadline(resp, sock, req_deadline)
             return resp.status, raw
         except HTTPError as exc:
+            if on_response_headers is not None and getattr(exc, "headers", None) is not None:
+                on_response_headers(exc.headers)
             err_resp = getattr(exc, "fp", None) or exc
             err_sock = _extract_response_socket(err_resp)
             try:
@@ -320,7 +327,10 @@ def _iter_response_lines(
         buf.extend(chunk)
 
 
-def http_sse_opener(base_url: str) -> SseOpenerCallable:
+def http_sse_opener(
+    base_url: str,
+    on_response_headers: Callable[[Any], None] | None = None,
+) -> SseOpenerCallable:
     parsed = urlparse(base_url.rstrip("/"))
     use_tls = parsed.scheme == "https"
     host = parsed.hostname or "127.0.0.1"
@@ -356,6 +366,8 @@ def http_sse_opener(base_url: str) -> SseOpenerCallable:
             conn.request("GET", base_prefix + path, headers=req_headers)
             raw_sock = conn.sock
             resp = conn.getresponse()
+            if on_response_headers is not None and getattr(resp, "headers", None) is not None:
+                on_response_headers(resp.headers)
             if resp.status != 200:
                 _raise_for_non_200_response(resp, raw_sock, deadline)
             yield _iter_response_lines(resp, raw_sock, read_timeout, deadline)
@@ -381,7 +393,10 @@ def http_sse_opener(base_url: str) -> SseOpenerCallable:
     return _open
 
 
-def socketpair_http_transport(app_getter: Callable[[], ReviewHTTPApp]) -> TransportCallable:
+def socketpair_http_transport(
+    app_getter: Callable[[], ReviewHTTPApp],
+    on_response_headers: Callable[[Any], None] | None = None,
+) -> TransportCallable:
     """Real HTTP/1.1 wire transport over socket.socketpair() for sandboxed tests."""
 
     class _DummyServer:
@@ -426,6 +441,8 @@ def socketpair_http_transport(app_getter: Callable[[], ReviewHTTPApp]) -> Transp
                 raise TimeoutError("HTTP response header read timed out")
             client_sock.settimeout(max(0.005, rem_headers))
             resp = conn.getresponse()
+            if on_response_headers is not None and getattr(resp, "headers", None) is not None:
+                on_response_headers(resp.headers)
             raw = _read_body_until_deadline(resp, client_sock, req_deadline)
             return resp.status, raw
         except (OSError, http.client.HTTPException) as exc:
@@ -438,7 +455,10 @@ def socketpair_http_transport(app_getter: Callable[[], ReviewHTTPApp]) -> Transp
     return _send
 
 
-def socketpair_sse_opener(app_getter: Callable[[], ReviewHTTPApp]) -> SseOpenerCallable:
+def socketpair_sse_opener(
+    app_getter: Callable[[], ReviewHTTPApp],
+    on_response_headers: Callable[[Any], None] | None = None,
+) -> SseOpenerCallable:
     """Real HTTP/1.1 SSE stream over socket.socketpair() for sandboxed tests."""
 
     class _DummyServer:
@@ -480,6 +500,8 @@ def socketpair_sse_opener(app_getter: Callable[[], ReviewHTTPApp]) -> SseOpenerC
             req_headers.setdefault("Accept", "text/event-stream")
             conn.request("GET", path, headers=req_headers)
             resp = conn.getresponse()
+            if on_response_headers is not None and getattr(resp, "headers", None) is not None:
+                on_response_headers(resp.headers)
             if resp.status != 200:
                 _raise_for_non_200_response(resp, client_sock, deadline)
             yield _iter_response_lines(resp, client_sock, read_timeout, deadline)
@@ -551,8 +573,25 @@ class ReviewClient:
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.token = token
-        self._transport = transport or urllib_transport(self.base_url)
-        self._sse_opener = sse_opener or http_sse_opener(self.base_url)
+        self.last_server_version: str | None = None
+        self._transport = transport or urllib_transport(
+            self.base_url,
+            on_response_headers=self._capture_response_headers,
+        )
+        self._sse_opener = sse_opener or http_sse_opener(
+            self.base_url,
+            on_response_headers=self._capture_response_headers,
+        )
+
+    def _capture_response_headers(self, resp_headers: Any) -> None:
+        if resp_headers is None:
+            return
+        ver = None
+        getter = getattr(resp_headers, "get", None)
+        if callable(getter):
+            ver = getter("X-XReview-Version") or getter("x-xreview-version")
+        if isinstance(ver, str) and ver.strip():
+            self.last_server_version = ver.strip()
 
     def _request(
         self,
@@ -586,7 +625,11 @@ class ReviewClient:
         )
 
     def health(self, timeout: float = 30.0) -> dict[str, Any]:
-        return self._request("GET", "/api/health", timeout=timeout)
+        res = self._request("GET", "/api/health", timeout=timeout)
+        ver = res.get("version")
+        if isinstance(ver, str) and ver.strip():
+            self.last_server_version = ver.strip()
+        return res
 
     def list_rooms(self, timeout: float = 30.0) -> list[dict[str, Any]]:
         return self._request("GET", "/api/rooms", timeout=timeout)["rooms"]

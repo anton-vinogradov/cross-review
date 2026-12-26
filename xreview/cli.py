@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tempfile
 import time
@@ -20,6 +21,140 @@ from .store import ROLE_CHOICES, actionable_balls_for_role, normalize_role
 
 ROOM_URL_PATH_RE = re.compile(r"^/(?:r|api/rooms)/([A-Za-z0-9._-]{2,64})/?$")
 PROJECT_URL_PATH_RE = re.compile(r"^/(?:p|api/projects)/([A-Za-z0-9._-]{2,64})/?$")
+COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+SKILL_REPO_ROOT = Path(__file__).resolve().parent.parent
+CLI_AUTOSYNC_RETRY_INTERVAL = 600.0
+
+
+def _is_git_auto_update_disabled_fast(git_dir: Path) -> bool:
+    try:
+        cfg_lines = (git_dir / "config").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return False
+    in_section = False
+    for raw_line in cfg_lines:
+        line = raw_line.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            in_section = line[1:-1].strip().lower() == "cross-review"
+            continue
+        if in_section and "=" in line:
+            key, val = line.split("=", 1)
+            if key.strip().lower() == "autoupdate":
+                return val.strip().strip('"').lower() in ("false", "0", "no", "off")
+    return False
+
+
+def _read_git_head_sha_fast(repo_root: Path) -> str | None:
+    git_dir = repo_root / ".git"
+    if not git_dir.is_dir():
+        return None
+    try:
+        head_txt = (git_dir / "HEAD").read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if COMMIT_SHA_RE.match(head_txt):
+        return head_txt
+    if head_txt.startswith("ref: "):
+        ref_rel = head_txt[5:].strip()
+        try:
+            sha = (git_dir / ref_rel).read_text(encoding="utf-8").strip()
+            if COMMIT_SHA_RE.match(sha):
+                return sha
+        except OSError:
+            pass
+        try:
+            for line in (git_dir / "packed-refs").read_text(encoding="utf-8").splitlines():
+                if not line or line.startswith(("#", "^")):
+                    continue
+                parts = line.split(" ", 1)
+                if len(parts) == 2 and parts[1].strip() == ref_rel and COMMIT_SHA_RE.match(parts[0]):
+                    return parts[0]
+        except OSError:
+            pass
+    return None
+
+
+def maybe_sync_skill_to_server_version(
+    client: ReviewClient | None,
+    server_url: str | None = None,
+    skill_root: Path | None = None,
+) -> dict[str, Any] | None:
+    """Best-effort fast-forward of a standalone Git skill clone when the live server runs a newer commit."""
+    if os.environ.get("XREVIEW_DISABLE_AUTO_UPDATE", "").strip() == "1":
+        return None
+    srv_ver = (client.last_server_version or "").strip() if client is not None else ""
+    if not COMMIT_SHA_RE.match(srv_ver):
+        return None
+    root = skill_root or SKILL_REPO_ROOT
+    git_dir = root / ".git"
+    local_sha = _read_git_head_sha_fast(root)
+    if local_sha is None or local_sha == srv_ver:
+        return None
+    if _is_git_auto_update_disabled_fast(git_dir):
+        return None
+    try:
+        if (git_dir / "cross-review-last-server-sha").read_text(encoding="utf-8").strip() == srv_ver:
+            return None
+    except OSError:
+        pass
+    retry_stamp = git_dir / "cross-review-cli-autosync"
+    now = time.time()
+    try:
+        stamp_parts = retry_stamp.read_text(encoding="utf-8").strip().split()
+        if (
+            len(stamp_parts) == 2
+            and stamp_parts[0] == srv_ver
+            and 0 <= now - float(stamp_parts[1]) < CLI_AUTOSYNC_RETRY_INTERVAL
+        ):
+            return None
+    except (OSError, ValueError):
+        pass
+    updater = root / "scripts" / "update.py"
+    if not updater.is_file():
+        return None
+    cmd = [sys.executable, "-B", str(updater), "--server-version", srv_ver]
+    if server_url:
+        cmd.extend(["--server", server_url])
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        parsed = json.loads((proc.stdout or "").strip())
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError, ValueError):
+        try:
+            retry_stamp.write_text(f"{srv_ver} {now}\n", encoding="utf-8")
+        except OSError:
+            pass
+        return None
+    if isinstance(parsed, dict) and parsed.get("status") == "updated":
+        return {
+            "old": parsed.get("old", local_sha),
+            "new": parsed.get("new"),
+            "server_version": srv_ver,
+            "action": "reread SKILL.md before continuing",
+        }
+    try:
+        retry_stamp.write_text(f"{srv_ver} {now}\n", encoding="utf-8")
+    except OSError:
+        pass
+    return None
+
+
+def _attach_skill_update_if_any(
+    out_payload: dict[str, Any],
+    client: ReviewClient | None,
+    server_url: str | None = None,
+) -> dict[str, Any]:
+    updated_info = maybe_sync_skill_to_server_version(client, server_url=server_url)
+    if updated_info is not None:
+        out_payload["skill_updated"] = updated_info
+    return out_payload
 
 START_PAYLOAD_KEYS = frozenset(
     {
@@ -982,6 +1117,7 @@ def _print_project_listen_outcome(
     outcome: dict[str, Any],
     cfg_dir: Path,
     session_id: str | None,
+    client: ReviewClient | None = None,
 ) -> int:
     role_out = "author" if canonical_role == "developer" else "reviewer"
     proj = outcome["project"]
@@ -994,6 +1130,7 @@ def _print_project_listen_outcome(
         body["completed_by"] = proj.get("completed_by")
         body["approved_by_reviewer"] = proj.get("approved_by_reviewer")
     body.update(_project_view_fields(server_url, proj, room_out))
+    _attach_skill_update_if_any(body, client, server_url)
     print(json.dumps(body, ensure_ascii=False, indent=2), flush=True)
     if isinstance(room_out, dict):
         record_observed_turn_seq(
@@ -1158,6 +1295,7 @@ def cmd_start(args: argparse.Namespace) -> int:
             "request_id": req_id,
         }
         out_rev.update(_project_view_fields(server_url, proj, room))
+        _attach_skill_update_if_any(out_rev, client, server_url)
         print(json.dumps(out_rev, ensure_ascii=False, indent=2), flush=True)
         if not replayed_rev or int(room["turn_count"]) == 1:
             record_observed_turn_seq(
@@ -1309,6 +1447,7 @@ def cmd_start(args: argparse.Namespace) -> int:
             "request_id": req_id,
         }
         out_proj.update(_project_view_fields(server_url, proj, init_r))
+        _attach_skill_update_if_any(out_proj, client, server_url)
         print(json.dumps(out_proj, ensure_ascii=False, indent=2), flush=True)
         if isinstance(init_r, dict) and int(init_r["turn_count"]) == 1:
             record_observed_turn_seq(
@@ -1453,18 +1592,20 @@ def cmd_start(args: argparse.Namespace) -> int:
     )
 
     room_url = f"{server_url}/r/{room['room_id']}"
+    out_room_created: dict[str, Any] = {
+        "event": "room_created",
+        "room_id": room["room_id"],
+        "room_url": room_url,
+        "ball": room["ball"],
+        "work_state": room.get("work_state"),
+        "subtask": room.get("subtask", ""),
+        "request_id": req_id,
+        "room": _compact_primary_room(room),
+    }
+    _attach_skill_update_if_any(out_room_created, client, server_url)
     print(
         json.dumps(
-            {
-                "event": "room_created",
-                "room_id": room["room_id"],
-                "room_url": room_url,
-                "ball": room["ball"],
-                "work_state": room.get("work_state"),
-                "subtask": room.get("subtask", ""),
-                "request_id": req_id,
-                "room": _compact_primary_room(room),
-            },
+            out_room_created,
             ensure_ascii=False,
             indent=2,
         ),
@@ -1588,6 +1729,7 @@ def cmd_join(args: argparse.Namespace) -> int:
                 ),
             }
             out_jp.update(_project_view_fields(server_url, proj, active_r))
+            _attach_skill_update_if_any(out_jp, client, server_url)
             print(json.dumps(out_jp, ensure_ascii=False, indent=2), flush=True)
             if ready_now and isinstance(active_r, dict):
                 record_observed_turn_seq(
@@ -1661,18 +1803,20 @@ def cmd_join(args: argparse.Namespace) -> int:
     actionable = actionable_balls_for_role(canonical_role)
 
     if not listen or room["ball"] in actionable:
+        out_jr: dict[str, Any] = {
+            "event": "joined",
+            "role": role,
+            "room_id": room_id,
+            "room_url": room_url,
+            "ball": room["ball"],
+            "work_state": room.get("work_state"),
+            "subtask": room.get("subtask", ""),
+            "room": _compact_primary_room(room),
+        }
+        _attach_skill_update_if_any(out_jr, client, server_url)
         print(
             json.dumps(
-                {
-                    "event": "joined",
-                    "role": role,
-                    "room_id": room_id,
-                    "room_url": room_url,
-                    "ball": room["ball"],
-                    "work_state": room.get("work_state"),
-                    "subtask": room.get("subtask", ""),
-                    "room": _compact_primary_room(room),
-                },
+                out_jr,
                 ensure_ascii=False,
                 indent=2,
             ),
@@ -1848,6 +1992,7 @@ def cmd_progress(args: argparse.Namespace) -> int:
             out_pp["work_state"] = None
             out_pp["subtask"] = proj.get("current_stage", "")
         out_pp.update(_project_view_fields(server_url, proj, room_p))
+        _attach_skill_update_if_any(out_pp, client, server_url)
         print(json.dumps(out_pp, ensure_ascii=False, indent=2), flush=True)
         if isinstance(room_p, dict):
             record_observed_turn_seq(
@@ -1910,6 +2055,7 @@ def cmd_progress(args: argparse.Namespace) -> int:
     if isinstance(res.get("project"), dict):
         proj_r = res["project"]
         out_r.update(_project_view_fields(server_url, proj_r, room))
+    _attach_skill_update_if_any(out_r, client, server_url)
     print(json.dumps(out_r, ensure_ascii=False, indent=2), flush=True)
     record_observed_turn_seq(
         server_url,
@@ -2070,6 +2216,7 @@ def cmd_send(args: argparse.Namespace) -> int:
             "last_operator_msg_id": int(proj_c.get("last_operator_msg_id", 0)),
         }
         out_comp.update(_project_view_fields(server_url, proj_c, proj_c.get("latest_room")))
+        _attach_skill_update_if_any(out_comp, client, server_url)
         print(json.dumps(out_comp, ensure_ascii=False), flush=True)
         clear_durable_request_id(journal_path)
         return 0
@@ -2267,6 +2414,7 @@ def cmd_send(args: argparse.Namespace) -> int:
             if int(m.get("id", 0)) > seen_op_id and m.get("kind", "operator") == "operator"
         ]
 
+    _attach_skill_update_if_any(sent_receipt, client, server_url)
     print(json.dumps(sent_receipt, ensure_ascii=False), flush=True)
     # Receipt confirms at most `turn["seq"]` (never an unread newer `room["turn_count"]` on replay).
     if room["ball"] in actionable and int(room["turn_count"]) == int(turn["seq"]):
@@ -2489,7 +2637,7 @@ def cmd_listen(args: argparse.Namespace) -> int:
                 project_url, role_raw, exc, server_url=server_url, is_project=True
             )
         return _print_project_listen_outcome(
-            server_url, canonical_role, outcome, cfg_dir, session_id
+            server_url, canonical_role, outcome, cfg_dir, session_id, client=client
         )
 
     room_id = target_id
@@ -2520,6 +2668,7 @@ def cmd_listen(args: argparse.Namespace) -> int:
     if ready_room.get("project_id"):
         proj_l = client.get_project(str(ready_room["project_id"]))
         out_ready.update(_project_view_fields(server_url, proj_l, ready_room))
+    _attach_skill_update_if_any(out_ready, client, server_url)
     print(json.dumps(out_ready, ensure_ascii=False, indent=2), flush=True)
     record_observed_turn_seq(
         server_url,
@@ -2557,6 +2706,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         if target_kind == "project":
             proj = client.get_project(target_id)
             out_sp = _project_view_fields(server_url, proj, proj.get("active_room"), compact=False)
+            _attach_skill_update_if_any(out_sp, client, server_url)
             print(json.dumps(out_sp, ensure_ascii=False, indent=2), flush=True)
             if role_raw is not None and session_id and isinstance(proj.get("active_room"), dict):
                 canonical_role = normalize_role(role_raw, "role")
@@ -2578,6 +2728,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         if room.get("project_id"):
             proj_r = client.get_project(str(room["project_id"]))
             out_sr.update(_project_view_fields(server_url, proj_r, room, compact=False))
+        _attach_skill_update_if_any(out_sr, client, server_url)
         print(json.dumps(out_sr, ensure_ascii=False, indent=2), flush=True)
         if role_raw is not None and session_id:
             canonical_role = normalize_role(role_raw, "role")
@@ -2602,9 +2753,11 @@ def cmd_status(args: argparse.Namespace) -> int:
             projects = []
         else:
             raise
+    out_all: dict[str, Any] = {"server": server_url, "projects": projects, "rooms": rooms}
+    _attach_skill_update_if_any(out_all, client, server_url)
     print(
         json.dumps(
-            {"server": server_url, "projects": projects, "rooms": rooms},
+            out_all,
             ensure_ascii=False,
             indent=2,
         ),

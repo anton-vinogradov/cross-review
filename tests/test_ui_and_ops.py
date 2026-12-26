@@ -275,9 +275,14 @@ vm.runInContext(uiCode, sandbox);
     ]
   });
 
-  // Default overview shows ONLY active rooms (User Req 7)!
+  // Default `/` shows Projects screen with a direct link to standalone sessions; `/sessions` shows active standalone rooms!
+  assert(byId.appRoot.textContent.includes("Активные проекты"), "default / heading should be Активные проекты");
+  assert(byId.appRoot.textContent.includes("К разовым сессиям (4) →"), "empty Projects screen offers jump to standalone sessions");
+  documentObj.getElementById("screenSessionsBtn").click();
+  assert.strictEqual(windowObj.location.pathname, "/sessions");
+
   const activeOnlyText = byId.appRoot.textContent;
-  assert(activeOnlyText.includes("Активные ревью"), "default overview heading should be Активные ревью");
+  assert(activeOnlyText.includes("Активные разовые сессии"), "default /sessions heading should be Активные разовые сессии");
   assert(activeOnlyText.includes("когда автор отправит первый шаг"), "empty room should say автор");
   assert(!activeOnlyText.includes("когда разработчик"), "empty room must not say разработчик");
   assert(!activeOnlyText.includes("Approved by reviewer"), "completed rooms must be hidden by default");
@@ -555,8 +560,8 @@ vm.runInContext(uiCode, sandbox);
   assert(roomAfterPostText.includes("Общая мысль для обеих моделей"), "timeline must display full operator message");
   assert.strictEqual(documentObj.getElementById("operatorMsgInput").value, "", "composer draft must clear after 200 OK");
 
-  // Overview card must show 1-line operator message preview strip when after_turn_seq >= turn_count
-  sandbox.navigateTo(null);
+  // Overview card on /sessions must show 1-line operator message preview strip when after_turn_seq >= turn_count
+  sandbox.navigateToScreen("sessions");
   assert(byId.appRoot.textContent.includes("Твоё сообщение моделям: Общая мысль для обеих моделей"), "overview must preview latest operator message");
   assert(!byId.appRoot.textContent.includes("Мячи сейчас:"), "balls strip label must be removed");
 
@@ -1132,7 +1137,7 @@ vm.runInContext(uiCode, sandbox);
     return { ok: true, status: 200, async json() { return {}; } };
   };
   activeES.emit("room_update", { event_seq: 60, event_type: "opponent_timeout", room: tmoRoom });
-  sandbox.navigateTo(null);
+  sandbox.navigateToScreen("sessions");
   assert(byId.appRoot.textContent.includes("Тайм-аут · нет ответа от Codex"), "overview must highlight 4-hour opponent timeout");
   assert(byId.appRoot.textContent.includes("Автопроверка: Тайм-аут ожидания (4 ч)"), "overview strip must label automatic timeout notice");
   sandbox.navigateTo("tmo-ui");
@@ -1165,7 +1170,7 @@ vm.runInContext(uiCode, sandbox);
     return { ok: true, status: 200, async json() { return {}; } };
   };
   activeES.emit("room_update", { event_seq: 61, event_type: "progress_updated", room: resumedWithCachedTimeoutMsg });
-  sandbox.navigateTo(null);
+  sandbox.navigateToScreen("sessions");
   const overviewAfterResume = byId.appRoot.textContent;
   assert(overviewAfterResume.includes("В работе · Codex"), "overview must switch to В работе after progress");
   assert(!overviewAfterResume.includes("Автопроверка:"), "overview must NOT render stale timeout strip after opponent resumes");

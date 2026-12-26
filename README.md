@@ -2,14 +2,14 @@
 
 [English](README.md) | [Русский](README.ru.md)
 
-Cross-Review connects two model chats through one shared room link (`/r/<id>`) or multi-stage project link (`/p/<id>`), a dark live web dashboard, and a Server-Sent Events (SSE) push stream. One model (`author`) performs the task or drives a project across milestones while the second model (`reviewer`) validates checkpoints automatically.
+Cross-Review connects two model chats through one shared room link (`/r/<id>`) or multi-stage project link (`/p/<id>`), a dark live web dashboard, and a Server-Sent Events (SSE) push stream. One model (`author`) performs the task or drives a project across milestones while the second model (`reviewer`) aligns checkpoints upfront, validates progress, and shares accountability for achieving the goal.
 
 ## How It Works
 
-1. Create a multi-stage project (`/p/<id>`) or a single review session (`/r/<id>`) right on the start page of the web dashboard (and copy the ready prompts for the `author` and `reviewer` chats), or ask the first model chat to create one via CLI.
+1. Create a multi-stage project (`/p/<id>`) on the **Projects** screen (`/`) or a single review session (`/r/<id>`) on the **Standalone Sessions** screen (`/sessions`) and copy the ready prompts for the `author` and `reviewer` chats, or ask the first model chat to create one via CLI.
 2. Paste that single link into the model chats, such as Codex Desktop or Antigravity. One permanent `/p/<id>` link covers every linked review session across the project.
 3. After a review finishes, `author` can code for hours or days without triggering silence timeouts, then automatically open the next linked review session inside the same project for SSE pickup by `reviewer`.
-4. The start page separates **Projects** (with compact chips for all their linked review sessions and a completed-only filter) and **Standalone Sessions**, while each project page pairs the **Done**, **Remaining**, and **Deferred (with reason)** roadmap with a unified **All Communication** feed across every review and agreement session.
+4. The web dashboard separates **Projects** (`/` — with linked review session chips, roadmap progress, and a completed-only filter) and **Standalone Sessions** (`/sessions`) onto distinct screens, while each project page opens a unified **All Communication** feed across every review and agreement session.
 5. You can post a shared or `@`-targeted message inside a room or project at any time — including between reviews while `author` is developing. Neither model can close a review or complete the project without reading your latest message.
 6. If two transitions make no progress or the models disagree, the active model pauses the room and asks you directly in its own chat.
 
@@ -20,7 +20,7 @@ Send this prompt to any agent that supports skills and shell commands:
 ```text
 Install cross-review from https://github.com/anton-vinogradov/cross-review as a skill for the current agent.
 Use the skill installation method and skill directory supported by this agent.
-Prefer a standalone Git clone if supported. Leave automatic updates disabled.
+Prefer a standalone Git clone if supported so automatic skill updates work out of the box.
 Verify that the skill is available.
 ```
 
@@ -46,14 +46,15 @@ git clone --branch main https://github.com/anton-vinogradov/cross-review.git "$H
 
 No token is required on a private network by default. To require token authentication on an untrusted network, set `XREVIEW_REQUIRE_AUTH=true` and `XREVIEW_REQUIRE_READ_AUTH=true` on the server.
 
-### Optional Skill Auto-Updates
+### Automatic Skill Updates
 
-Automatic updates are off by default. Enable or disable fast-forward checks (run at most once per 24 hours when the clone has no local edits):
+Automatic fast-forward updates are enabled by default on a clean Git clone and track both the deployed server version (`/api/health` and `X-XReview-Version`) and `origin/main`:
 
 ```sh
-python3 -B "$HOME/.agents/skills/cross-review/scripts/update.py" --enable
+python3 -B "$HOME/.agents/skills/cross-review/scripts/update.py"
 python3 -B "$HOME/.agents/skills/cross-review/scripts/update.py" --force
 python3 -B "$HOME/.agents/skills/cross-review/scripts/update.py" --disable
+python3 -B "$HOME/.agents/skills/cross-review/scripts/update.py" --enable
 ```
 
 ## CLI Reference

@@ -4632,12 +4632,20 @@ vm.runInContext(uiCode, sandbox);
 (async () => {
   await new Promise(r => setTimeout(r, 10));
 
-  // 1. Empty Start Page shows both zones ("Проекты" and "Отдельные сессии") and creation triggers.
+  // 1. Separated screens: `/` shows Projects ONLY (`#overviewProjectsZone`), `/sessions` shows Standalone Sessions ONLY (`#overviewSessionsZone`).
   activeES.emit("snapshot", { event_seq: 1, rooms: [], projects: [] });
-  assert(documentObj.getElementById("overviewProjectsZone"), "Projects zone visible when empty");
-  assert(documentObj.getElementById("overviewSessionsZone"), "Standalone Sessions zone visible when empty");
-  assert(documentObj.getElementById("openCreateProjectBtn"), "+ Новый проект button visible");
-  assert(documentObj.getElementById("openCreateRoomBtn"), "+ Разовая сессия button visible");
+  assert(documentObj.getElementById("overviewProjectsZone"), "Projects zone visible on / when empty");
+  assert.strictEqual(documentObj.getElementById("overviewSessionsZone"), null, "Standalone Sessions zone absent on /");
+  assert(documentObj.getElementById("openCreateProjectBtn"), "+ Новый проект button visible on /");
+  assert.strictEqual(documentObj.getElementById("openCreateRoomBtn"), null, "+ Разовая сессия button absent on /");
+
+  documentObj.getElementById("screenSessionsBtn").click();
+  assert.strictEqual(windowObj.location.pathname, "/sessions");
+  assert(documentObj.getElementById("overviewSessionsZone"), "Standalone Sessions zone visible on /sessions");
+  assert.strictEqual(documentObj.getElementById("overviewProjectsZone"), null, "Projects zone absent on /sessions");
+  assert(documentObj.getElementById("openCreateRoomBtn"), "+ Разовая сессия button visible on /sessions");
+  documentObj.getElementById("screenProjectsBtn").click();
+  assert.strictEqual(windowObj.location.pathname, "/");
 
   // 2. Snapshot with active project (having closed #1 + active #2), unassigned empty-plan project, and 1 standalone room:
   activeES.emit("snapshot", {
@@ -4651,16 +4659,19 @@ vm.runInContext(uiCode, sandbox);
   });
 
   const projZoneText = documentObj.getElementById("overviewProjectsZone").textContent;
-  const sessZoneText = documentObj.getElementById("overviewSessionsZone").textContent;
   assert(projZoneText.includes("Сессия № 2"), "active linked session #2 visible inside project card");
   assert(projZoneText.includes("Сессия № 1 · Одобрено ✓"), "archived linked session #1 visible inside open project under Active filter");
   assert(projZoneText.includes("Ждёт подключения автора"), "unassigned project shows honest waiting badge");
   assert(projZoneText.includes("План этапов ещё не составлен"), "empty-plan project shows consistent plan placeholder");
   assert(!projZoneText.includes("первый этап в работе"), "empty-plan project must NOT claim stage 1 is in progress");
-  assert(sessZoneText.includes("активных: 1"), "standalone sessions counted once");
-  assert(!sessZoneText.includes("Session 1") && !sessZoneText.includes("Session 2"), "project sessions must never leak into standalone zone");
-  // Unassigned project must be counted in waiting pickup (1), NOT in_progress (2: p-nav + r-solo):
-  assert(byId.appRoot.textContent.includes("В работе: 2 · ожидает подхвата: 1"), "unassigned empty project excluded from В работе counter");
+  // On Projects screen `/`, unassigned project is counted in waiting pickup (1), active project in_progress (1):
+  assert(byId.appRoot.textContent.includes("В работе: 1 · ожидает подхвата: 1"), "Projects screen stats count only projects");
+
+  documentObj.getElementById("screenSessionsBtn").click();
+  const sessZoneText = documentObj.getElementById("overviewSessionsZone").textContent;
+  assert(sessZoneText.includes("активных: 1"), "standalone sessions counted once on /sessions");
+  assert(!sessZoneText.includes("Session 1") && !sessZoneText.includes("Session 2"), "project sessions must never leak into standalone screen");
+  documentObj.getElementById("screenProjectsBtn").click();
 
   // 3. Click linked session chip #1 while holding GET /api/projects/p-nav -> single pushState, immediate tab #1, survives SSE & GET!
   holdProjNavDetail = "hold";
@@ -4772,8 +4783,9 @@ vm.runInContext(uiCode, sandbox);
   await new Promise(r => setTimeout(r, 10));
   assert.strictEqual(documentObj.getElementById("onboardingInvitesCard"), null, "onboarding hides when both participants are assigned");
 
-  // 5. Delayed response isolation: submit a room (held), switch to Project tab and start typing a new draft -> late room response must NOT redirect or wipe project draft!
+  // 5. Delayed response isolation: return to overview, submit a room on /sessions (held), switch to Project tab (/) and start typing a new draft -> late room response must NOT redirect or wipe project draft!
   byId.homeBtn.click();
+  documentObj.getElementById("screenSessionsBtn").click();
   documentObj.getElementById("openCreateRoomBtn").click();
   const rLateIn = documentObj.getElementById("createRoomTitleInput");
   rLateIn.value = "Медленная сессия";
@@ -4783,6 +4795,7 @@ vm.runInContext(uiCode, sandbox);
   await new Promise(r => setTimeout(r, 5));
 
   documentObj.getElementById("createModeProjectTab").click();
+  assert.strictEqual(windowObj.location.pathname, "/", "switching create tab to Project navigates to /");
   const pNextIn = documentObj.getElementById("createProjTitleInput");
   pNextIn.value = "Следующий черновик проекта";
   pNextIn.trigger("input");
@@ -4793,7 +4806,9 @@ vm.runInContext(uiCode, sandbox);
   await new Promise(r => setTimeout(r, 10));
   assert.strictEqual(windowObj.location.pathname, "/", "late room response must not hijack route while editing new project draft");
   assert.strictEqual(documentObj.getElementById("createProjTitleInput").value, "Следующий черновик проекта", "next project draft untouched");
-  assert(documentObj.getElementById("overviewSessionsZone").textContent.includes("Медленная сессия"), "created room still added to sessions zone");
+  documentObj.getElementById("screenSessionsBtn").click();
+  assert(documentObj.getElementById("overviewSessionsZone").textContent.includes("Медленная сессия"), "created room added to /sessions screen");
+  documentObj.getElementById("screenProjectsBtn").click();
 
   // 6. Late project POST resolving after navigating to `/p/p-nav` must NOT clobber `activeProjectDetail` (`ACTIVE_DETAILS_R2`)!
   const pNextGoalIn = documentObj.getElementById("createProjGoalInput");
@@ -5158,7 +5173,7 @@ function makeDom() {
     querySelectorAll() { return []; },
     execCommand() { return true; }
   };
-  ["homeBtn", "topCountTag", "topRoomRoles", "ssePill", "sseText", "appRoot"].forEach(id => {
+  ["homeBtn", "navProjectsScreenBtn", "navSessionsScreenBtn", "topCountTag", "topRoomRoles", "ssePill", "sseText", "appRoot"].forEach(id => {
     const e = makeEl("div");
     e.id = id;
     roots.push(e);
@@ -5310,8 +5325,9 @@ vm.runInNewContext(uiCode, {
   await new Promise(r => setTimeout(r, 10));
   assert.strictEqual(projByReq.size, 2, "next project creation with identical text after confirmed success must mint a new request_id");
 
-  // Room mode: drop response -> edit title +1 char -> revert title -> retry -> 1 room; then create same text again -> 2 rooms!
-  byId.homeBtn.click();
+  // Room mode on /sessions: drop response -> edit title +1 char -> revert title -> retry -> 1 room; then create same text again -> 2 rooms!
+  byId.navSessionsScreenBtn.click();
+  assert.strictEqual(win.location.pathname, "/sessions");
   doc.getElementById("openCreateRoomBtn").click();
   let rt = doc.getElementById("createRoomTitleInput");
   let rm = doc.getElementById("createRoomMsgInput");
@@ -5331,7 +5347,8 @@ vm.runInNewContext(uiCode, {
   assert.strictEqual(roomByReq.size, 1, "edit-then-revert in room mode must reuse request_id");
   assert.strictEqual(win.location.pathname, "/r/r-1");
 
-  byId.homeBtn.click();
+  findBtnByText(byId.appRoot, "← К разовым сессиям").click();
+  assert.strictEqual(win.location.pathname, "/sessions");
   doc.getElementById("openCreateRoomBtn").click();
   rt = doc.getElementById("createRoomTitleInput");
   rm = doc.getElementById("createRoomMsgInput");
@@ -5423,8 +5440,9 @@ vm.runInNewContext(uiCode, {
   doc.getElementById("copyAuthorInviteBtn").click();
   assert(copied.includes("http://example.test:8765/p/demo") && !copied.includes("/r/demo-1"), "author invite must use /p/demo");
 
-  // Navigate to standalone /r/solo-1 -> invites and hint still use /r/solo-1!
-  byId.homeBtn.click();
+  // Navigate to standalone /r/solo-1 via /sessions screen -> invites and hint still use /r/solo-1!
+  byId.navSessionsScreenBtn.click();
+  assert.strictEqual(win.location.pathname, "/sessions");
   const sessZone = doc.getElementById("overviewSessionsZone");
   sessZone.children[1].children[0].click();
   await new Promise(r => setTimeout(r, 10));
@@ -5508,7 +5526,8 @@ vm.runInNewContext(uiCode, {
   await new Promise(r => setTimeout(r, 10));
   activeES.emit("snapshot", { event_seq: 5, rooms: [], projects: [pRead] });
 
-  // 1. Submit delayed room -> switch to Project tab and focus empty createProjTitleInput (0 chars typed!) -> must NOT close or redirect!
+  // 1. Submit delayed room on /sessions -> switch to Project tab (/) and focus empty createProjTitleInput (0 chars typed!) -> must NOT close or redirect!
+  byId.navSessionsScreenBtn.click();
   doc.getElementById("openCreateRoomBtn").click();
   let rt = doc.getElementById("createRoomTitleInput");
   rt.value = "Фоновая комната 1"; rt.trigger("input");
@@ -5517,6 +5536,7 @@ vm.runInNewContext(uiCode, {
   await new Promise(r => setTimeout(r, 5));
 
   doc.getElementById("createModeProjectTab").click();
+  assert.strictEqual(win.location.pathname, "/");
   const emptyProjTitle = doc.getElementById("createProjTitleInput");
   emptyProjTitle.focus();
   assert.strictEqual(emptyProjTitle.value, "", "second draft is completely empty");
@@ -5526,10 +5546,11 @@ vm.runInNewContext(uiCode, {
   assert.strictEqual(win.location.pathname, "/", "delayed room 201 must not redirect when user switched to empty project tab");
   assert(doc.getElementById("overviewCreatePanel"), "create panel must stay open on project mode");
   assert.strictEqual(doc.activeElement, doc.getElementById("createProjTitleInput"), "focus stays in project title input");
-  assert(doc.getElementById("overviewSessionsZone").textContent.includes("Фоновая комната 1"), "background room added to list");
 
-  // 2. Submit delayed room -> click "Закрыть" -> delayed 201 updates list WITHOUT redirecting to /r/...!
+  // 2. Switch to Room tab (/sessions), submit delayed room -> click "Закрыть" -> delayed 201 updates /sessions list WITHOUT redirecting to /r/...!
   doc.getElementById("createModeRoomTab").click();
+  assert.strictEqual(win.location.pathname, "/sessions");
+  assert(doc.getElementById("overviewSessionsZone").textContent.includes("Фоновая комната 1"), "background room added to /sessions list");
   rt = doc.getElementById("createRoomTitleInput");
   rt.value = "Фоновая комната 2"; rt.trigger("input");
   holdRoomCreate = "hold";
@@ -5540,10 +5561,11 @@ vm.runInNewContext(uiCode, {
   assert.strictEqual(doc.getElementById("overviewCreatePanel"), null);
   release = holdRoomCreate; holdRoomCreate = null; release();
   await new Promise(r => setTimeout(r, 10));
-  assert.strictEqual(win.location.pathname, "/", "delayed room 201 after closing panel must stay on /");
+  assert.strictEqual(win.location.pathname, "/sessions", "delayed room 201 after closing panel must stay on /sessions");
   assert(doc.getElementById("overviewSessionsZone").textContent.includes("Фоновая комната 2"), "second background room added to list");
 
-  // 3. Submit delayed project (will 401) -> navigate to readable /p/p-read -> delayed 401 must NOT hijack /p/p-read with login screen!
+  // 3. Switch to Projects (/), submit delayed project (will 401) -> navigate to readable /p/p-read -> delayed 401 must NOT hijack /p/p-read with login screen!
+  byId.navProjectsScreenBtn.click();
   doc.getElementById("openCreateProjectBtn").click();
   const pt = doc.getElementById("createProjTitleInput");
   const pg = doc.getElementById("createProjGoalInput");
@@ -5564,7 +5586,7 @@ vm.runInNewContext(uiCode, {
   assert(byId.appRoot.textContent.includes("Readable Project"));
 
   // 4. Normal 401 on open form shows login screen, preserves draft, and SSE room_update on login screen does NOT wipe typed token!
-  byId.homeBtn.click();
+  byId.navSessionsScreenBtn.click();
   doc.getElementById("openCreateRoomBtn").click();
   rt = doc.getElementById("createRoomTitleInput");
   rt.value = "Сохраняемый черновик"; rt.trigger("input");
@@ -5863,32 +5885,41 @@ const rSoloDone = {
 (async () => {
   await new Promise(r => setTimeout(r, 10));
 
-  // 1. Mixed active + completed items: check counts and filtering on "Только завершённые"
+  // 1. Mixed active + completed items: Projects screen (/) counts and filters ONLY projects; Sessions screen (/sessions) counts and filters ONLY standalone sessions
   activeES.emit("snapshot", {
     event_seq: 20,
     rooms: [rActLinkedDone, rActLinkedOpen, rDoneLinked, rSoloActive, rSoloDone],
     projects: [pActive, pDone]
   });
 
-  assert.strictEqual(doc.getElementById("filterActiveBtn").textContent, "Только активные (2)");
-  assert.strictEqual(doc.getElementById("filterDoneBtn").textContent, "Только завершённые (2)");
-  assert.strictEqual(doc.getElementById("filterAllBtn").textContent, "Все (4)");
+  assert.strictEqual(doc.getElementById("filterActiveBtn").textContent, "Только активные (1)");
+  assert.strictEqual(doc.getElementById("filterDoneBtn").textContent, "Только завершённые (1)");
+  assert.strictEqual(doc.getElementById("filterAllBtn").textContent, "Все (2)");
 
   doc.getElementById("filterDoneBtn").click();
-  assert(byId.appRoot.textContent.includes("Завершённые ревью и проекты"), "heading switches to completed items");
+  assert(byId.appRoot.textContent.includes("Завершённые проекты"), "projects heading switches to completed projects");
 
   const projText = doc.getElementById("overviewProjectsZone").textContent;
-  const sessText = doc.getElementById("overviewSessionsZone").textContent;
   assert(projText.includes("COMPLETED_PROJECT_CARD"), "completed project shown");
   assert(projText.includes("завершено: 1 · активных: 1"), "project zone pill shows completed count first");
   assert(!projText.includes("ACTIVE_PROJECT_CARD"), "active project hidden under done filter");
 
+  // Switch to /sessions: filter on /sessions starts independently on "active", then switches to "done"
+  doc.getElementById("screenSessionsBtn").click();
+  assert.strictEqual(doc.getElementById("filterActiveBtn").textContent, "Только активные (1)");
+  assert.strictEqual(doc.getElementById("filterDoneBtn").textContent, "Только завершённые (1)");
+  assert.strictEqual(doc.getElementById("filterAllBtn").textContent, "Все (2)");
+  assert(doc.getElementById("overviewSessionsZone").textContent.includes("ACTIVE_SOLO_CARD"), "/sessions keeps its independent default active filter");
+
+  doc.getElementById("filterDoneBtn").click();
+  assert(byId.appRoot.textContent.includes("Завершённые разовые сессии"), "sessions heading switches to completed standalone sessions");
+  const sessText = doc.getElementById("overviewSessionsZone").textContent;
   assert(sessText.includes("COMPLETED_SOLO_CARD"), "completed standalone session shown");
   assert(sessText.includes("завершено: 1 · активных: 1"), "sessions zone pill shows completed count first");
   assert(!sessText.includes("ACTIVE_SOLO_CARD"), "active standalone session hidden under done filter");
-  assert(!sessText.includes("LINKED_DONE_IN_ACTIVE_PROJ") && !sessText.includes("LINKED_IN_DONE_PROJ"), "project-linked sessions never leak into standalone zone");
+  assert(!sessText.includes("LINKED_DONE_IN_ACTIVE_PROJ") && !sessText.includes("LINKED_IN_DONE_PROJ"), "project-linked sessions never leak into standalone screen");
 
-  // 2. Empty completed state when only active items exist -> honest message + "Показать активные (1)"
+  // 2. Empty completed state when only active items exist -> honest message + "Показать активные (1)" on each screen
   const win2 = {
     location: { pathname: "/", origin: "http://example.test:8765" },
     history: { pushState(_s, _t, u) { win2.location.pathname = u; } },
@@ -5910,11 +5941,21 @@ const rSoloDone = {
 
   dom2.doc.getElementById("filterDoneBtn").click();
   assert(dom2.doc.getElementById("overviewProjectsZone").textContent.includes("Завершённых проектов пока нет (активных: 1)."));
-  assert(dom2.doc.getElementById("overviewSessionsZone").textContent.includes("Завершённых отдельных сессий пока нет (активных: 1)."));
   findBtnByText(dom2.doc.getElementById("overviewProjectsZone"), "Показать активные (1)").click();
   assert(dom2.doc.getElementById("overviewProjectsZone").textContent.includes("ACTIVE_PROJECT_CARD"));
 
+  dom2.doc.getElementById("screenSessionsBtn").click();
+  dom2.doc.getElementById("filterDoneBtn").click();
+  assert(dom2.doc.getElementById("overviewSessionsZone").textContent.includes("Завершённых разовых сессий пока нет (активных: 1)."));
+  findBtnByText(dom2.doc.getElementById("overviewSessionsZone"), "Показать активные (1)").click();
+  assert(dom2.doc.getElementById("overviewSessionsZone").textContent.includes("ACTIVE_SOLO_CARD"));
+
   // 3. When only completed items exist on default "active" filter, "Показать завершённые (1)" switches directly to "done" filter
+  const win3 = {
+    location: { pathname: "/", origin: "http://example.test:8765" },
+    history: { pushState(_s, _t, u) { win3.location.pathname = u; } },
+    addEventListener() {}
+  };
   const dom3 = makeDom();
   let es3 = null;
   function FakeES3() { this.listeners = {}; es3 = this; }
@@ -5922,16 +5963,18 @@ const rSoloDone = {
   FakeES3.prototype.close = function() {};
   FakeES3.prototype.emit = function(ev, obj) { (this.listeners[ev] || []).forEach(fn => fn({ data: JSON.stringify(obj) })); };
   vm.runInNewContext(uiCode, {
-    window: win2, document: dom3.doc, navigator: {}, EventSource: FakeES3, fetch: fetchMock,
+    window: win3, document: dom3.doc, navigator: {}, EventSource: FakeES3, fetch: fetchMock,
     setInterval: () => 1, setTimeout: () => 1,
     Date, Number, String, Boolean, Object, Array, Set, Map, Math, JSON, encodeURIComponent
   });
   await new Promise(r => setTimeout(r, 10));
   es3.emit("snapshot", { event_seq: 6, rooms: [rDoneLinked], projects: [pDone] });
   findBtnByText(dom3.doc.getElementById("overviewProjectsZone"), "Показать завершённые (1)").click();
-  assert(dom3.byId.appRoot.textContent.includes("Завершённые ревью и проекты"));
+  assert(dom3.byId.appRoot.textContent.includes("Завершённые проекты"));
   assert(dom3.doc.getElementById("overviewProjectsZone").textContent.includes("COMPLETED_PROJECT_CARD"));
-  assert(dom3.doc.getElementById("overviewSessionsZone").textContent.includes("Завершённых отдельных сессий пока нет."));
+  dom3.doc.getElementById("screenSessionsBtn").click();
+  dom3.doc.getElementById("filterDoneBtn").click();
+  assert(dom3.doc.getElementById("overviewSessionsZone").textContent.includes("Завершённых разовых сессий пока нет."));
 })().catch(err => { console.error(err); process.exit(1); });
 """
         )
@@ -7626,6 +7669,133 @@ vm.runInNewContext(uiCode, {
   assert.strictEqual(countOcc(doc.getElementById("projectUnifiedFeed").textContent, "ORD2_FINAL_APPROVED"), 1, "final approval shown once");
   assert.strictEqual(doc.getElementById("operatorMsgInput").readOnly, true, "draft read-only on p-ord2");
   assert.strictEqual(doc.getElementById("operatorMsgInput").value, "DRAFT_ORD2_REVERSED_EVENTS", "draft preserved on p-ord2");
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+        )
+
+    def test_server_serves_dashboard_shell_and_version_header_on_projects_and_sessions_routes(
+        self,
+    ) -> None:
+        from xreview.server import HttpResponse
+
+        expected_sha = "a" * 40
+        with tempfile.TemporaryDirectory() as tmp:
+            harness = SwappableServerHarness(Path(tmp) / "routes.db", version=expected_sha)
+            try:
+                for route in ("/", "/projects", "/projects/", "/sessions", "/sessions/"):
+                    res = harness.app.dispatch("GET", route, headers={"Accept": "text/html"})
+                    assert isinstance(res, HttpResponse)
+                    self.assertEqual(res.status, 200, route)
+                    self.assertEqual(res.headers.get("X-XReview-Version"), expected_sha, route)
+                    self.assertIn("text/html", res.headers.get("Content-Type", ""))
+                    self.assertIn(b"Cross-Review", res.body)
+            finally:
+                harness.close()
+
+    def test_ui_separates_projects_and_sessions_screens_with_contextual_back_and_popstate(
+        self,
+    ) -> None:
+        self._run_dashboard_node_harness(
+            r"""
+const { doc, byId } = makeDom();
+let activeES = null;
+function FakeES() { this.listeners = {}; activeES = this; }
+FakeES.prototype.addEventListener = function(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); };
+FakeES.prototype.close = function() {};
+FakeES.prototype.emit = function(ev, obj) { (this.listeners[ev] || []).forEach(fn => fn({ data: JSON.stringify(obj) })); };
+
+const winListeners = {};
+const historyStack = [{ path: "/sessions", state: null }];
+let histIdx = 0;
+const win = {
+  location: { pathname: "/sessions", origin: "http://example.test:8765" },
+  history: {
+    state: null,
+    pushState(st, _t, u) {
+      historyStack.splice(histIdx + 1);
+      historyStack.push({ path: u, state: st });
+      histIdx = historyStack.length - 1;
+      win.location.pathname = u;
+      win.history.state = st;
+    }
+  },
+  addEventListener(ev, fn) { (winListeners[ev] = winListeners[ev] || []).push(fn); }
+};
+
+const pItem = {
+  project_id: "p-screen", title: "PROJECT_ON_OWN_SCREEN", goal: "G", current_stage: "S1",
+  developer_client: "Antigravity", reviewer_client: "Codex", status: "active", phase: "developing",
+  done_items: [], remaining_items: ["S1"], deferred_items: [], review_count: 0, active_room_id: null,
+  reviews: [], operator_messages: [], state_version: 1, event_seq: 3, updated_at: 100
+};
+const rSolo = {
+  room_id: "r-screen", project_id: null, title: "SOLO_ON_OWN_SCREEN", subtask: "Audit",
+  developer_client: "Antigravity", reviewer_client: "Codex", ball: "reviewer", work_state: "in_progress",
+  turn_count: 1, event_seq: 4, updated_at: 110, ball_updated_at: 110,
+  latest_turn: { seq: 1, actor: "developer", client_name: "Antigravity", action: "review", ball_after: "reviewer", summary_primary: "S", summary_next: "N", created_at: 110 },
+  turns: [{ seq: 1, actor: "developer", client_name: "Antigravity", action: "review", ball_after: "reviewer", summary_primary: "S", summary_next: "N", details: "", created_at: 110 }],
+  operator_messages: []
+};
+
+async function fetchMock(url) {
+  if (url === "/api/auth") return { ok: true, status: 200, async json() { return { require_read_auth: false, authenticated: true }; } };
+  if (url === "/api/projects/p-screen") return { ok: true, status: 200, async json() { return { project: pItem }; } };
+  if (url === "/api/rooms/r-screen") return { ok: true, status: 200, async json() { return { room: rSolo }; } };
+  throw new Error("unexpected fetch: " + url);
+}
+
+vm.runInNewContext(uiCode, {
+  window: win, document: doc, navigator: {}, EventSource: FakeES, fetch: fetchMock,
+  setInterval: () => 1, setTimeout: () => 1,
+  Date, Number, String, Boolean, Object, Array, Set, Map, Math, JSON, encodeURIComponent
+});
+
+(async () => {
+  await new Promise(r => setTimeout(r, 10));
+  activeES.emit("snapshot", { event_seq: 5, rooms: [rSolo], projects: [pItem] });
+
+  // Direct boot on /sessions renders Standalone Sessions screen ONLY
+  assert(doc.getElementById("overviewSessionsZone"), "direct /sessions renders sessions zone");
+  assert.strictEqual(doc.getElementById("overviewProjectsZone"), null, "direct /sessions omits projects zone");
+  assert(byId.appRoot.textContent.includes("SOLO_ON_OWN_SCREEN"));
+  assert(!byId.appRoot.textContent.includes("PROJECT_ON_OWN_SCREEN"));
+  assert(byId.navSessionsScreenBtn.className.includes("active"));
+
+  // Open standalone session -> back button says "← К разовым сессиям" and returns to /sessions
+  doc.getElementById("overviewSessionsZone").children[1].children[0].click();
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(win.location.pathname, "/r/r-screen");
+  const backToSess = findBtnByText(byId.appRoot, "← К разовым сессиям");
+  assert(backToSess, "standalone room back button points to standalone sessions");
+  backToSess.click();
+  assert.strictEqual(win.location.pathname, "/sessions");
+
+  // Switch to Projects screen -> renders Projects ONLY; open project -> back button says "← К проектам" and returns to /
+  doc.getElementById("screenProjectsBtn").click();
+  assert.strictEqual(win.location.pathname, "/");
+  assert(doc.getElementById("overviewProjectsZone"), "Projects screen renders projects zone");
+  assert.strictEqual(doc.getElementById("overviewSessionsZone"), null, "Projects screen omits sessions zone");
+  assert(byId.appRoot.textContent.includes("PROJECT_ON_OWN_SCREEN"));
+  assert(!byId.appRoot.textContent.includes("SOLO_ON_OWN_SCREEN"));
+
+  doc.getElementById("projectCard_p-screen").click();
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(win.location.pathname, "/p/p-screen");
+  const backToProj = findBtnByText(byId.appRoot, "← К проектам");
+  assert(backToProj, "project back button points to projects");
+  backToProj.click();
+  assert.strictEqual(win.location.pathname, "/");
+
+  // Browser Back (popstate) from / -> /p/p-screen -> / -> /sessions restores each screen accurately
+  histIdx -= 2; // back to /
+  win.location.pathname = historyStack[histIdx].path;
+  winListeners.popstate[0]({ state: historyStack[histIdx].state });
+  assert(doc.getElementById("overviewProjectsZone") && !doc.getElementById("overviewSessionsZone"));
+
+  histIdx -= 1; // back to /sessions
+  win.location.pathname = historyStack[histIdx].path;
+  winListeners.popstate[0]({ state: historyStack[histIdx].state });
+  assert(doc.getElementById("overviewSessionsZone") && !doc.getElementById("overviewProjectsZone"));
 })().catch(err => { console.error(err); process.exit(1); });
 """
         )

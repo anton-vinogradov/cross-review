@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Opt-in, best-effort updates for a Git-installed cross-review skill."""
+"""Automatic, safe fast-forward updates for a Git-installed cross-review skill with live server version tracking."""
 
 from __future__ import annotations
 
@@ -8,15 +8,21 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import time
+from urllib.error import URLError
+from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parent.parent
 UPSTREAM = "https://github.com/anton-vinogradov/cross-review.git"
 BRANCH = "main"
 INTERVAL = 24 * 60 * 60
 TIMEOUT = 15
+HEALTH_TIMEOUT = 3.0
 SETTING = "cross-review.autoUpdate"
+COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+LAST_SERVER_SHA_NAME = "cross-review-last-server-sha"
 
 
 def git(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -47,8 +53,53 @@ def emit(status: str, reason: str, **details: str) -> None:
 
 
 def enabled() -> bool:
+    """Auto-update is enabled by default unless explicitly disabled (`cross-review.autoUpdate = false`)."""
     result = git("config", "--local", "--bool", "--get", SETTING, check=False)
-    return result.returncode == 0 and result.stdout.strip() == "true"
+    if result.returncode == 0 and result.stdout.strip() == "false":
+        return False
+    return True
+
+
+def resolve_configured_server(explicit_server: str | None = None) -> str | None:
+    if explicit_server and explicit_server.strip():
+        return explicit_server.strip().rstrip("/")
+    env_server = os.environ.get("XREVIEW_SERVER", "").strip()
+    if env_server:
+        return env_server.rstrip("/")
+    raw_cfg_dir = os.environ.get("XREVIEW_CONFIG_DIR", "~/.config/xreview")
+    cfg_file = Path(raw_cfg_dir).expanduser() / "config.json"
+    try:
+        data = json.loads(cfg_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    server = data.get("server") if isinstance(data, dict) else None
+    return server.strip().rstrip("/") if isinstance(server, str) and server.strip() else None
+
+
+def probe_server_version(server_url: str | None) -> str | None:
+    """Query `<server>/api/health` for a deployed 40-char commit SHA; return None if offline or 'dev'."""
+    if not server_url:
+        return None
+    req = Request(
+        f"{server_url.rstrip('/')}/api/health",
+        headers={"Accept": "application/json"},
+        method="GET",
+    )
+    try:
+        with urlopen(req, timeout=HEALTH_TIMEOUT) as resp:
+            if getattr(resp, "status", 200) != 200:
+                return None
+            raw = resp.read(16_384)
+    except (URLError, TimeoutError, OSError, ValueError):
+        return None
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    version = payload.get("version") if isinstance(payload, dict) else None
+    if isinstance(version, str) and COMMIT_SHA_RE.match(version.strip()):
+        return version.strip()
+    return None
 
 
 def check_installation() -> None:
@@ -67,7 +118,7 @@ def check_source() -> None:
         accepted.update(
             {
                 "git@github.com:anton-vinogradov/cross-review.git",
-                "ssh://git@github.com/anton-vinogradov/cross-review.git",
+                "ssh://git@github.com:anton-vinogradov/cross-review.git",
             }
         )
     if origin not in accepted:
@@ -132,31 +183,65 @@ def update_lock():
         yield
 
 
-def update(force: bool) -> None:
+def update(
+    force: bool,
+    explicit_server: str | None = None,
+    explicit_server_version: str | None = None,
+) -> None:
     if not enabled():
-        emit("disabled", "automatic updates have not been enabled")
+        emit("disabled", "automatic updates have been disabled")
         return
     with update_lock():
         if not enabled():
             emit("disabled", "automatic updates have been disabled")
             return
+        check_source()
+        check_clean()
+        before = git("rev-parse", "HEAD").stdout.strip()
         checked = ROOT / ".git" / "cross-review-last-check"
+        last_srv_file = ROOT / ".git" / LAST_SERVER_SHA_NAME
         try:
             last_check = float(checked.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             last_check = 0.0
+        try:
+            last_checked_srv = last_srv_file.read_text(encoding="utf-8").strip()
+        except OSError:
+            last_checked_srv = ""
         now = time.time()
-        if not force and 0 <= now - last_check < INTERVAL:
+
+        if explicit_server_version and COMMIT_SHA_RE.match(explicit_server_version.strip()):
+            server_version: str | None = explicit_server_version.strip()
+        else:
+            server_url = resolve_configured_server(explicit_server)
+            server_version = probe_server_version(server_url)
+
+        server_needs_fetch = False
+        if server_version is not None:
+            if server_version == before:
+                if last_checked_srv != server_version:
+                    last_srv_file.write_text(server_version, encoding="utf-8")
+            elif git("merge-base", "--is-ancestor", server_version, before, check=False).returncode == 0:
+                # Local clone already contains the server's commit and is ahead of it.
+                if last_checked_srv != server_version:
+                    last_srv_file.write_text(server_version, encoding="utf-8")
+            elif last_checked_srv != server_version:
+                server_needs_fetch = True
+
+        if not force and not server_needs_fetch and 0 <= now - last_check < INTERVAL:
             emit("skipped", "already checked within the last 24 hours")
             return
-        check_source()
-        check_clean()
-        before = git("rev-parse", "HEAD").stdout.strip()
-        checked.write_text(str(now), encoding="utf-8")
+
         git("fetch", "--quiet", "--no-tags", UPSTREAM, BRANCH)
+        checked.write_text(str(now), encoding="utf-8")
+        if server_version is not None:
+            last_srv_file.write_text(server_version, encoding="utf-8")
         target = git("rev-parse", "FETCH_HEAD").stdout.strip()
         if target == before:
-            emit("current", "already up to date")
+            details: dict[str, str] = {"version": before}
+            if server_version:
+                details["server_version"] = server_version
+            emit("current", "already up to date", **details)
             return
         if not enabled():
             emit("disabled", "automatic updates were disabled during the check")
@@ -179,15 +264,24 @@ def update(force: bool) -> None:
             "--no-edit",
             target,
         )
-        emit("updated", "reread SKILL.md before continuing", old=before, new=target)
+        out_details: dict[str, str] = {"old": before, "new": target}
+        if server_version:
+            out_details["server_version"] = server_version
+        emit("updated", "reread SKILL.md before continuing", **out_details)
 
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     consent = parser.add_mutually_exclusive_group()
-    consent.add_argument("--enable", action="store_true", help="opt into updates from main")
-    consent.add_argument("--disable", action="store_true", help="stop automatic updates")
-    parser.add_argument("--force", action="store_true", help="bypass only the 24-hour interval")
+    consent.add_argument("--enable", action="store_true", help="enable automatic updates from main")
+    consent.add_argument("--disable", action="store_true", help="disable automatic updates")
+    parser.add_argument("--force", action="store_true", help="bypass the 24-hour interval")
+    parser.add_argument("--server", default=None, help="Cross-Review server URL for live version check")
+    parser.add_argument(
+        "--server-version",
+        default=None,
+        help="known 40-char commit SHA deployed on the Cross-Review server",
+    )
     args = parser.parse_args(argv)
     try:
         check_installation()
@@ -200,7 +294,11 @@ def main(argv: list[str] | None = None) -> None:
                 "preference saved for this installation",
             )
         else:
-            update(args.force)
+            update(
+                args.force,
+                explicit_server=args.server,
+                explicit_server_version=args.server_version,
+            )
     except ValueError as exc:
         emit("skipped", str(exc))
     except subprocess.TimeoutExpired:

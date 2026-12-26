@@ -174,6 +174,18 @@ class ReviewHTTPApp:
         body: bytes = b"",
         abort_check: Callable[[], bool] | None = None,
     ) -> HttpResponse | SseStreamResponse:
+        res = self._dispatch_inner(method, raw_path, headers, body, abort_check=abort_check)
+        res.headers["X-XReview-Version"] = self.version
+        return res
+
+    def _dispatch_inner(
+        self,
+        method: str,
+        raw_path: str,
+        headers: Mapping[str, str],
+        body: bytes = b"",
+        abort_check: Callable[[], bool] | None = None,
+    ) -> HttpResponse | SseStreamResponse:
         parsed = urlparse(raw_path)
         path = parsed.path
         query = parse_qs(parsed.query)
@@ -206,7 +218,14 @@ class ReviewHTTPApp:
                     body=FAVICON_ICO_BYTES,
                 )
 
-            if method == "GET" and path in ("/", "/index.html"):
+            if method == "GET" and path in (
+                "/",
+                "/index.html",
+                "/projects",
+                "/projects/",
+                "/sessions",
+                "/sessions/",
+            ):
                 return self._html_shell_response()
 
             page_match = ROOM_PAGE_RE.match(path)
