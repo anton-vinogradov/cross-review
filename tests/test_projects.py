@@ -8434,8 +8434,16 @@ vm.runInNewContext(uiCode, {
                 ),
                 encoding="utf-8",
             )
+            state_dir_for_old = cfg_dir / "state"
             with (
-                patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir)}, clear=False),
+                patch.dict(
+                    os.environ,
+                    {
+                        "XREVIEW_CONFIG_DIR": str(cfg_dir),
+                        "XREVIEW_STATE_DIR": str(state_dir_for_old),
+                    },
+                    clear=False,
+                ),
                 patch.object(cli, "ReviewClient", side_effect=_make_old_client),
             ):
                 with self.assertRaises(RemoteAPIError) as err:
@@ -8445,7 +8453,7 @@ vm.runInNewContext(uiCode, {
             self.assertEqual(calls, [("GET", "/api/health")])
             self.assertIsNotNone(old_client)
             # Pending request journal was cleaned up on 501 so no stale request_id remains:
-            state_files = list((cfg_dir / "state").glob("pending-*.json"))
+            state_files = list(state_dir_for_old.glob("pending-*.json"))
             self.assertEqual(state_files, [])
 
     def test_checkpoint_pause_finishes_open_review_parks_author_without_bumping_state_version_and_wakes_on_resume(
@@ -8660,8 +8668,12 @@ vm.runInNewContext(uiCode, {
                 # 1. Run 1 commits project on server, then drops network response -> journal saved on disk.
                 from xreview.client import NetworkTransportError
 
+                isolated_env = {
+                    "XREVIEW_CONFIG_DIR": str(cfg_dir),
+                    "XREVIEW_STATE_DIR": str(cfg_dir / "state"),
+                }
                 with (
-                    patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir)}, clear=False),
+                    patch.dict(os.environ, isolated_env, clear=False),
                     patch.object(cli, "ReviewClient", side_effect=_make_flaky_client),
                 ):
                     with self.assertRaises(NetworkTransportError):
@@ -8673,7 +8685,7 @@ vm.runInNewContext(uiCode, {
                 # 2. Run 2 hits a temporarily downgraded node (`501`) -> existing journal MUST NOT be deleted!
                 mode[0] = "old_server_501"
                 with (
-                    patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir)}, clear=False),
+                    patch.dict(os.environ, isolated_env, clear=False),
                     patch.object(cli, "ReviewClient", side_effect=_make_flaky_client),
                 ):
                     with self.assertRaises(RemoteAPIError) as err501:
@@ -8685,7 +8697,7 @@ vm.runInNewContext(uiCode, {
                 mode[0] = "healthy"
                 out_ok = io.StringIO()
                 with (
-                    patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir)}, clear=False),
+                    patch.dict(os.environ, isolated_env, clear=False),
                     patch.object(cli, "ReviewClient", side_effect=_make_flaky_client),
                     patch("sys.stdout", out_ok),
                 ):
@@ -8996,6 +9008,399 @@ vm.runInNewContext(uiCode, {
                 self.assertEqual([d["event"] for d in docs_join_lnk], ["joined_waiting_sse", "ball_ready"])
                 self.assertEqual(docs_join_lnk[1]["phase"], "developing")
                 self.assertEqual(docs_join_lnk[1]["room"]["ball"], "done")
+            finally:
+                harness.close()
+
+    def test_interrupted_start_preserves_journal_across_preflight_429_and_409_idempotency_mismatch_until_fresh_request(
+        self,
+    ) -> None:
+        from xreview.client import NetworkTransportError
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            harness = SwappableServerHarness(tmp / "idemp_429_409.db")
+            cfg_dir = tmp / "idemp-cfg"
+            state_dir = cfg_dir / "state"
+            cfg_dir.mkdir()
+            isolated_env = {
+                "XREVIEW_CONFIG_DIR": str(cfg_dir),
+                "XREVIEW_STATE_DIR": str(state_dir),
+            }
+            try:
+                # 0. Ordinary 400 validation failure BEFORE first write leaves zero pending journal:
+                bad_pf = tmp / "bad-start.json"
+                bad_pf.write_text(
+                    json.dumps(
+                        {
+                            "server": "http://127.0.0.1:8765",
+                            "project_id": "!",
+                            "title": "Bad Slug",
+                            "goal": "Rejected",
+                            "remaining_items": ["S1"],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+                def _healthy_client(base_url: str = "http://127.0.0.1:8765", token: str | None = None) -> ReviewClient:
+                    c = harness.client(token=token)
+                    c.base_url = base_url.rstrip("/")
+                    return c
+
+                with (
+                    patch.dict(os.environ, isolated_env, clear=False),
+                    patch.object(cli, "ReviewClient", side_effect=_healthy_client),
+                ):
+                    with self.assertRaises(RemoteAPIError) as bad400:
+                        cli.main(["start", "--payload-file", str(bad_pf)])
+                self.assertEqual(bad400.exception.status, 400)
+                self.assertEqual(list(state_dir.glob("pending-*.json")), [])
+
+                # 1. Scenario A: POST commits project with goal_spec, response drops, next GET /api/health returns 429 ->
+                #    journal stays intact, and subsequent healthy retry returns the single project!
+                pf_a = tmp / "start-429.json"
+                pf_a.write_text(
+                    json.dumps(
+                        {
+                            "server": "http://127.0.0.1:8765",
+                            "title": "Survive Preflight 429",
+                            "goal": "Keep request_id on 429",
+                            "goal_spec": "Spec A",
+                            "remaining_items": ["Stage 1"],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                mode = ["drop_after_post"]
+
+                def _flaky_429_client(base_url: str = "http://127.0.0.1:8765", token: str | None = None) -> ReviewClient:
+                    real_c = harness.client(token=token)
+                    real_c.base_url = base_url.rstrip("/")
+                    real_t = real_c._transport
+
+                    def _tr(
+                        method: str,
+                        path: str,
+                        headers: dict[str, str],
+                        body: bytes | None,
+                        timeout: float,
+                    ) -> tuple[int, bytes]:
+                        if mode[0] == "drop_after_post":
+                            st, raw = real_t(method, path, headers, body, timeout)
+                            if method == "POST" and path == "/api/projects":
+                                raise NetworkTransportError("dropped after commit")
+                            return st, raw
+                        if mode[0] == "health_429" and method == "GET" and path == "/api/health":
+                            return 429, b'{"code":"rate_limited","error":"Too Many Requests"}'
+                        if mode[0] == "legacy_strip_fields_and_drop" and method == "POST" and path == "/api/projects":
+                            assert body is not None
+                            stripped = json.loads(body.decode("utf-8"))
+                            stripped.pop("goal_spec", None)
+                            stripped.pop("artifacts", None)
+                            real_t(
+                                method,
+                                path,
+                                headers,
+                                json.dumps(stripped).encode("utf-8"),
+                                timeout,
+                            )
+                            raise NetworkTransportError("dropped after legacy commit")
+                        return real_t(method, path, headers, body, timeout)
+
+                    real_c._transport = _tr
+                    return real_c
+
+                with (
+                    patch.dict(os.environ, isolated_env, clear=False),
+                    patch.object(cli, "ReviewClient", side_effect=_flaky_429_client),
+                ):
+                    with self.assertRaises(NetworkTransportError):
+                        cli.main(["start", "--payload-file", str(pf_a)])
+                self.assertEqual(len(harness.client().list_projects()), 1)
+                self.assertEqual(len(list(state_dir.glob("pending-*.json"))), 1)
+
+                mode[0] = "health_429"
+                with (
+                    patch.dict(os.environ, isolated_env, clear=False),
+                    patch.object(cli, "ReviewClient", side_effect=_flaky_429_client),
+                ):
+                    with self.assertRaises(RemoteAPIError) as err429:
+                        cli.main(["start", "--payload-file", str(pf_a)])
+                self.assertEqual(err429.exception.status, 429)
+                self.assertEqual(len(list(state_dir.glob("pending-*.json"))), 1)
+
+                mode[0] = "healthy"
+                out_a = io.StringIO()
+                with (
+                    patch.dict(os.environ, isolated_env, clear=False),
+                    patch.object(cli, "ReviewClient", side_effect=_flaky_429_client),
+                    patch("sys.stdout", out_a),
+                ):
+                    self.assertEqual(cli.main(["start", "--payload-file", str(pf_a)]), 0)
+                self.assertEqual(len(harness.client().list_projects()), 1)
+                self.assertEqual(list(state_dir.glob("pending-*.json")), [])
+
+                # 2. Scenario B: GET /api/health hits V2, POST hits legacy node (strips goal_spec) and drops response.
+                #    Retry on V2 raises 409 idempotency_key_mismatch naming `existing project_id=...` AND keeps journal
+                #    so a 3rd retry STILL does not create a duplicate; explicit `--fresh-request` creates a separate project.
+                pf_b = tmp / "start-409.json"
+                pf_b.write_text(
+                    json.dumps(
+                        {
+                            "server": "http://127.0.0.1:8765",
+                            "title": "Survive Mixed Node 409",
+                            "goal": "Keep request_id on 409 mismatch",
+                            "goal_spec": "Spec B",
+                            "remaining_items": ["Stage 1"],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                mode[0] = "legacy_strip_fields_and_drop"
+                with (
+                    patch.dict(os.environ, isolated_env, clear=False),
+                    patch.object(cli, "ReviewClient", side_effect=_flaky_429_client),
+                ):
+                    with self.assertRaises(NetworkTransportError):
+                        cli.main(["start", "--payload-file", str(pf_b)])
+                projs_after_b1 = harness.client().list_projects()
+                self.assertEqual(len(projs_after_b1), 2)
+                legacy_pid = next(p["project_id"] for p in projs_after_b1 if p["title"] == "Survive Mixed Node 409")
+
+                mode[0] = "healthy"
+                for _ in range(2):
+                    with (
+                        patch.dict(os.environ, isolated_env, clear=False),
+                        patch.object(cli, "ReviewClient", side_effect=_flaky_429_client),
+                    ):
+                        with self.assertRaises(RemoteAPIError) as err_mis:
+                            cli.main(["start", "--payload-file", str(pf_b)])
+                    self.assertEqual(err_mis.exception.status, 409)
+                    self.assertEqual(err_mis.exception.code, "idempotency_key_mismatch")
+                    self.assertIn(f"existing project_id={legacy_pid}", str(err_mis.exception))
+                    self.assertIn("--fresh-request", str(err_mis.exception))
+                # Still only 2 projects total (no duplicate created on 3rd attempt!):
+                self.assertEqual(len(harness.client().list_projects()), 2)
+
+                # Explicit `--fresh-request` discards the saved journal and starts a new operation cleanly:
+                out_fresh = io.StringIO()
+                with (
+                    patch.dict(os.environ, isolated_env, clear=False),
+                    patch.object(cli, "ReviewClient", side_effect=_flaky_429_client),
+                    patch("sys.stdout", out_fresh),
+                ):
+                    self.assertEqual(
+                        cli.main(["start", "--fresh-request", "--payload-file", str(pf_b)]),
+                        0,
+                    )
+                self.assertEqual(len(harness.client().list_projects()), 3)
+                self.assertEqual(list(state_dir.glob("pending-*.json")), [])
+            finally:
+                harness.close()
+
+    def test_repause_between_linked_room_verify_and_cli_output_uses_consistent_verified_snapshot(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            harness = SwappableServerHarness(tmp / "repause.db")
+            cfg_dir = tmp / "repause-cfg"
+            cfg_dir.mkdir()
+            isolated_env = {
+                "XREVIEW_CONFIG_DIR": str(cfg_dir),
+                "XREVIEW_STATE_DIR": str(cfg_dir / "state"),
+            }
+            try:
+                client = harness.client()
+                client.create_project(
+                    project_id="p-repause",
+                    room_id="r-repause-1",
+                    title="Repause Consistency",
+                    goal="Single snapshot for readiness and CLI output",
+                    remaining_items=["Stage 1"],
+                    final_review=False,
+                    initial_turn={"summary_primary": "R1", "summary_next": "Review"},
+                )
+                client.pause_project("p-repause", reason="Pause 1")
+                client.send_project_turn(
+                    "p-repause",
+                    "r-repause-1",
+                    "reviewer",
+                    1,
+                    "Approved",
+                    "Next",
+                    action="done",
+                )
+
+                for subcmd_args in (
+                    [
+                        "listen",
+                        "--room",
+                        "http://127.0.0.1:8765/r/r-repause-1",
+                        "--role",
+                        "author",
+                        "--no-claim",
+                        "--timeout",
+                        "3.0",
+                    ],
+                    [
+                        "join",
+                        "http://127.0.0.1:8765/r/r-repause-1",
+                        "--role",
+                        "author",
+                        "--no-claim",
+                        "--listen",
+                        "--timeout",
+                        "3.0",
+                    ],
+                ):
+                    if not harness.client().get_project("p-repause")["operator_paused"]:
+                        harness.client().pause_project("p-repause", reason="Pause again")
+
+                    def _make_repausing_client(
+                        base_url: str = "http://127.0.0.1:8765", token: str | None = None
+                    ) -> ReviewClient:
+                        c = harness.client(token=token)
+                        c.base_url = base_url.rstrip("/")
+                        orig_verify = c.verify_and_claim_ready_project
+
+                        def _verify_then_repause(*args: Any, **kwargs: Any):
+                            outcome, snap, bound = orig_verify(*args, **kwargs)
+                            if outcome is not None:
+                                # Operator immediately pauses again right after readiness check!
+                                harness.client().pause_project("p-repause", reason="Instant repause")
+                            return outcome, snap, bound
+
+                        c.verify_and_claim_ready_project = _verify_then_repause  # type: ignore[method-assign]
+                        return c
+
+                    def _delayed_unpause() -> None:
+                        time.sleep(0.08)
+                        harness.client().resume_project("p-repause")
+
+                    t = threading.Thread(target=_delayed_unpause, daemon=True)
+                    t.start()
+                    buf = io.StringIO()
+                    with (
+                        patch.dict(os.environ, isolated_env, clear=False),
+                        patch.object(cli, "ReviewClient", side_effect=_make_repausing_client),
+                        patch("sys.stdout", buf),
+                    ):
+                        rc = cli.main(subcmd_args)
+                    t.join(timeout=2.0)
+                    self.assertEqual(rc, 0)
+                    raw_s = buf.getvalue().strip()
+                    docs: list[dict[str, Any]] = []
+                    dec = json.JSONDecoder()
+                    pos = 0
+                    while pos < len(raw_s):
+                        while pos < len(raw_s) and raw_s[pos].isspace():
+                            pos += 1
+                        if pos >= len(raw_s):
+                            break
+                        obj_d, pos = dec.raw_decode(raw_s, pos)
+                        docs.append(obj_d)
+                    ready_doc = docs[-1]
+                    self.assertEqual(ready_doc["event"], "ball_ready")
+                    self.assertEqual(ready_doc["phase"], "developing")
+                    self.assertFalse(ready_doc["operator_paused"])
+                    self.assertEqual(ready_doc["project"]["phase"], "developing")
+                    self.assertFalse(ready_doc["project"]["operator_paused"])
+            finally:
+                harness.close()
+
+    def test_migrated_accc70b_turn_with_expected_state_version_replays_cleanly_while_checking_version_on_new_writes(
+        self,
+    ) -> None:
+        from xreview.store import _payload_digest
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            db_path = Path(tmp_str) / "mig_turn_replay.db"
+            harness = SwappableServerHarness(db_path)
+            try:
+                c = harness.client()
+                c.create_project(
+                    project_id="p-mig-turn",
+                    room_id="r-mig-turn-1",
+                    title="Turn Replay Across Migration",
+                    goal="Replay accc70b reviewer.done with expected_state_version",
+                    remaining_items=["Stage 1"],
+                    final_review=False,
+                    initial_turn={"summary_primary": "R1", "summary_next": "Review"},
+                )
+                c.send_project_turn(
+                    "p-mig-turn",
+                    "r-mig-turn-1",
+                    "reviewer",
+                    1,
+                    "Approved on accc70b",
+                    "Continue",
+                    "",
+                    "done",
+                    expected_state_version=1,
+                    request_id="turn-accc70b-1",
+                )
+                # Rewrite turns.payload_hash to exact `accc70b` digest (which omitted `expected_state_version` when no map edit):
+                accc70b_hash = _payload_digest(
+                    {
+                        "actor": "reviewer",
+                        "action": "done",
+                        "summary_primary": "Approved on accc70b",
+                        "summary_next": "Continue",
+                        "details": "",
+                    }
+                )
+                conn = harness.store._connect()
+                conn.execute(
+                    "UPDATE turns SET payload_hash = ? WHERE room_id = 'r-mig-turn-1' AND seq = 2",
+                    (accc70b_hash,),
+                )
+                conn.commit()
+                conn.close()
+
+                # 1. Replaying the identical `accc70b` turn with `expected_state_version=1` succeeds!
+                rep = c.send_project_turn(
+                    "p-mig-turn",
+                    "r-mig-turn-1",
+                    "reviewer",
+                    1,
+                    "Approved on accc70b",
+                    "Continue",
+                    "",
+                    "done",
+                    expected_state_version=1,
+                    request_id="turn-accc70b-1",
+                )
+                self.assertTrue(rep["replayed"])
+                self.assertEqual(rep["turn"]["seq"], 2)
+
+                # 2. A brand-new turn recorded on the new version checks `expected_state_version` strictly on both write & replay:
+                p_cur = c.get_project("p-mig-turn")
+                c.start_project_review(
+                    "p-mig-turn",
+                    p_cur["state_version"],
+                    ["Stage 1"],
+                    [],
+                    "Final",
+                    "Approve",
+                    final_review=True,
+                    room_id="r-mig-turn-2",
+                )
+                with self.assertRaises(RemoteAPIError) as bad_ver:
+                    c.send_project_turn(
+                        "p-mig-turn",
+                        "r-mig-turn-2",
+                        "reviewer",
+                        1,
+                        "Done",
+                        "Close",
+                        "",
+                        "done",
+                        expected_state_version=999,
+                        request_id="turn-new-2",
+                    )
+                self.assertEqual(bad_ver.exception.status, 409)
+                self.assertEqual(bad_ver.exception.code, "project_version_mismatch")
             finally:
                 harness.close()
 

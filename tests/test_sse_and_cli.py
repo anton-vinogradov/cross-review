@@ -2231,7 +2231,7 @@ class SseAndCliTest(unittest.TestCase):
             adv_th = threading.Thread(target=_advance_clock_soon, daemon=True)
             adv_th.start()
 
-            with patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir)}, clear=False):
+            with patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir), "XREVIEW_STATE_DIR": str(cfg_dir / "state")}, clear=False):
                 with patch("xreview.cli.ReviewClient", return_value=client):
                     out_buf = io.StringIO()
                     with redirect_stdout(out_buf):
@@ -2288,7 +2288,7 @@ class SseAndCliTest(unittest.TestCase):
             rev_th = threading.Thread(target=_revive_and_close_reviewer, daemon=True)
             rev_th.start()
 
-            with patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir)}, clear=False):
+            with patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir), "XREVIEW_STATE_DIR": str(cfg_dir / "state")}, clear=False):
                 with patch("xreview.cli.ReviewClient", return_value=client):
                     out_buf2 = io.StringIO()
                     with redirect_stdout(out_buf2):

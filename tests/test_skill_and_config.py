@@ -56,6 +56,7 @@ def _run_updater(skill_dir: Path, *args: str, extra_env: dict[str, str] | None =
     env = dict(os.environ)
     env.pop("XREVIEW_SERVER", None)
     env["XREVIEW_CONFIG_DIR"] = str(skill_dir.parent / "_isolated_xreview_cfg")
+    env["XREVIEW_STATE_DIR"] = str(skill_dir.parent / "_isolated_xreview_cfg" / "state")
     if extra_env:
         env.update(extra_env)
     proc = subprocess.run(
@@ -182,7 +183,7 @@ class SkillAndConfigTest(unittest.TestCase):
 
                 out1 = io.StringIO()
                 with (
-                    patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir)}, clear=False),
+                    patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir), "XREVIEW_STATE_DIR": str(cfg_dir / "state")}, clear=False),
                     patch.object(cli, "SKILL_REPO_ROOT", clone),
                     patch.object(cli, "ReviewClient", side_effect=_make_harness_client),
                     patch("sys.stdout", out1),
@@ -202,7 +203,7 @@ class SkillAndConfigTest(unittest.TestCase):
                 # Once local clone matches server_version, status completes with no skill_updated field.
                 out2 = io.StringIO()
                 with (
-                    patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir)}, clear=False),
+                    patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir), "XREVIEW_STATE_DIR": str(cfg_dir / "state")}, clear=False),
                     patch.object(cli, "SKILL_REPO_ROOT", clone),
                     patch.object(cli, "ReviewClient", side_effect=_make_harness_client),
                     patch("sys.stdout", out2),
@@ -322,7 +323,7 @@ class SkillAndConfigTest(unittest.TestCase):
             (cfg_dir / "admin.token").write_text(secret_value + "\n", encoding="utf-8")
 
             buf = io.StringIO()
-            with patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir)}, clear=False):
+            with patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir), "XREVIEW_STATE_DIR": str(cfg_dir / "state")}, clear=False):
                 os.environ.pop("XREVIEW_SERVER", None)
                 with patch("sys.stdout", buf):
                     rc = cli.main(["configure", "--server", "http://192.0.2.50:8765/"])
@@ -337,7 +338,7 @@ class SkillAndConfigTest(unittest.TestCase):
             self.assertEqual(mode, 0o600)
 
             buf2 = io.StringIO()
-            with patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir)}, clear=False):
+            with patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir), "XREVIEW_STATE_DIR": str(cfg_dir / "state")}, clear=False):
                 with patch("sys.stdout", buf2):
                     rc2 = cli.main(["show-config", "--server", "http://192.0.2.99:8765"])
             self.assertEqual(rc2, 0)
@@ -347,7 +348,7 @@ class SkillAndConfigTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp_str:
             cfg_dir = Path(tmp_str) / "xreview-cfg"
             cfg_dir.mkdir()
-            with patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir)}, clear=False):
+            with patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir), "XREVIEW_STATE_DIR": str(cfg_dir / "state")}, clear=False):
                 os.environ.pop("XREVIEW_SERVER", None)
                 with patch.object(Path, "read_text", side_effect=PermissionError("Operation not permitted")):
                     with self.assertRaises(PermissionError) as err:
@@ -431,7 +432,7 @@ class SkillAndConfigTest(unittest.TestCase):
 
                 out = io.StringIO()
                 with (
-                    patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir)}, clear=False),
+                    patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir), "XREVIEW_STATE_DIR": str(cfg_dir / "state")}, clear=False),
                     patch.object(cli, "SKILL_REPO_ROOT", clone),
                     patch.object(cli, "ReviewClient", side_effect=_make_harness_client),
                     patch("sys.stdout", out),
@@ -480,7 +481,7 @@ class SkillAndConfigTest(unittest.TestCase):
 
                 out_locked = io.StringIO()
                 with (
-                    patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir)}, clear=False),
+                    patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir), "XREVIEW_STATE_DIR": str(cfg_dir / "state")}, clear=False),
                     patch.object(cli, "SKILL_REPO_ROOT", clone),
                     patch.object(cli, "ReviewClient", side_effect=_make_harness_client),
                     patch("sys.stdout", out_locked),
@@ -506,7 +507,7 @@ class SkillAndConfigTest(unittest.TestCase):
                 index_lock.write_text("locked-again", encoding="utf-8")
                 out_locked_v3 = io.StringIO()
                 with (
-                    patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir)}, clear=False),
+                    patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir), "XREVIEW_STATE_DIR": str(cfg_dir / "state")}, clear=False),
                     patch.object(cli, "SKILL_REPO_ROOT", clone),
                     patch.object(cli, "ReviewClient", side_effect=_make_harness_client),
                     patch("sys.stdout", out_locked_v3),
@@ -522,7 +523,7 @@ class SkillAndConfigTest(unittest.TestCase):
                 )
                 out_recovered_v3 = io.StringIO()
                 with (
-                    patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir)}, clear=False),
+                    patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir), "XREVIEW_STATE_DIR": str(cfg_dir / "state")}, clear=False),
                     patch.object(cli, "SKILL_REPO_ROOT", clone),
                     patch.object(cli, "ReviewClient", side_effect=_make_harness_client),
                     patch("sys.stdout", out_recovered_v3),
@@ -601,7 +602,7 @@ class SkillAndConfigTest(unittest.TestCase):
 
                 out = io.StringIO()
                 with (
-                    patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir)}, clear=False),
+                    patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir), "XREVIEW_STATE_DIR": str(cfg_dir / "state")}, clear=False),
                     patch.object(cli, "SKILL_REPO_ROOT", clone),
                     patch.object(cli, "ReviewClient", side_effect=_make_harness_client),
                     patch("sys.stdout", out),
@@ -868,7 +869,7 @@ class SkillAndConfigTest(unittest.TestCase):
 
                 out_cli = io.StringIO()
                 with (
-                    patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir)}, clear=False),
+                    patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir), "XREVIEW_STATE_DIR": str(cfg_dir / "state")}, clear=False),
                     patch.object(cli, "SKILL_REPO_ROOT", standalone_skill),
                     patch.object(cli, "ReviewClient", side_effect=_make_harness_client),
                     patch.object(cli.subprocess, "run", side_effect=_fake_subproc_run),
@@ -995,7 +996,7 @@ class SkillAndConfigTest(unittest.TestCase):
                 # 1. Plain `sync-skill` without `--bootstrap` skips without touching modified SKILL.md.
                 out_plain = io.StringIO()
                 with (
-                    patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir)}, clear=False),
+                    patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir), "XREVIEW_STATE_DIR": str(cfg_dir / "state")}, clear=False),
                     patch.object(cli, "SKILL_REPO_ROOT", manual_copy),
                     patch.object(cli.subprocess, "run", side_effect=_fake_subproc_run),
                     patch("sys.stdout", out_plain),
@@ -1011,7 +1012,7 @@ class SkillAndConfigTest(unittest.TestCase):
                 # 2. Even `sync-skill --bootstrap` refuses to overwrite modified SKILL.md!
                 out_boot_dirty = io.StringIO()
                 with (
-                    patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir)}, clear=False),
+                    patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir), "XREVIEW_STATE_DIR": str(cfg_dir / "state")}, clear=False),
                     patch.object(cli, "SKILL_REPO_ROOT", manual_copy),
                     patch.object(cli.subprocess, "run", side_effect=_fake_subproc_run),
                     patch("sys.stdout", out_boot_dirty),
@@ -1032,7 +1033,7 @@ class SkillAndConfigTest(unittest.TestCase):
                 shutil.copy2(srv_skill_root / "SKILL.md", manual_copy / "SKILL.md")
                 out_boot_clean = io.StringIO()
                 with (
-                    patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir)}, clear=False),
+                    patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir), "XREVIEW_STATE_DIR": str(cfg_dir / "state")}, clear=False),
                     patch.object(cli, "SKILL_REPO_ROOT", manual_copy),
                     patch.object(cli.subprocess, "run", side_effect=_fake_subproc_run),
                     patch("sys.stdout", out_boot_clean),
@@ -1290,7 +1291,7 @@ class SkillAndConfigTest(unittest.TestCase):
 
                 out_v3 = io.StringIO()
                 with (
-                    patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir)}, clear=False),
+                    patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir), "XREVIEW_STATE_DIR": str(cfg_dir / "state")}, clear=False),
                     patch.object(cli, "SKILL_REPO_ROOT", site_dir),
                     patch.object(cli, "ReviewClient", side_effect=_make_harness_client),
                     patch.object(cli.subprocess, "run", side_effect=_upgrade_to_v3_and_run_updater),
@@ -1302,6 +1303,227 @@ class SkillAndConfigTest(unittest.TestCase):
                 self.assertEqual(doc_v3["skill_updated"]["new"], v3_expected_hash)
                 self.assertEqual(doc_v3["skill_updated"]["skill_hash"], v3_expected_hash)
                 self.assertEqual(doc_v3["skill_updated"]["server_version"], "3" * 40)
+            finally:
+                harness.close()
+
+    def test_mid_smoke_check_local_edit_and_disable_and_double_interrupt_preserve_files_and_clean_stage_dirs(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            srv_skill_root = tmp / "srv-race"
+            srv_skill_root.mkdir()
+            for rel in (
+                "SKILL.md",
+                "SKILL.ru.md",
+                "scripts/update.py",
+                "bin/xreview",
+                "xreview/__init__.py",
+                "xreview/cli.py",
+                "xreview/client.py",
+                "xreview/store.py",
+                "xreview/server.py",
+                "xreview/ui.py",
+            ):
+                dst = srv_skill_root / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(REPO_ROOT / rel, dst)
+
+            site_dir = tmp / "site-race-install"
+            site_dir.mkdir()
+            (site_dir / "scripts").mkdir()
+            shutil.copy2(REPO_ROOT / "scripts" / "update.py", site_dir / "scripts" / "update.py")
+
+            harness = SwappableServerHarness(tmp / "race.db", version="1" * 40)
+            harness.app = type(harness.app)(harness.store, version="1" * 40, skill_root=srv_skill_root)
+            try:
+                spec = importlib.util.spec_from_file_location(
+                    "race_update_mod",
+                    site_dir / "scripts" / "update.py",
+                )
+                assert spec is not None and spec.loader is not None
+                race_mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(race_mod)
+
+                class _FakeResp(io.BytesIO):
+                    def __init__(self, status: int, raw: bytes) -> None:
+                        super().__init__(raw)
+                        self.status = status
+
+                    def __enter__(self) -> "_FakeResp":
+                        return self
+
+                    def __exit__(self, *exc_info: object) -> None:
+                        self.close()
+
+                def _fake_urlopen(req: object, timeout: float = 10.0) -> _FakeResp:
+                    full_url = getattr(req, "full_url", "")
+                    path_and_q = full_url.split("http://127.0.0.1:8765", 1)[1]
+                    st, body = harness.transport("GET", path_and_q, {"Accept": "application/json"}, None, timeout)
+                    return _FakeResp(st, body)
+
+                orig_smoke = race_mod._smoke_check_staged_bundle
+
+                # 1. During initial `--bootstrap-from-server`, user saves a local SKILL.md right inside `_smoke_check_staged_bundle`:
+                def _edit_during_bootstrap_smoke(stage_dir: Path) -> None:
+                    orig_smoke(stage_dir)
+                    (site_dir / "SKILL.md").write_text("# Edited during bootstrap smoke\n", encoding="utf-8")
+
+                buf_b_edit = io.StringIO()
+                with (
+                    patch.object(race_mod, "urlopen", side_effect=_fake_urlopen),
+                    patch.object(race_mod, "_smoke_check_staged_bundle", side_effect=_edit_during_bootstrap_smoke),
+                    patch("sys.stdout", buf_b_edit),
+                ):
+                    race_mod.main(["--bootstrap-from-server", "--force", "--server", "http://127.0.0.1:8765"])
+                self.assertEqual(json.loads(buf_b_edit.getvalue())["status"], "skipped")
+                self.assertEqual(
+                    (site_dir / "SKILL.md").read_text(encoding="utf-8"),
+                    "# Edited during bootstrap smoke\n",
+                )
+                (site_dir / "SKILL.md").unlink()
+
+                # Clean bootstrap V1:
+                buf_v1 = io.StringIO()
+                with patch.object(race_mod, "urlopen", side_effect=_fake_urlopen), patch("sys.stdout", buf_v1):
+                    race_mod.main(["--bootstrap-from-server", "--force", "--server", "http://127.0.0.1:8765"])
+                self.assertEqual(json.loads(buf_v1.getvalue())["status"], "updated")
+                v1_md = (site_dir / "SKILL.md").read_text(encoding="utf-8")
+                v1_man = json.loads((site_dir / ".xreview-skill-manifest.json").read_text(encoding="utf-8"))
+
+                # Prepare V2 on server:
+                v2_md = v1_md + "\n<!-- v2-race -->\n"
+                (srv_skill_root / "SKILL.md").write_text(v2_md, encoding="utf-8")
+                harness.app = type(harness.app)(harness.store, version="2" * 40, skill_root=srv_skill_root)
+
+                # 2. During normal update `_smoke_check_staged_bundle`, user edits SKILL.md -> preserved, not overwritten!
+                def _edit_during_update_smoke(stage_dir: Path) -> None:
+                    orig_smoke(stage_dir)
+                    (site_dir / "SKILL.md").write_text(v1_md + "\n# User edit mid-smoke\n", encoding="utf-8")
+
+                buf_u_edit = io.StringIO()
+                with (
+                    patch.object(race_mod, "urlopen", side_effect=_fake_urlopen),
+                    patch.object(race_mod, "_smoke_check_staged_bundle", side_effect=_edit_during_update_smoke),
+                    patch("sys.stdout", buf_u_edit),
+                ):
+                    race_mod.main(["--force", "--server", "http://127.0.0.1:8765"])
+                self.assertEqual(json.loads(buf_u_edit.getvalue())["status"], "skipped")
+                self.assertIn("# User edit mid-smoke", (site_dir / "SKILL.md").read_text(encoding="utf-8"))
+
+                # Restore V1 SKILL.md and test `--disable` mid-smoke-check:
+                (site_dir / "SKILL.md").write_text(v1_md, encoding="utf-8")
+
+                def _disable_during_smoke(stage_dir: Path) -> None:
+                    orig_smoke(stage_dir)
+                    (site_dir / ".xreview-skill-config.json").write_text('{"auto_update": false}\n', encoding="utf-8")
+
+                buf_u_dis = io.StringIO()
+                with (
+                    patch.object(race_mod, "urlopen", side_effect=_fake_urlopen),
+                    patch.object(race_mod, "_smoke_check_staged_bundle", side_effect=_disable_during_smoke),
+                    patch("sys.stdout", buf_u_dis),
+                ):
+                    race_mod.main(["--force", "--server", "http://127.0.0.1:8765"])
+                self.assertEqual(json.loads(buf_u_dis.getvalue())["status"], "disabled")
+                self.assertEqual((site_dir / "SKILL.md").read_text(encoding="utf-8"), v1_md)
+                (site_dir / ".xreview-skill-config.json").write_text('{"auto_update": true}\n', encoding="utf-8")
+
+                # 3. Leftover truncated temp journal (`.xreview-update-journal.json.tmp.99999`) + two leftover
+                #    `.xreview-stage.*` dirs + two consecutive interrupted swaps preserve `old == v1_man["skill_hash"]`
+                #    and clean up all stale `.xreview-stage.*` dirs!
+                (site_dir / "..xreview-update-journal.json.tmp.99999").write_text("", encoding="utf-8")
+                (site_dir / ".xreview-stage.11111").mkdir()
+                (site_dir / ".xreview-stage.22222").mkdir()
+                v2_bundle = harness.client().get_skill_bundle(include_files=True)
+                (site_dir / ".xreview-update-journal.json").write_text(
+                    json.dumps(
+                        {
+                            "old_manifest": v1_man,
+                            "target_manifest": {
+                                "skill_hash": v2_bundle["skill_hash"],
+                                "files": v2_bundle["files"],
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                (site_dir / "SKILL.md").write_text(v2_md, encoding="utf-8")
+
+                # First recovery attempt ALSO edits SKILL.md mid-smoke -> aborts recovery preserving user's edit!
+                def _edit_during_recovery_smoke(stage_dir: Path) -> None:
+                    orig_smoke(stage_dir)
+                    (site_dir / "SKILL.md").write_text("# Edited mid-recovery\n", encoding="utf-8")
+
+                buf_rec_edit = io.StringIO()
+                with (
+                    patch.object(race_mod, "urlopen", side_effect=_fake_urlopen),
+                    patch.object(race_mod, "_smoke_check_staged_bundle", side_effect=_edit_during_recovery_smoke),
+                    patch("sys.stdout", buf_rec_edit),
+                ):
+                    race_mod.main(["--force", "--server", "http://127.0.0.1:8765"])
+                self.assertEqual(json.loads(buf_rec_edit.getvalue())["status"], "skipped")
+                self.assertEqual((site_dir / "SKILL.md").read_text(encoding="utf-8"), "# Edited mid-recovery\n")
+
+                # Restore V2 SKILL.md (simulating interrupted state), simulate a second interrupted recovery rewriting journal,
+                # then let recovery complete -> `old` is STILL `v1_man["skill_hash"]` and zero `.xreview-stage.*` dirs remain!
+                (site_dir / "SKILL.md").write_text(v2_md, encoding="utf-8")
+                real_json_dumps = race_mod.json.dumps
+                crash_on_manifest = [True]
+
+                def _crash_before_final_manifest(obj: Any, **kw: Any) -> str:
+                    if crash_on_manifest[0] and isinstance(obj, dict) and "server" in obj and "skill_hash" in obj:
+                        crash_on_manifest[0] = False
+                        raise SystemExit("simulated SIGKILL after journal rewrite during recovery #1")
+                    return real_json_dumps(obj, **kw)
+
+                with (
+                    patch.object(race_mod, "urlopen", side_effect=_fake_urlopen),
+                    patch.object(race_mod.json, "dumps", side_effect=_crash_before_final_manifest),
+                ):
+                    with self.assertRaises(SystemExit):
+                        race_mod.main(["--force", "--server", "http://127.0.0.1:8765"])
+                # Even if rollback didn't run (or simulating SIGKILL leaving rewritten journal on disk), verify rewritten journal:
+                (site_dir / ".xreview-update-journal.json").write_text(
+                    json.dumps(
+                        {
+                            "old_manifest": {"skill_hash": v1_man["skill_hash"], "files": v1_man["files"]},
+                            "target_manifest": {"skill_hash": v2_bundle["skill_hash"], "files": v2_bundle["files"]},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                (site_dir / "SKILL.md").write_text(v2_md, encoding="utf-8")
+                # Now interrupt inside file swap (after `tmp_journal.replace(journal_path)`) without rollback:
+                orig_unlink = Path.unlink
+                crash_once = [True]
+
+                def _sigkill_after_first_swap(self_p: Path, *a: Any, **k: Any) -> None:
+                    if crash_once[0] and self_p.name == ".xreview-update-journal.json":
+                        crash_once[0] = False
+                        # Leave journal on disk as if SIGKILL struck right before journal.unlink() and before manifest replace!
+                        (site_dir / ".xreview-skill-manifest.json").write_text(json.dumps(v1_man), encoding="utf-8")
+                        return
+                    orig_unlink(self_p, *a, **k)
+
+                buf_mid = io.StringIO()
+                with (
+                    patch.object(race_mod, "urlopen", side_effect=_fake_urlopen),
+                    patch.object(Path, "unlink", _sigkill_after_first_swap),
+                    patch("sys.stdout", buf_mid),
+                ):
+                    race_mod.main(["--force", "--server", "http://127.0.0.1:8765"])
+                rewritten_j = json.loads((site_dir / ".xreview-update-journal.json").read_text(encoding="utf-8"))
+                self.assertEqual(rewritten_j["old_manifest"]["skill_hash"], v1_man["skill_hash"])
+
+                buf_rec_done = io.StringIO()
+                with patch.object(race_mod, "urlopen", side_effect=_fake_urlopen), patch("sys.stdout", buf_rec_done):
+                    race_mod.main(["--force", "--server", "http://127.0.0.1:8765"])
+                rec_done = json.loads(buf_rec_done.getvalue())
+                self.assertEqual(rec_done["status"], "updated")
+                self.assertEqual(rec_done["old"], v1_man["skill_hash"])
+                self.assertEqual(list(site_dir.glob(".xreview-stage.*")), [])
+                self.assertEqual(list(site_dir.glob("..xreview-update-journal.json.tmp.*")), [])
             finally:
                 harness.close()
 

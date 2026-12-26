@@ -305,9 +305,40 @@ def _is_site_internal_rel_path(rel_path: str) -> bool:
         return False
     if parts[0].startswith(SITE_STAGE_PREFIX):
         return True
-    if parts[-1].startswith(SITE_PROBE_PREFIX) or parts[-1].startswith(f".{SITE_MANIFEST_NAME}.tmp."):
+    leaf = parts[-1]
+    if (
+        leaf.startswith(SITE_PROBE_PREFIX)
+        or leaf.startswith(f".{SITE_MANIFEST_NAME}.tmp.")
+        or leaf.startswith(f".{SITE_JOURNAL_NAME}.tmp.")
+        or (leaf.startswith(".") and ".rb." in leaf)
+    ):
         return True
     return False
+
+
+def _cleanup_stale_site_temp_entries() -> None:
+    """Under exclusive `update_lock('site')`, remove temp dirs/files left by an interrupted updater PID."""
+    for child in list(ROOT.iterdir()):
+        cname = child.name
+        if child.is_dir() and cname.startswith(SITE_STAGE_PREFIX):
+            shutil.rmtree(child, ignore_errors=True)
+        elif child.is_file() and (
+            cname.startswith(SITE_PROBE_PREFIX)
+            or cname.startswith(f".{SITE_MANIFEST_NAME}.tmp.")
+            or cname.startswith(f".{SITE_JOURNAL_NAME}.tmp.")
+        ):
+            try:
+                child.unlink()
+            except OSError:
+                pass
+    for sub_probe in list(ROOT.rglob("*")):
+        if sub_probe.is_file():
+            sname = sub_probe.name
+            if sname.startswith(SITE_PROBE_PREFIX) or (sname.startswith(".") and ".rb." in sname):
+                try:
+                    sub_probe.unlink()
+                except OSError:
+                    pass
 
 
 def _list_non_ignored_site_files() -> list[str]:
@@ -357,6 +388,7 @@ def _verify_clean_site_directory(bootstrap: bool) -> dict[str, Any] | None:
         return {
             "skill_hash": "__interrupted_journal_recovery__",
             "pre_recovery_hash": str((old_man or {}).get("skill_hash") or "") if isinstance(old_man, dict) else "",
+            "journal_old_files": old_files,
             "files": {rel: {"sha256": hashlib.sha256((ROOT / rel).read_bytes()).hexdigest()} for rel in actual_files},
         }
 
@@ -473,10 +505,15 @@ def update_from_site(
         return
 
     with update_lock("site"):
+        _cleanup_stale_site_temp_entries()
         if not enabled("site"):
             emit("disabled", "automatic updates have been disabled")
             return
         manifest = _verify_clean_site_directory(bootstrap=bootstrap)
+        initial_disk_shas = {
+            rel: hashlib.sha256((ROOT / rel).read_bytes()).hexdigest()
+            for rel in _list_non_ignored_site_files()
+        }
         raw_local_hash = str(manifest.get("skill_hash") or "") if isinstance(manifest, dict) else ""
         is_recovery = raw_local_hash == "__interrupted_journal_recovery__"
         local_hash = "" if is_recovery else raw_local_hash
@@ -587,38 +624,65 @@ def update_from_site(
                 },
             }
 
-            # 3. Backup existing bytes + manifest in memory and write crash-recovery journal before swapping.
+            # 3. Re-verify auto-update enablement and clean working files AFTER staging/smoke-check and
+            #    IMMEDIATELY before swapping, then write crash-recovery journal atomically via temp+replace.
+            if not enabled("site"):
+                emit("disabled", "automatic updates were disabled during the check")
+                return
+            manifest_pre_swap = _verify_clean_site_directory(bootstrap=bootstrap)
+            if (
+                (manifest_pre_swap or {}).get("skill_hash") != (manifest or {}).get("skill_hash")
+                or (manifest_pre_swap or {}).get("files") != (manifest or {}).get("files")
+            ):
+                raise ValueError("local changes or extra files preserved; update skipped")
+            actual_pre_swap = _list_non_ignored_site_files()
+            if set(actual_pre_swap) != set(initial_disk_shas.keys()):
+                raise ValueError("local changes or extra files preserved; update skipped")
+            if manifest_pre_swap is None:
+                _verify_bootstrap_existing_files_match_server(actual_pre_swap, verified_raw)
+
             manifest_path = ROOT / SITE_MANIFEST_NAME
             prev_manifest_bytes = manifest_path.read_bytes() if manifest_path.is_file() else None
             backup_files: dict[str, tuple[bytes, int]] = {}
-            for exist_rel in actual_before:
+            for exist_rel in actual_pre_swap:
                 exist_p = ROOT / exist_rel
-                if exist_p.is_file():
-                    st_mode = exist_p.stat().st_mode & 0o777
-                    backup_files[exist_rel] = (exist_p.read_bytes(), st_mode)
+                if not exist_p.is_file():
+                    raise ValueError("local changes or extra files preserved; update skipped")
+                st_mode = exist_p.stat().st_mode & 0o777
+                exist_raw = exist_p.read_bytes()
+                if hashlib.sha256(exist_raw).hexdigest() != initial_disk_shas.get(exist_rel):
+                    raise ValueError("local changes or extra files preserved; update skipped")
+                backup_files[exist_rel] = (exist_raw, st_mode)
 
-            effective_old_manifest = (
-                manifest
-                if isinstance(manifest, dict)
-                else {
-                    "skill_hash": "",
-                    "files": {
-                        rel: {
-                            "sha256": hashlib.sha256(raw_b).hexdigest(),
-                            "size": len(raw_b),
-                        }
-                        for rel, (raw_b, _) in sorted(backup_files.items())
+            effective_old_files: dict[str, Any] = {}
+            if isinstance(manifest, dict):
+                prior_old = manifest.get("journal_old_files")
+                if isinstance(prior_old, dict):
+                    effective_old_files.update(prior_old)
+                elif isinstance(manifest.get("files"), dict):
+                    effective_old_files.update(manifest["files"])
+            for rel, (raw_b, _) in sorted(backup_files.items()):
+                effective_old_files.setdefault(
+                    rel,
+                    {
+                        "sha256": hashlib.sha256(raw_b).hexdigest(),
+                        "size": len(raw_b),
                     },
-                }
-            )
+                )
+            effective_old_manifest = {
+                "skill_hash": reported_old_hash,
+                "files": effective_old_files,
+            }
             journal_payload = {
                 "old_manifest": effective_old_manifest,
                 "target_manifest": new_manifest,
             }
-            journal_path.write_text(
+            tmp_journal = ROOT / f".{SITE_JOURNAL_NAME}.tmp.{os.getpid()}"
+            tmp_journal.write_text(
                 json.dumps(journal_payload, ensure_ascii=False) + "\n",
                 encoding="utf-8",
             )
+            tmp_journal.replace(journal_path)
 
             try:
                 for rel_path, (target_path, _, _) in verified_raw.items():

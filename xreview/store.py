@@ -2336,7 +2336,7 @@ class ReviewStore:
                         if prior_room["create_payload_hash"] not in accepted_create_hashes:
                             raise ConflictError(
                                 "idempotency_key_mismatch",
-                                "request_id was already used with different room creation parameters",
+                                f"request_id was already used with different room creation parameters (existing room_id={prior_room['room_id']})",
                             )
                         view = self._build_room_view(conn, prior_room, include_turns=True)
                         conn.execute("COMMIT")
@@ -2857,12 +2857,14 @@ class ReviewStore:
             if parsed_artifacts_edit is not None:
                 map_hash_obj["artifacts"] = parsed_artifacts_edit
             hash_input["map_edit"] = map_hash_obj
+        legacy_no_ver_p_hash: str | None = None
         if cleaned_verified_keys is not None:
             hash_input["verified_edit"] = {
                 "expected_state_version": exp_state_ver,
                 "verified_artifact_keys": cleaned_verified_keys,
             }
         elif exp_state_ver is not None and not has_map_edit:
+            legacy_no_ver_p_hash = _payload_digest(hash_input)
             hash_input["expected_state_version"] = exp_state_ver
         p_hash = _payload_digest(hash_input)
 
@@ -2902,10 +2904,16 @@ class ReviewStore:
                 ).fetchone()
                 if existing_turn is not None:
                     prior_expected_seq = int(existing_turn["seq"]) - 1
-                    if existing_turn["payload_hash"] != p_hash or prior_expected_seq != int(raw_expected_seq):
+                    accepted_turn_hashes = {p_hash}
+                    if legacy_no_ver_p_hash is not None:
+                        accepted_turn_hashes.add(legacy_no_ver_p_hash)
+                    if existing_turn["payload_hash"] not in accepted_turn_hashes or prior_expected_seq != int(raw_expected_seq):
                         raise ConflictError(
                             "idempotency_key_mismatch",
-                            "request_id was already used with a different turn payload or turn sequence",
+                            (
+                                "request_id was already used with a different turn payload or turn sequence "
+                                f"(existing room_id={room_id}, turn_seq={existing_turn['seq']})"
+                            ),
                         )
                     view = self._build_room_view(conn, room_row, include_turns=True)
                     turn_dict = self._turn_row_to_dict(existing_turn, include_details=True)
@@ -3781,7 +3789,10 @@ class ReviewStore:
                     if stored_hash not in accepted_hashes:
                         raise ConflictError(
                             "idempotency_key_mismatch",
-                            "request_id was already used with a different operator message",
+                            (
+                                "request_id was already used with a different operator message "
+                                f"(existing room_id={room_id}, message_id={existing['message_id']})"
+                            ),
                         )
                     view = self._build_room_view(conn, room_row, include_turns=True)
                     msg_dict = self._operator_msg_row_to_dict(existing)
@@ -4106,9 +4117,14 @@ class ReviewStore:
                     ).fetchone()
                     if prior_proj is not None:
                         if prior_proj["create_payload_hash"] != create_hash:
+                            ex_ar = prior_proj["active_room_id"]
+                            ar_note = f", active_room_id={ex_ar}" if ex_ar else ""
                             raise ConflictError(
                                 "idempotency_key_mismatch",
-                                "request_id was already used with different project creation parameters",
+                                (
+                                    "request_id was already used with different project creation parameters "
+                                    f"(existing project_id={prior_proj['project_id']}{ar_note})"
+                                ),
                             )
                         pview = self._build_project_view(conn, prior_proj, include_details=True)
                         conn.execute("COMMIT")
@@ -4687,7 +4703,10 @@ class ReviewStore:
                     if prior_room["project_id"] != project_id or prior_room["create_payload_hash"] != req_hash:
                         raise ConflictError(
                             "idempotency_key_mismatch",
-                            "request_id was already used with different project review parameters",
+                            (
+                                "request_id was already used with different project review parameters "
+                                f"(existing project_id={prior_room['project_id']}, room_id={prior_room['room_id']})"
+                            ),
                         )
                     pview_rep = self._build_project_view(conn, p_row, include_details=True)
                     rview_rep = self._build_room_view(conn, prior_room, include_turns=True)
@@ -5265,7 +5284,10 @@ class ReviewStore:
                     if p_row["complete_payload_hash"] != comp_hash:
                         raise ConflictError(
                             "idempotency_key_mismatch",
-                            "request_id was already used with different project completion parameters",
+                            (
+                                "request_id was already used with different project completion parameters "
+                                f"(existing project_id={project_id})"
+                            ),
                         )
                     pview_rep = self._build_project_view(conn, p_row, include_details=True)
                     conn.execute("COMMIT")
@@ -5584,7 +5606,10 @@ class ReviewStore:
                     if existing["payload_hash"] != p_hash:
                         raise ConflictError(
                             "idempotency_key_mismatch",
-                            "request_id was already used with a different operator message",
+                            (
+                                "request_id was already used with a different operator message "
+                                f"(existing project_id={project_id}, message_id={existing['message_id']})"
+                            ),
                         )
                     pview_rep = self._build_project_view(conn, p_row, include_details=True)
                     msg_rep = self._operator_msg_row_to_dict(existing)

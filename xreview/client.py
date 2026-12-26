@@ -577,6 +577,7 @@ class ReviewClient:
         self.last_server_skill_hash: str | None = None
         self.last_server_capabilities: set[str] = set()
         self._saw_response_headers: bool = False
+        self._verified_project_by_room_id: dict[str, dict[str, Any]] = {}
         self._transport = transport or urllib_transport(
             self.base_url,
             on_response_headers=self._capture_response_headers,
@@ -607,6 +608,9 @@ class ReviewClient:
         else:
             self.last_server_capabilities = set()
 
+    def pop_verified_project_for_room(self, room_id: str) -> dict[str, Any] | None:
+        return self._verified_project_by_room_id.pop(room_id, None)
+
     def ensure_server_supports_features(
         self,
         required_features: set[str],
@@ -616,11 +620,15 @@ class ReviewClient:
         if not required_features:
             return False
         if not self._saw_response_headers:
-            self.health(timeout=timeout)
+            try:
+                self.health(timeout=timeout)
+            except RemoteAPIError as exc:
+                exc.before_mutation = True  # type: ignore[attr-defined]
+                raise
         if self._saw_response_headers:
             missing = sorted(required_features - self.last_server_capabilities)
             if missing:
-                raise RemoteAPIError(
+                err = RemoteAPIError(
                     501,
                     "feature_not_supported",
                     (
@@ -628,6 +636,8 @@ class ReviewClient:
                         "upgrade/deploy the Cross-Review server before using these fields"
                     ),
                 )
+                err.before_mutation = True  # type: ignore[attr-defined]
+                raise err
             return True
         return False
 
@@ -1464,7 +1474,10 @@ class ReviewClient:
             stop_on_opponent_timeout=stop_on_opponent_timeout,
             ignore_timeout_msg_id=ignore_timeout_msg_id,
         )
-        return outcome.get("room") or verified_room
+        ready_room = outcome.get("room") if isinstance(outcome.get("room"), dict) else verified_room
+        if isinstance(outcome.get("project"), dict):
+            self._verified_project_by_room_id[str(ready_room["room_id"])] = outcome["project"]
+        return ready_room
 
     def listen_for_ball(
         self,

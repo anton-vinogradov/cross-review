@@ -300,6 +300,7 @@ START_PAYLOAD_KEYS = frozenset(
         "details",
         "details_file",
         "request_id",
+        "fresh_request",
         "claim",
         "listen",
         "timeout",
@@ -384,6 +385,7 @@ SEND_PAYLOAD_KEYS = frozenset(
         "details",
         "details_file",
         "request_id",
+        "fresh_request",
         "claim",
         "listen",
         "timeout",
@@ -416,6 +418,7 @@ MESSAGE_PAYLOAD_KEYS = frozenset(
         "to",
         "target_role",
         "request_id",
+        "fresh_request",
     }
 )
 PAUSE_PAYLOAD_KEYS = frozenset({"server", "token_file", "project", "room", "reason"})
@@ -751,6 +754,7 @@ def acquire_durable_request_id(
     server_url: str = "",
     room_id: str | None = None,
     canonical_role: str | None = None,
+    fresh_request: bool = False,
 ) -> tuple[str, Path | None, bool]:
     """Persist content-addressed request_id BEFORE network I/O, preserving 2f650c5/f83eb51 upgrades."""
     state_dir = _resolve_state_dir(config_dir)
@@ -795,6 +799,12 @@ def acquire_durable_request_id(
         if ex_2f6.get("intent_digest") == d_2f6 and isinstance(ex_2f6.get("request_id"), str):
             candidate_records.append(("2f650c5", p_2f6, ex_2f6["request_id"]))
 
+    if fresh_request:
+        for _, cand_path, _ in candidate_records:
+            clear_durable_request_id(cand_path)
+        clear_durable_request_id(journal_path)
+        candidate_records.clear()
+
     if explicit_request_id:
         for _, cand_path, cand_req_id in candidate_records:
             if cand_req_id == explicit_request_id:
@@ -831,11 +841,42 @@ def acquire_durable_request_id(
 
 
 def _should_clear_journal_on_remote_error(exc: RemoteAPIError, reused_existing: bool) -> bool:
+    if bool(getattr(exc, "after_mutation", False)):
+        return False
+    if exc.code == "idempotency_key_mismatch":
+        return False
+    if reused_existing:
+        if bool(getattr(exc, "before_mutation", False)):
+            return False
+        if exc.status in (408, 429, 501) or exc.status >= 500:
+            return False
+    if exc.status == 408 and not bool(getattr(exc, "before_mutation", False)):
+        return False
     if 400 <= exc.status < 500:
         return True
-    if exc.status == 501 and not reused_existing and not bool(getattr(exc, "after_mutation", False)):
+    if exc.status == 501 and not reused_existing:
         return True
     return False
+
+
+def _handle_journal_on_remote_error(
+    exc: RemoteAPIError,
+    journal_path: Path | None,
+    reused_existing: bool,
+    server_url: str,
+) -> None:
+    if _should_clear_journal_on_remote_error(exc, reused_existing):
+        clear_durable_request_id(journal_path)
+        return
+    if journal_path is not None and exc.code == "idempotency_key_mismatch":
+        hint = (
+            f"; kept pending request_id journal at {journal_path} to prevent duplicates — "
+            f"inspect the existing object via 'status {server_url}' (or its /p/<id> or /r/<id> URL above), "
+            "or pass --fresh-request ('\"fresh_request\": true') to start a new operation"
+        )
+        if hint not in str(exc):
+            new_err = RemoteAPIError(exc.status, exc.code, f"{exc.message}{hint}")
+            raise new_err from exc
 
 
 def clear_durable_request_id(journal_path: Path | None) -> None:
@@ -1428,6 +1469,12 @@ def cmd_start(args: argparse.Namespace) -> int:
     if action is not None and action not in ("review", "ask_operator", "done"):
         raise ValueError(f"invalid start action: {action!r}")
     explicit_req_id = _pick_opt_str(args.request_id, payload, ("request_id",))
+    fresh_request = _pick_bool(
+        getattr(args, "fresh_request", None),
+        payload,
+        "fresh_request",
+        default=False,
+    )
     claim = _pick_bool(args.claim, payload, "claim", default=True)
     listen = _pick_bool(args.listen, payload, "listen", default=False)
     timeout = _pick_opt_float(args.timeout, payload, "timeout")
@@ -1494,6 +1541,7 @@ def cmd_start(args: argparse.Namespace) -> int:
             server_url=server_url,
             room_id=existing_pid,
             canonical_role="developer",
+            fresh_request=fresh_request,
         )
         try:
             rev_res = client.start_project_review(
@@ -1518,8 +1566,7 @@ def cmd_start(args: argparse.Namespace) -> int:
                 request_id=req_id,
             )
         except RemoteAPIError as exc:
-            if _should_clear_journal_on_remote_error(exc, reused_rev_j):
-                clear_durable_request_id(journal_path)
+            _handle_journal_on_remote_error(exc, journal_path, reused_rev_j, server_url)
             raise
 
         proj = rev_res["project"]
@@ -1643,6 +1690,7 @@ def cmd_start(args: argparse.Namespace) -> int:
             server_url=server_url,
             room_id=project_id_opt,
             canonical_role="developer",
+            fresh_request=fresh_request,
         )
         if initial_turn_proj is not None:
             initial_turn_proj["request_id"] = req_id
@@ -1668,8 +1716,7 @@ def cmd_start(args: argparse.Namespace) -> int:
                 request_id=req_id,
             )
         except RemoteAPIError as exc:
-            if _should_clear_journal_on_remote_error(exc, reused_proj_j):
-                clear_durable_request_id(journal_path)
+            _handle_journal_on_remote_error(exc, journal_path, reused_proj_j, server_url)
             raise
 
         project_url = f"{server_url}/p/{proj['project_id']}"
@@ -1825,7 +1872,7 @@ def cmd_start(args: argparse.Namespace) -> int:
             dict(base_start_intent),
         )
 
-    req_id, journal_path, _ = acquire_durable_request_id(
+    req_id, journal_path, reused_room_j = acquire_durable_request_id(
         intent=intent,
         explicit_request_id=explicit_req_id,
         prefix="start",
@@ -1837,19 +1884,24 @@ def cmd_start(args: argparse.Namespace) -> int:
         server_url=server_url,
         room_id=room_id,
         canonical_role="developer",
+        fresh_request=fresh_request,
     )
     if initial_turn is not None:
         initial_turn["request_id"] = req_id
 
-    room = client.create_room(
-        title=title,
-        developer_client=eff_client,
-        reviewer_client=reviewer_name,
-        room_id=room_id,
-        subtask=subtask,
-        initial_turn=initial_turn,
-        request_id=req_id,
-    )
+    try:
+        room = client.create_room(
+            title=title,
+            developer_client=eff_client,
+            reviewer_client=reviewer_name,
+            room_id=room_id,
+            subtask=subtask,
+            initial_turn=initial_turn,
+            request_id=req_id,
+        )
+    except RemoteAPIError as exc:
+        _handle_journal_on_remote_error(exc, journal_path, reused_room_j, server_url)
+        raise
 
     room_url = f"{server_url}/r/{room['room_id']}"
     out_room_created: dict[str, Any] = {
@@ -2173,7 +2225,9 @@ def cmd_join(args: argparse.Namespace) -> int:
         "room": _compact_primary_room(ready_room),
     }
     if ready_room.get("project_id"):
-        proj_jr = client.get_project(str(ready_room["project_id"]))
+        proj_jr = client.pop_verified_project_for_room(
+            str(ready_room["room_id"])
+        ) or client.get_project(str(ready_room["project_id"]))
         out_jr_ready.update(_project_view_fields(server_url, proj_jr, ready_room))
     _attach_skill_update_if_any(out_jr_ready, client, server_url)
     print(
@@ -2471,6 +2525,12 @@ def cmd_send(args: argparse.Namespace) -> int:
 
     client_name = _pick_opt_str(args.client, payload, ("client",))
     explicit_req_id = _pick_opt_str(args.request_id, payload, ("request_id",))
+    fresh_request = _pick_bool(
+        getattr(args, "fresh_request", None),
+        payload,
+        "fresh_request",
+        default=False,
+    )
     claim = _pick_bool(args.claim, payload, "claim", default=True)
     listen = _pick_bool(args.listen, payload, "listen", default=False)
     timeout = _pick_opt_float(args.timeout, payload, "timeout")
@@ -2541,6 +2601,7 @@ def cmd_send(args: argparse.Namespace) -> int:
             server_url=server_url,
             room_id=project_id,
             canonical_role=canonical_role,
+            fresh_request=fresh_request,
         )
         try:
             comp_res = client.complete_project(
@@ -2556,8 +2617,7 @@ def cmd_send(args: argparse.Namespace) -> int:
                 request_id=req_id,
             )
         except RemoteAPIError as exc:
-            if _should_clear_journal_on_remote_error(exc, reused_comp_j):
-                clear_durable_request_id(journal_path)
+            _handle_journal_on_remote_error(exc, journal_path, reused_comp_j, server_url)
             raise
 
         proj_c = comp_res["project"]
@@ -2684,6 +2744,7 @@ def cmd_send(args: argparse.Namespace) -> int:
         server_url=server_url,
         room_id=room_id,
         canonical_role=canonical_role,
+        fresh_request=fresh_request,
     )
 
     try:
@@ -2737,8 +2798,7 @@ def cmd_send(args: argparse.Namespace) -> int:
                 request_id=req_id,
             )
     except RemoteAPIError as exc:
-        if _should_clear_journal_on_remote_error(exc, reused_send_j):
-            clear_durable_request_id(journal_path)
+        _handle_journal_on_remote_error(exc, journal_path, reused_send_j, server_url)
         raise
 
     room = res["room"]
@@ -3075,7 +3135,9 @@ def cmd_listen(args: argparse.Namespace) -> int:
         "room": _compact_primary_room(ready_room),
     }
     if ready_room.get("project_id"):
-        proj_l = client.get_project(str(ready_room["project_id"]))
+        proj_l = client.pop_verified_project_for_room(
+            str(ready_room["room_id"])
+        ) or client.get_project(str(ready_room["project_id"]))
         out_ready.update(_project_view_fields(server_url, proj_l, ready_room))
     _attach_skill_update_if_any(out_ready, client, server_url)
     print(json.dumps(out_ready, ensure_ascii=False, indent=2), flush=True)
@@ -3192,6 +3254,12 @@ def cmd_message(args: argparse.Namespace) -> int:
     author_name = _pick_opt_str(args.author, payload, ("author", "author_name"), default="Оператор") or "Оператор"
     target_role = _pick_opt_str(args.to, payload, ("to", "target_role"))
     explicit_req_id = _pick_opt_str(args.request_id, payload, ("request_id",))
+    fresh_request = _pick_bool(
+        getattr(args, "fresh_request", None),
+        payload,
+        "fresh_request",
+        default=False,
+    )
 
     server_url, target_kind, target_id = parse_any_target(
         raw_target, explicit_server, cfg_dir, default_kind=def_kind
@@ -3210,13 +3278,14 @@ def cmd_message(args: argparse.Namespace) -> int:
         }
         if target_role:
             proj_msg_intent["target_role"] = target_role
-        req_id, journal_path, _ = acquire_durable_request_id(
+        req_id, journal_path, reused_pmsg_j = acquire_durable_request_id(
             intent=proj_msg_intent,
             explicit_request_id=explicit_req_id,
             prefix="op",
             config_dir=cfg_dir,
             server_url=server_url,
             room_id=project_id,
+            fresh_request=fresh_request,
         )
         try:
             res_pm = client.send_project_operator_message(
@@ -3227,8 +3296,7 @@ def cmd_message(args: argparse.Namespace) -> int:
                 request_id=req_id,
             )
         except RemoteAPIError as exc:
-            if 400 <= exc.status < 500:
-                clear_durable_request_id(journal_path)
+            _handle_journal_on_remote_error(exc, journal_path, reused_pmsg_j, server_url)
             raise
 
         out_pm: dict[str, Any] = {
@@ -3266,7 +3334,7 @@ def cmd_message(args: argparse.Namespace) -> int:
             dict(base_msg_intent),
         )
 
-    req_id, journal_path, _ = acquire_durable_request_id(
+    req_id, journal_path, reused_rmsg_j = acquire_durable_request_id(
         intent=intent,
         explicit_request_id=explicit_req_id,
         prefix="op",
@@ -3275,6 +3343,7 @@ def cmd_message(args: argparse.Namespace) -> int:
         legacy_2f6_slot_and_intent=legacy_2f6_msg,
         server_url=server_url,
         room_id=room_id,
+        fresh_request=fresh_request,
     )
     try:
         res = client.send_operator_message(
@@ -3285,8 +3354,7 @@ def cmd_message(args: argparse.Namespace) -> int:
             request_id=req_id,
         )
     except RemoteAPIError as exc:
-        if 400 <= exc.status < 500:
-            clear_durable_request_id(journal_path)
+        _handle_journal_on_remote_error(exc, journal_path, reused_rmsg_j, server_url)
         raise
 
     out_rm: dict[str, Any] = {
@@ -3451,6 +3519,12 @@ def main(argv: list[str] | None = None) -> int:
     p_start.add_argument("--details-file", default=None, help="Read technical message from file")
     p_start.add_argument("--stdin", dest="read_stdin", action="store_true", default=None)
     p_start.add_argument("--request-id", default=None)
+    p_start.add_argument(
+        "--fresh-request",
+        action="store_true",
+        default=None,
+        help="Discard any saved pending request_id journal for this command and generate a fresh request_id",
+    )
     p_start.add_argument("--no-claim", dest="claim", action="store_false", default=None)
     p_start.add_argument("--listen", action="store_true", default=None, help="Listen on SSE stream after sending first step")
     p_start.add_argument("--timeout", type=float, default=None)
@@ -3536,6 +3610,12 @@ def main(argv: list[str] | None = None) -> int:
     p_send.add_argument("--details-file", default=None, help="Read technical details from file")
     p_send.add_argument("--stdin", dest="read_stdin", action="store_true", default=None)
     p_send.add_argument("--request-id", default=None)
+    p_send.add_argument(
+        "--fresh-request",
+        action="store_true",
+        default=None,
+        help="Discard any saved pending request_id journal for this command and generate a fresh request_id",
+    )
     p_send.add_argument("--no-claim", dest="claim", action="store_false", default=None)
     p_send.add_argument("--listen", action="store_true", default=None, help="Listen via SSE push for the partner's reply")
     p_send.add_argument("--timeout", type=float, default=None)
@@ -3570,6 +3650,12 @@ def main(argv: list[str] | None = None) -> int:
     p_msg.add_argument("--author", default=None, help="Operator display name")
     p_msg.add_argument("--to", choices=["both", "author", "reviewer"], default=None, help="Optional recipient role")
     p_msg.add_argument("--request-id", default=None)
+    p_msg.add_argument(
+        "--fresh-request",
+        action="store_true",
+        default=None,
+        help="Discard any saved pending request_id journal for this command and generate a fresh request_id",
+    )
 
     p_pause = sub.add_parser("pause", parents=[common])
     p_pause.add_argument("project_arg", nargs="?", default=None, help="Project URL (/p/<id>)")
