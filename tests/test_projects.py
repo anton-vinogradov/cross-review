@@ -5783,6 +5783,155 @@ vm.runInNewContext(uiCode, {
 """
         )
 
+    def test_ui_overview_done_filter_shows_only_completed_projects_and_standalone_sessions(
+        self,
+    ) -> None:
+        """Start-page 'Только завершённые' filter shows only completed projects and closed standalone sessions."""
+        self._run_dashboard_node_harness(
+            r"""
+const { doc, byId } = makeDom();
+let activeES = null;
+function FakeES() { this.listeners = {}; activeES = this; }
+FakeES.prototype.addEventListener = function(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); };
+FakeES.prototype.close = function() {};
+FakeES.prototype.emit = function(ev, obj) { (this.listeners[ev] || []).forEach(fn => fn({ data: JSON.stringify(obj) })); };
+
+const win = {
+  location: { pathname: "/", origin: "http://example.test:8765" },
+  history: { pushState(_s, _t, u) { win.location.pathname = u; } },
+  addEventListener() {}
+};
+
+async function fetchMock(url) {
+  if (url === "/api/auth") return { ok: true, status: 200, async json() { return { require_read_auth: false, authenticated: true }; } };
+  throw new Error("unexpected fetch: " + url);
+}
+
+vm.runInNewContext(uiCode, {
+  window: win, document: doc, navigator: {}, EventSource: FakeES, fetch: fetchMock,
+  setInterval: () => 1, setTimeout: () => 1,
+  Date, Number, String, Boolean, Object, Array, Set, Map, Math, JSON, encodeURIComponent
+});
+
+const rActLinkedDone = {
+  room_id: "r-act-1", project_id: "p-act", review_number: 1, is_final_review: false,
+  title: "LINKED_DONE_IN_ACTIVE_PROJ", subtask: "Stage 1", developer_client: "Antigravity", reviewer_client: "Codex",
+  ball: "done", work_state: "done", turn_count: 2, event_seq: 10, updated_at: 100, ball_updated_at: 100
+};
+const rActLinkedOpen = {
+  room_id: "r-act-2", project_id: "p-act", review_number: 2, is_final_review: false,
+  title: "LINKED_OPEN_IN_ACTIVE_PROJ", subtask: "Stage 2", developer_client: "Antigravity", reviewer_client: "Codex",
+  ball: "reviewer", work_state: "in_progress", turn_count: 1, event_seq: 12, updated_at: 120, ball_updated_at: 120
+};
+const pActive = {
+  project_id: "p-act", title: "ACTIVE_PROJECT_CARD", goal: "G1", current_stage: "Stage 2",
+  developer_client: "Antigravity", reviewer_client: "Codex", status: "active", phase: "in_review",
+  done_items: ["Stage 1"], remaining_items: ["Stage 2"], deferred_items: [], review_count: 2,
+  active_room_id: "r-act-2", active_room: rActLinkedOpen, latest_room: rActLinkedOpen,
+  state_version: 2, event_seq: 12, updated_at: 120
+};
+
+const rDoneLinked = {
+  room_id: "r-done-1", project_id: "p-done", review_number: 1, is_final_review: true,
+  title: "LINKED_IN_DONE_PROJ", subtask: "Final", developer_client: "Antigravity", reviewer_client: "Codex",
+  ball: "done", work_state: "done", turn_count: 2, event_seq: 14, updated_at: 140, ball_updated_at: 140
+};
+const pDone = {
+  project_id: "p-done", title: "COMPLETED_PROJECT_CARD", goal: "G2", current_stage: "",
+  developer_client: "Antigravity", reviewer_client: "Codex", status: "completed", phase: "completed",
+  completed_by: "reviewer", approved_by_reviewer: true, completion_summary: "Approved",
+  done_items: ["All"], remaining_items: [], deferred_items: [], review_count: 1,
+  active_room_id: null, active_room: null, latest_room: rDoneLinked,
+  state_version: 3, event_seq: 14, updated_at: 140, completed_at: 140
+};
+
+const rSoloActive = {
+  room_id: "r-solo-act", project_id: null, title: "ACTIVE_SOLO_CARD", subtask: "PR",
+  developer_client: "Antigravity", reviewer_client: "Codex", ball: "reviewer", work_state: "in_progress",
+  turn_count: 1, event_seq: 15, updated_at: 150, ball_updated_at: 150
+};
+const rSoloDone = {
+  room_id: "r-solo-done", project_id: null, title: "COMPLETED_SOLO_CARD", subtask: "Done PR",
+  developer_client: "Antigravity", reviewer_client: "Codex", ball: "done", work_state: "done",
+  turn_count: 2, event_seq: 16, updated_at: 160, ball_updated_at: 160
+};
+
+(async () => {
+  await new Promise(r => setTimeout(r, 10));
+
+  // 1. Mixed active + completed items: check counts and filtering on "Только завершённые"
+  activeES.emit("snapshot", {
+    event_seq: 20,
+    rooms: [rActLinkedDone, rActLinkedOpen, rDoneLinked, rSoloActive, rSoloDone],
+    projects: [pActive, pDone]
+  });
+
+  assert.strictEqual(doc.getElementById("filterActiveBtn").textContent, "Только активные (2)");
+  assert.strictEqual(doc.getElementById("filterDoneBtn").textContent, "Только завершённые (2)");
+  assert.strictEqual(doc.getElementById("filterAllBtn").textContent, "Все (4)");
+
+  doc.getElementById("filterDoneBtn").click();
+  assert(byId.appRoot.textContent.includes("Завершённые ревью и проекты"), "heading switches to completed items");
+
+  const projText = doc.getElementById("overviewProjectsZone").textContent;
+  const sessText = doc.getElementById("overviewSessionsZone").textContent;
+  assert(projText.includes("COMPLETED_PROJECT_CARD"), "completed project shown");
+  assert(projText.includes("завершено: 1 · активных: 1"), "project zone pill shows completed count first");
+  assert(!projText.includes("ACTIVE_PROJECT_CARD"), "active project hidden under done filter");
+
+  assert(sessText.includes("COMPLETED_SOLO_CARD"), "completed standalone session shown");
+  assert(sessText.includes("завершено: 1 · активных: 1"), "sessions zone pill shows completed count first");
+  assert(!sessText.includes("ACTIVE_SOLO_CARD"), "active standalone session hidden under done filter");
+  assert(!sessText.includes("LINKED_DONE_IN_ACTIVE_PROJ") && !sessText.includes("LINKED_IN_DONE_PROJ"), "project-linked sessions never leak into standalone zone");
+
+  // 2. Empty completed state when only active items exist -> honest message + "Показать активные (1)"
+  const win2 = {
+    location: { pathname: "/", origin: "http://example.test:8765" },
+    history: { pushState(_s, _t, u) { win2.location.pathname = u; } },
+    addEventListener() {}
+  };
+  const dom2 = makeDom();
+  let es2 = null;
+  function FakeES2() { this.listeners = {}; es2 = this; }
+  FakeES2.prototype.addEventListener = function(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); };
+  FakeES2.prototype.close = function() {};
+  FakeES2.prototype.emit = function(ev, obj) { (this.listeners[ev] || []).forEach(fn => fn({ data: JSON.stringify(obj) })); };
+  vm.runInNewContext(uiCode, {
+    window: win2, document: dom2.doc, navigator: {}, EventSource: FakeES2, fetch: fetchMock,
+    setInterval: () => 1, setTimeout: () => 1,
+    Date, Number, String, Boolean, Object, Array, Set, Map, Math, JSON, encodeURIComponent
+  });
+  await new Promise(r => setTimeout(r, 10));
+  es2.emit("snapshot", { event_seq: 5, rooms: [rSoloActive], projects: [pActive] });
+
+  dom2.doc.getElementById("filterDoneBtn").click();
+  assert(dom2.doc.getElementById("overviewProjectsZone").textContent.includes("Завершённых проектов пока нет (активных: 1)."));
+  assert(dom2.doc.getElementById("overviewSessionsZone").textContent.includes("Завершённых отдельных сессий пока нет (активных: 1)."));
+  findBtnByText(dom2.doc.getElementById("overviewProjectsZone"), "Показать активные (1)").click();
+  assert(dom2.doc.getElementById("overviewProjectsZone").textContent.includes("ACTIVE_PROJECT_CARD"));
+
+  // 3. When only completed items exist on default "active" filter, "Показать завершённые (1)" switches directly to "done" filter
+  const dom3 = makeDom();
+  let es3 = null;
+  function FakeES3() { this.listeners = {}; es3 = this; }
+  FakeES3.prototype.addEventListener = function(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); };
+  FakeES3.prototype.close = function() {};
+  FakeES3.prototype.emit = function(ev, obj) { (this.listeners[ev] || []).forEach(fn => fn({ data: JSON.stringify(obj) })); };
+  vm.runInNewContext(uiCode, {
+    window: win2, document: dom3.doc, navigator: {}, EventSource: FakeES3, fetch: fetchMock,
+    setInterval: () => 1, setTimeout: () => 1,
+    Date, Number, String, Boolean, Object, Array, Set, Map, Math, JSON, encodeURIComponent
+  });
+  await new Promise(r => setTimeout(r, 10));
+  es3.emit("snapshot", { event_seq: 6, rooms: [rDoneLinked], projects: [pDone] });
+  findBtnByText(dom3.doc.getElementById("overviewProjectsZone"), "Показать завершённые (1)").click();
+  assert(dom3.byId.appRoot.textContent.includes("Завершённые ревью и проекты"));
+  assert(dom3.doc.getElementById("overviewProjectsZone").textContent.includes("COMPLETED_PROJECT_CARD"));
+  assert(dom3.doc.getElementById("overviewSessionsZone").textContent.includes("Завершённых отдельных сессий пока нет."));
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -189,6 +189,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     .filter-tabs {
       display: inline-flex;
       align-items: center;
+      flex-wrap: wrap;
       background: #111723;
       border: 1px solid #253246;
       border-radius: 9px;
@@ -3755,13 +3756,17 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         if (arr.length > 0) linkedRoomsByProject.set(p.project_id, arr);
       });
 
+      const isProjCompleted = (p) => p.status === "completed" || p.phase === "completed";
       const standaloneRooms = rooms.filter((r) => !r.project_id);
       const activeRooms = standaloneRooms.filter((r) => r.ball !== "done");
-      const activeProjects = projects.filter((p) => p.status !== "completed");
+      const doneRooms = standaloneRooms.filter((r) => r.ball === "done");
+      const activeProjects = projects.filter((p) => !isProjCompleted(p));
+      const doneProjects = projects.filter((p) => isProjCompleted(p));
       const totalItemsCount = standaloneRooms.length + projects.length;
       const activeTotalCount = activeRooms.length + activeProjects.length;
-      const doneProjectsCount = projects.length - activeProjects.length;
-      const doneRoomsCount = standaloneRooms.length - activeRooms.length;
+      const doneProjectsCount = doneProjects.length;
+      const doneRoomsCount = doneRooms.length;
+      const doneTotalCount = doneProjectsCount + doneRoomsCount;
 
       const pausedRoomsCount = activeRooms.filter((r) => r.ball === "operator_dev" || r.ball === "operator_rev").length;
       const pausedProjCount = activeProjects.filter((p) => {
@@ -3791,8 +3796,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         return !p.developer_client || !hasPlan;
       }).length;
 
-      const visibleProjects = sortProjects(overviewFilter === "active" ? activeProjects : projects);
-      const visibleRooms = sortRooms(overviewFilter === "active" ? activeRooms : standaloneRooms);
+      const visibleProjects = sortProjects(
+        overviewFilter === "active"
+          ? activeProjects
+          : (overviewFilter === "done" ? doneProjects : projects)
+      );
+      const visibleRooms = sortRooms(
+        overviewFilter === "active"
+          ? activeRooms
+          : (overviewFilter === "done" ? doneRooms : standaloneRooms)
+      );
 
       const head = document.createElement("div");
       head.className = "section-head";
@@ -3800,7 +3813,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       h1.className = "section-title";
       h1.textContent = overviewFilter === "active"
         ? "Активные ревью и проекты"
-        : "Все проекты и сессии кросс-ревью";
+        : (overviewFilter === "done" ? "Завершённые ревью и проекты" : "Все проекты и сессии кросс-ревью");
 
       const headRight = document.createElement("div");
       headRight.className = "section-head-right";
@@ -3851,6 +3864,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         render();
       });
 
+      const btnDone = document.createElement("button");
+      btnDone.type = "button";
+      btnDone.id = "filterDoneBtn";
+      btnDone.className = "filter-tab" + (overviewFilter === "done" ? " active" : "");
+      btnDone.textContent = "Только завершённые (" + doneTotalCount + ")";
+      btnDone.addEventListener("click", () => {
+        overviewFilter = "done";
+        render();
+      });
+
       const btnAll = document.createElement("button");
       btnAll.type = "button";
       btnAll.id = "filterAllBtn";
@@ -3860,7 +3883,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         overviewFilter = "all";
         render();
       });
-      filterBar.append(btnActive, btnAll);
+      filterBar.append(btnActive, btnDone, btnAll);
       headRight.appendChild(filterBar);
 
       head.append(h1, headRight);
@@ -3885,7 +3908,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       projCountPill.className = "zone-count-pill";
       projCountPill.textContent = overviewFilter === "active"
         ? ("активных: " + activeProjects.length + (doneProjectsCount > 0 ? (" · завершено: " + doneProjectsCount) : ""))
-        : ("всего: " + projects.length);
+        : (overviewFilter === "done"
+          ? ("завершено: " + doneProjectsCount + (activeProjects.length > 0 ? (" · активных: " + activeProjects.length) : ""))
+          : ("всего: " + projects.length));
       projTitleWrap.append(projH2, projCountPill);
       projZoneHead.appendChild(projTitleWrap);
       projZone.appendChild(projZoneHead);
@@ -3894,28 +3919,46 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         const emptyProj = document.createElement("div");
         emptyProj.className = "zone-empty-card";
         const msg = document.createElement("span");
-        msg.textContent = projects.length === 0
-          ? "Проектов пока нет. Заведи проект для многоэтапной разработки с картой «Сделано / Осталось» и автоматическими связанными сессиями ревью."
-          : ("Активных проектов сейчас нет (завершённых: " + doneProjectsCount + ").");
+        if (overviewFilter === "done") {
+          msg.textContent = activeProjects.length > 0
+            ? ("Завершённых проектов пока нет (активных: " + activeProjects.length + ").")
+            : "Завершённых проектов пока нет.";
+        } else if (projects.length === 0) {
+          msg.textContent = "Проектов пока нет. Заведи проект для многоэтапной разработки с картой «Сделано / Осталось» и автоматическими связанными сессиями ревью.";
+        } else {
+          msg.textContent = "Активных проектов сейчас нет (завершённых: " + doneProjectsCount + ").";
+        }
         const actWrap = document.createElement("div");
         actWrap.className = "zone-empty-actions";
         if (projects.length > 0 && overviewFilter === "active") {
-          const showAllP = document.createElement("button");
-          showAllP.type = "button";
-          showAllP.className = "copy-btn";
-          showAllP.textContent = "Показать завершённые (" + doneProjectsCount + ")";
-          showAllP.addEventListener("click", () => {
-            overviewFilter = "all";
+          const showDoneP = document.createElement("button");
+          showDoneP.type = "button";
+          showDoneP.className = "copy-btn";
+          showDoneP.textContent = "Показать завершённые (" + doneProjectsCount + ")";
+          showDoneP.addEventListener("click", () => {
+            overviewFilter = "done";
             render();
           });
-          actWrap.appendChild(showAllP);
+          actWrap.appendChild(showDoneP);
+        } else if (activeProjects.length > 0 && overviewFilter === "done") {
+          const showActiveP = document.createElement("button");
+          showActiveP.type = "button";
+          showActiveP.className = "copy-btn";
+          showActiveP.textContent = "Показать активные (" + activeProjects.length + ")";
+          showActiveP.addEventListener("click", () => {
+            overviewFilter = "active";
+            render();
+          });
+          actWrap.appendChild(showActiveP);
         }
-        const addProjInline = document.createElement("button");
-        addProjInline.type = "button";
-        addProjInline.className = "create-btn-primary";
-        addProjInline.textContent = "+ Завести проект";
-        addProjInline.addEventListener("click", () => openCreateForm("project"));
-        actWrap.appendChild(addProjInline);
+        if (overviewFilter !== "done") {
+          const addProjInline = document.createElement("button");
+          addProjInline.type = "button";
+          addProjInline.className = "create-btn-primary";
+          addProjInline.textContent = "+ Завести проект";
+          addProjInline.addEventListener("click", () => openCreateForm("project"));
+          actWrap.appendChild(addProjInline);
+        }
         emptyProj.append(msg, actWrap);
         projZone.appendChild(emptyProj);
       } else {
@@ -4055,7 +4098,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       sessCountPill.className = "zone-count-pill";
       sessCountPill.textContent = overviewFilter === "active"
         ? ("активных: " + activeRooms.length + (doneRoomsCount > 0 ? (" · завершено: " + doneRoomsCount) : ""))
-        : ("всего: " + standaloneRooms.length);
+        : (overviewFilter === "done"
+          ? ("завершено: " + doneRoomsCount + (activeRooms.length > 0 ? (" · активных: " + activeRooms.length) : ""))
+          : ("всего: " + standaloneRooms.length));
       sessTitleWrap.append(sessH2, sessCountPill);
       sessZoneHead.appendChild(sessTitleWrap);
       sessZone.appendChild(sessZoneHead);
@@ -4064,28 +4109,46 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         const emptySess = document.createElement("div");
         emptySess.className = "zone-empty-card";
         const sMsg = document.createElement("span");
-        sMsg.textContent = standaloneRooms.length === 0
-          ? "Отдельных сессий пока нет. Заведи разовую сессию для быстрой проверки задачи, плана или PR."
-          : ("Активных отдельных сессий сейчас нет (завершённых: " + doneRoomsCount + ").");
+        if (overviewFilter === "done") {
+          sMsg.textContent = activeRooms.length > 0
+            ? ("Завершённых отдельных сессий пока нет (активных: " + activeRooms.length + ").")
+            : "Завершённых отдельных сессий пока нет.";
+        } else if (standaloneRooms.length === 0) {
+          sMsg.textContent = "Отдельных сессий пока нет. Заведи разовую сессию для быстрой проверки задачи, плана или PR.";
+        } else {
+          sMsg.textContent = "Активных отдельных сессий сейчас нет (завершённых: " + doneRoomsCount + ").";
+        }
         const sActWrap = document.createElement("div");
         sActWrap.className = "zone-empty-actions";
         if (standaloneRooms.length > 0 && overviewFilter === "active") {
-          const showAllR = document.createElement("button");
-          showAllR.type = "button";
-          showAllR.className = "copy-btn";
-          showAllR.textContent = "Показать завершённые (" + doneRoomsCount + ")";
-          showAllR.addEventListener("click", () => {
-            overviewFilter = "all";
+          const showDoneR = document.createElement("button");
+          showDoneR.type = "button";
+          showDoneR.className = "copy-btn";
+          showDoneR.textContent = "Показать завершённые (" + doneRoomsCount + ")";
+          showDoneR.addEventListener("click", () => {
+            overviewFilter = "done";
             render();
           });
-          sActWrap.appendChild(showAllR);
+          sActWrap.appendChild(showDoneR);
+        } else if (activeRooms.length > 0 && overviewFilter === "done") {
+          const showActiveR = document.createElement("button");
+          showActiveR.type = "button";
+          showActiveR.className = "copy-btn";
+          showActiveR.textContent = "Показать активные (" + activeRooms.length + ")";
+          showActiveR.addEventListener("click", () => {
+            overviewFilter = "active";
+            render();
+          });
+          sActWrap.appendChild(showActiveR);
         }
-        const addRoomInline = document.createElement("button");
-        addRoomInline.type = "button";
-        addRoomInline.className = "create-btn-secondary";
-        addRoomInline.textContent = "+ Завести разовую сессию";
-        addRoomInline.addEventListener("click", () => openCreateForm("room"));
-        sActWrap.appendChild(addRoomInline);
+        if (overviewFilter !== "done") {
+          const addRoomInline = document.createElement("button");
+          addRoomInline.type = "button";
+          addRoomInline.className = "create-btn-secondary";
+          addRoomInline.textContent = "+ Завести разовую сессию";
+          addRoomInline.addEventListener("click", () => openCreateForm("room"));
+          sActWrap.appendChild(addRoomInline);
+        }
         emptySess.append(sMsg, sActWrap);
         sessZone.appendChild(emptySess);
       } else {
