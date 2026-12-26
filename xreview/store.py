@@ -30,6 +30,7 @@ BALL_STATES = frozenset({"developer", "reviewer", "operator_dev", "operator_rev"
 
 MAX_TITLE_CHARS = 200
 MAX_GOAL_CHARS = 1_000
+MAX_GOAL_SPEC_CHARS = 4_000
 MAX_SUBTASK_CHARS = 240
 MAX_MAP_ITEM_CHARS = 300
 MAX_MAP_ITEMS = 100
@@ -37,6 +38,17 @@ MAX_CLIENT_CHARS = 80
 MAX_SUMMARY_CHARS = 400
 MAX_DETAILS_CHARS = 65_536
 MAX_OPERATOR_MSG_CHARS = 8_192
+MAX_PAUSE_REASON_CHARS = 400
+
+MAX_ARTIFACTS = 30
+MAX_ARTIFACT_KEY_CHARS = 64
+MAX_ARTIFACT_TITLE_CHARS = 200
+MAX_ARTIFACT_SUMMARY_CHARS = 400
+MAX_ARTIFACT_LOCATION_CHARS = 300
+MAX_ARTIFACT_CONTENT_CHARS = 16_000
+ARTIFACT_KEY_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+ARTIFACT_STATUSES = frozenset({"planned", "in_progress", "ready", "verified"})
+UNFINISHED_ARTIFACT_STATUSES = frozenset({"planned", "in_progress"})
 
 DEFAULT_OPPONENT_TIMEOUT_SEC = 4 * 3600.0
 DEFAULT_PICKUP_TIMEOUT_SEC = 15 * 60.0
@@ -273,6 +285,268 @@ def _safe_json_list(raw: Any) -> list[Any]:
         return parsed if isinstance(parsed, list) else []
     except json.JSONDecodeError:
         return []
+
+
+def _clean_goal_spec(value: Any) -> str:
+    return _clean_optional_text(value, "goal_spec", MAX_GOAL_SPEC_CHARS)
+
+
+def _parse_artifacts_input(value: Any) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        raise ValidationError("artifacts must be a list of artifact objects")
+    if len(value) > MAX_ARTIFACTS:
+        raise ValidationError(f"artifacts exceeds maximum of {MAX_ARTIFACTS} items")
+    parsed: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    for idx, entry in enumerate(value):
+        if not isinstance(entry, dict):
+            raise ValidationError(f"artifacts[{idx}] must be an object")
+        raw_key = entry.get("key")
+        if not isinstance(raw_key, str) or not ARTIFACT_KEY_RE.match(raw_key.strip()):
+            raise ValidationError(
+                f"artifacts[{idx}].key must match [A-Za-z0-9._-]{{1,{MAX_ARTIFACT_KEY_CHARS}}}"
+            )
+        key = raw_key.strip()
+        if key in seen_keys:
+            raise ValidationError(f"duplicate artifact key: {key!r}")
+        seen_keys.add(key)
+
+        title = _clean_required_line(
+            entry.get("title"),
+            f"artifacts[{idx}].title",
+            MAX_ARTIFACT_TITLE_CHARS,
+        )
+        raw_status = entry.get("status")
+        if not isinstance(raw_status, str) or raw_status.strip() not in ARTIFACT_STATUSES:
+            raise ValidationError(
+                f"artifacts[{idx}].status must be one of {sorted(ARTIFACT_STATUSES)}"
+            )
+        status = raw_status.strip()
+        summary = _clean_required_line(
+            entry.get("summary"),
+            f"artifacts[{idx}].summary",
+            MAX_ARTIFACT_SUMMARY_CHARS,
+        )
+        raw_loc = _clean_optional_text(
+            entry.get("location"),
+            f"artifacts[{idx}].location",
+            MAX_ARTIFACT_LOCATION_CHARS,
+        )
+        location = " ".join(raw_loc.split()) if raw_loc else ""
+
+        content: str | None = None
+        if "content" in entry and entry["content"] is not None:
+            content = _clean_optional_text(
+                entry["content"],
+                f"artifacts[{idx}].content",
+                MAX_ARTIFACT_CONTENT_CHARS,
+            )
+        parsed.append(
+            {
+                "key": key,
+                "title": title,
+                "status": status,
+                "summary": summary,
+                "location": location,
+                "content": content,
+            }
+        )
+    return parsed
+
+
+def _load_stored_artifacts(raw: Any) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for entry in _safe_json_list(raw):
+        if not isinstance(entry, dict):
+            continue
+        key = str(entry.get("key") or "").strip()
+        if not key:
+            continue
+        status = str(entry.get("status") or "planned").strip()
+        if status not in ARTIFACT_STATUSES:
+            status = "planned"
+        items.append(
+            {
+                "key": key,
+                "title": str(entry.get("title") or ""),
+                "status": status,
+                "summary": str(entry.get("summary") or ""),
+                "location": str(entry.get("location") or ""),
+                "content": str(entry.get("content") or ""),
+                "updated_at": float(entry.get("updated_at") or 0.0),
+            }
+        )
+    return items
+
+
+def _apply_author_artifacts_update(
+    prev_artifacts: list[dict[str, Any]],
+    parsed_inputs: list[dict[str, Any]],
+    now: float,
+) -> tuple[list[dict[str, Any]], bool]:
+    prev_by_key = {str(a["key"]): a for a in prev_artifacts}
+    updated_list: list[dict[str, Any]] = []
+    for inp in parsed_inputs:
+        key = str(inp["key"])
+        prev = prev_by_key.get(key)
+        eff_content = (
+            inp["content"]
+            if inp["content"] is not None
+            else (str(prev.get("content") or "") if prev is not None else "")
+        )
+        req_status = str(inp["status"])
+        if prev is None:
+            if req_status == "verified":
+                raise ValidationError(
+                    f"author cannot mark new or unverified artifact {key!r} as 'verified'; "
+                    "use 'ready' for reviewer verification"
+                )
+            eff_status = req_status
+            updated_at = now
+        else:
+            prev_status = str(prev.get("status") or "planned")
+            fields_changed = (
+                inp["title"] != str(prev.get("title") or "")
+                or inp["summary"] != str(prev.get("summary") or "")
+                or inp["location"] != str(prev.get("location") or "")
+                or eff_content != str(prev.get("content") or "")
+            )
+            if req_status == "verified":
+                if prev_status != "verified":
+                    raise ValidationError(
+                        f"author cannot mark unverified artifact {key!r} as 'verified'; "
+                        "use 'ready' for reviewer verification"
+                    )
+                eff_status = "ready" if fields_changed else "verified"
+            else:
+                eff_status = req_status
+            item_changed = fields_changed or (eff_status != prev_status)
+            updated_at = now if item_changed else float(prev.get("updated_at") or now)
+
+        updated_list.append(
+            {
+                "key": key,
+                "title": inp["title"],
+                "status": eff_status,
+                "summary": inp["summary"],
+                "location": inp["location"],
+                "content": eff_content,
+                "updated_at": updated_at,
+            }
+        )
+    changed = updated_list != prev_artifacts
+    return updated_list, changed
+
+
+def _clean_verified_artifact_keys(value: Any) -> list[str]:
+    if not isinstance(value, list):
+        raise ValidationError("verified_artifact_keys must be a list of artifact keys")
+    if len(value) > MAX_ARTIFACTS:
+        raise ValidationError(f"verified_artifact_keys exceeds maximum of {MAX_ARTIFACTS} keys")
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for idx, raw_key in enumerate(value):
+        if not isinstance(raw_key, str) or not ARTIFACT_KEY_RE.match(raw_key.strip()):
+            raise ValidationError(
+                f"verified_artifact_keys[{idx}] must match [A-Za-z0-9._-]{{1,{MAX_ARTIFACT_KEY_CHARS}}}"
+            )
+        key = raw_key.strip()
+        if key not in seen:
+            seen.add(key)
+            cleaned.append(key)
+    return cleaned
+
+
+def _apply_reviewer_artifact_verification(
+    cur_artifacts: list[dict[str, Any]],
+    verified_keys: list[str] | None,
+    *,
+    promote_all_ready: bool,
+    now: float,
+) -> tuple[list[dict[str, Any]], bool]:
+    by_key = {str(a["key"]): a for a in cur_artifacts}
+    explicit_set: set[str] = set()
+    if verified_keys:
+        for key in verified_keys:
+            art = by_key.get(key)
+            if art is None:
+                raise ValidationError(f"unknown artifact key in verified_artifact_keys: {key!r}")
+            if art["status"] in UNFINISHED_ARTIFACT_STATUSES:
+                raise ValidationError(
+                    f"cannot verify unfinished artifact {key!r} (status={art['status']!r}); "
+                    "artifact must be 'ready' or 'verified'"
+                )
+            explicit_set.add(key)
+
+    next_list: list[dict[str, Any]] = []
+    changed = False
+    for art in cur_artifacts:
+        key = str(art["key"])
+        status = str(art["status"])
+        should_promote = status == "ready" and (promote_all_ready or key in explicit_set)
+        if should_promote:
+            patched = dict(art)
+            patched["status"] = "verified"
+            patched["updated_at"] = now
+            next_list.append(patched)
+            changed = True
+        else:
+            next_list.append(dict(art))
+    return next_list, changed
+
+
+def _ensure_no_unfinished_artifacts(
+    artifacts: list[dict[str, Any]],
+    *,
+    context: str,
+) -> None:
+    unfinished = [
+        f"{a['key']} ({a['status']})"
+        for a in artifacts
+        if str(a.get("status")) in UNFINISHED_ARTIFACT_STATUSES
+    ]
+    if unfinished:
+        raise ValidationError(
+            f"cannot {context} while project has unfinished artifacts: {', '.join(unfinished)}; "
+            "bring all goal artifacts to 'ready' or 'verified' first"
+        )
+
+
+def _format_artifact_view(art: dict[str, Any], include_content: bool) -> dict[str, Any]:
+    content_str = str(art.get("content") or "")
+    item: dict[str, Any] = {
+        "key": str(art["key"]),
+        "title": str(art.get("title") or ""),
+        "status": str(art.get("status") or "planned"),
+        "summary": str(art.get("summary") or ""),
+        "location": str(art.get("location") or ""),
+        "has_content": bool(content_str),
+        "updated_at": float(art.get("updated_at") or 0.0),
+    }
+    if include_content:
+        item["content"] = content_str
+    return item
+
+
+def _build_map_snapshot_dict(
+    *,
+    goal: str,
+    goal_spec: str,
+    current_stage: str,
+    done_items: list[str],
+    remaining_items: list[str],
+    deferred_items: list[dict[str, str]],
+    artifacts: list[dict[str, Any]],
+) -> dict[str, Any]:
+    return {
+        "goal": goal,
+        "goal_spec": goal_spec,
+        "current_stage": current_stage,
+        "done_items": done_items,
+        "remaining_items": remaining_items,
+        "deferred_items": deferred_items,
+        "artifacts": [_format_artifact_view(a, include_content=False) for a in artifacts],
+    }
 
 
 class ReviewStore:
@@ -598,6 +872,7 @@ class ReviewStore:
                     project_id TEXT PRIMARY KEY,
                     title TEXT NOT NULL,
                     goal TEXT NOT NULL DEFAULT '',
+                    goal_spec TEXT NOT NULL DEFAULT '',
                     current_stage TEXT NOT NULL DEFAULT '',
                     developer_client TEXT NOT NULL,
                     reviewer_client TEXT NOT NULL DEFAULT '',
@@ -607,6 +882,10 @@ class ReviewStore:
                     done_items_json TEXT NOT NULL DEFAULT '[]',
                     remaining_items_json TEXT NOT NULL DEFAULT '[]',
                     deferred_items_json TEXT NOT NULL DEFAULT '[]',
+                    artifacts_json TEXT NOT NULL DEFAULT '[]',
+                    operator_paused INTEGER NOT NULL DEFAULT 0,
+                    pause_reason TEXT NOT NULL DEFAULT '',
+                    paused_at REAL,
                     review_count INTEGER NOT NULL DEFAULT 0,
                     active_room_id TEXT,
                     state_version INTEGER NOT NULL DEFAULT 1,
@@ -701,6 +980,21 @@ class ReviewStore:
                 );
                 """
             )
+
+            proj_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(projects)").fetchall()
+            }
+            if "goal_spec" not in proj_cols:
+                conn.execute("ALTER TABLE projects ADD COLUMN goal_spec TEXT NOT NULL DEFAULT ''")
+            if "artifacts_json" not in proj_cols:
+                conn.execute("ALTER TABLE projects ADD COLUMN artifacts_json TEXT NOT NULL DEFAULT '[]'")
+            if "operator_paused" not in proj_cols:
+                conn.execute("ALTER TABLE projects ADD COLUMN operator_paused INTEGER NOT NULL DEFAULT 0")
+            if "pause_reason" not in proj_cols:
+                conn.execute("ALTER TABLE projects ADD COLUMN pause_reason TEXT NOT NULL DEFAULT ''")
+            if "paused_at" not in proj_cols:
+                conn.execute("ALTER TABLE projects ADD COLUMN paused_at REAL")
 
             room_cols = {
                 row["name"]
@@ -1510,11 +1804,40 @@ class ReviewStore:
             else:
                 latest_room_view = self._build_room_view(conn, lr_row, include_turns=include_details)
 
-        phase = (
-            "completed"
+        proj_keys = proj_row.keys()
+        operator_paused = (
+            False
             if status == "completed"
-            else ("in_review" if active_room_view is not None else "developing")
+            else bool(proj_row["operator_paused"] if "operator_paused" in proj_keys else 0)
         )
+        pause_reason = (
+            str(proj_row["pause_reason"] or "")
+            if (operator_paused and "pause_reason" in proj_keys)
+            else ""
+        )
+        paused_at = (
+            float(proj_row["paused_at"])
+            if (operator_paused and "paused_at" in proj_keys and proj_row["paused_at"] is not None)
+            else None
+        )
+        if status == "completed":
+            phase = "completed"
+        elif active_room_view is not None:
+            phase = "in_review"
+        elif operator_paused:
+            phase = "paused"
+        else:
+            phase = "developing"
+
+        goal_spec = str(proj_row["goal_spec"] or "") if "goal_spec" in proj_keys else ""
+        stored_artifacts = (
+            _load_stored_artifacts(proj_row["artifacts_json"])
+            if "artifacts_json" in proj_keys
+            else []
+        )
+        artifacts_view = [
+            _format_artifact_view(a, include_content=include_details) for a in stored_artifacts
+        ]
         done_items = [str(x) for x in _safe_json_list(proj_row["done_items_json"])]
         remaining_items = [str(x) for x in _safe_json_list(proj_row["remaining_items_json"])]
         deferred_items = [
@@ -1565,17 +1888,22 @@ class ReviewStore:
             "project_id": project_id,
             "title": proj_row["title"],
             "goal": proj_row["goal"] or "",
+            "goal_spec": goal_spec,
             "current_stage": proj_row["current_stage"] or "",
             "developer_client": proj_row["developer_client"],
             "reviewer_client": proj_row["reviewer_client"],
             "status": status,
             "phase": phase,
+            "operator_paused": operator_paused,
+            "pause_reason": pause_reason,
+            "paused_at": paused_at,
             "completed_by": completed_by,
             "approved_by_reviewer": approved_by_reviewer,
             "completion_summary": proj_row["completion_summary"] or "",
             "done_items": done_items,
             "remaining_items": remaining_items,
             "deferred_items": deferred_items,
+            "artifacts": artifacts_view,
             "review_count": int(proj_row["review_count"]),
             "active_room_id": active_room_id,
             "state_version": int(proj_row["state_version"]),
@@ -1738,6 +2066,11 @@ class ReviewStore:
         include_details: bool,
     ) -> dict[str, Any]:
         hydrated = dict(proj_snapshot)
+        hydrated.setdefault("goal_spec", "")
+        hydrated.setdefault("artifacts", [])
+        hydrated.setdefault("operator_paused", False)
+        hydrated.setdefault("pause_reason", "")
+        hydrated.setdefault("paused_at", None)
         project_id = str(hydrated["project_id"])
         active_rid = hydrated.get("active_room_id")
         eff_active_rid = active_rid if isinstance(active_rid, str) and active_rid else None
@@ -2415,7 +2748,19 @@ class ReviewStore:
 
         has_map_edit = any(
             k in payload and payload.get(k) is not None
-            for k in ("done_items", "remaining_items", "deferred_items", "current_stage", "final_review")
+            for k in (
+                "goal",
+                "goal_spec",
+                "artifacts",
+                "done_items",
+                "remaining_items",
+                "deferred_items",
+                "current_stage",
+                "final_review",
+            )
+        )
+        has_verified_keys = (
+            "verified_artifact_keys" in payload and payload.get("verified_artifact_keys") is not None
         )
         raw_exp_state_ver = payload.get("expected_state_version")
         exp_state_ver: int | None = None
@@ -2428,7 +2773,34 @@ class ReviewStore:
                 raise ValidationError("only author can update project map on review/ask_operator turns")
             if exp_state_ver is None:
                 raise ValidationError("expected_state_version is required when updating project map")
+        if has_verified_keys:
+            if actor != "reviewer":
+                raise ValidationError("only reviewer can pass verified_artifact_keys")
+            if exp_state_ver is None:
+                raise ValidationError(
+                    "expected_state_version is required when passing verified_artifact_keys"
+                )
 
+        cleaned_goal_edit: str | None = (
+            _clean_required_line(payload["goal"], "goal", MAX_GOAL_CHARS)
+            if "goal" in payload and payload.get("goal") is not None
+            else None
+        )
+        cleaned_goal_spec_edit: str | None = (
+            _clean_goal_spec(payload["goal_spec"])
+            if "goal_spec" in payload and payload.get("goal_spec") is not None
+            else None
+        )
+        parsed_artifacts_edit: list[dict[str, Any]] | None = (
+            _parse_artifacts_input(payload["artifacts"])
+            if "artifacts" in payload and payload.get("artifacts") is not None
+            else None
+        )
+        cleaned_verified_keys: list[str] | None = (
+            _clean_verified_artifact_keys(payload["verified_artifact_keys"])
+            if has_verified_keys
+            else None
+        )
         cleaned_done_edit: list[str] | None = (
             _clean_map_items(payload["done_items"], "done_items", allow_empty=True)
             if "done_items" in payload and payload.get("done_items") is not None
@@ -2465,13 +2837,25 @@ class ReviewStore:
         if has_subtask:
             hash_input["subtask"] = cleaned_subtask
         if has_map_edit:
-            hash_input["map_edit"] = {
+            map_hash_obj: dict[str, Any] = {
                 "expected_state_version": exp_state_ver,
                 "done_items": cleaned_done_edit,
                 "remaining_items": cleaned_rem_edit,
                 "deferred_items": cleaned_def_edit,
                 "current_stage": cleaned_stage_edit,
                 "final_review": final_rev_edit,
+            }
+            if cleaned_goal_edit is not None:
+                map_hash_obj["goal"] = cleaned_goal_edit
+            if cleaned_goal_spec_edit is not None:
+                map_hash_obj["goal_spec"] = cleaned_goal_spec_edit
+            if parsed_artifacts_edit is not None:
+                map_hash_obj["artifacts"] = parsed_artifacts_edit
+            hash_input["map_edit"] = map_hash_obj
+        if cleaned_verified_keys is not None:
+            hash_input["verified_edit"] = {
+                "expected_state_version": exp_state_ver,
+                "verified_artifact_keys": cleaned_verified_keys,
             }
         p_hash = _payload_digest(hash_input)
 
@@ -2501,8 +2885,8 @@ class ReviewStore:
                         "room_project_mismatch",
                         f"room {room_id!r} does not belong to project {expected_proj_id!r}",
                     )
-                if has_map_edit and not room_proj_id:
-                    raise ValidationError("project map fields can only be updated on a project review room")
+                if (has_map_edit or has_verified_keys) and not room_proj_id:
+                    raise ValidationError("project map and artifact fields can only be updated on a project review room")
 
                 # 1. Idempotency check BEFORE checking current ball ownership; must match payload AND original expected_turn_seq.
                 existing_turn = conn.execute(
@@ -2566,7 +2950,7 @@ class ReviewStore:
                         "SELECT * FROM projects WHERE project_id = ?",
                         (room_proj_id,),
                     ).fetchone()
-                    if proj_row is not None and has_map_edit:
+                    if proj_row is not None and (has_map_edit or has_verified_keys):
                         if proj_row["status"] == "completed":
                             raise ConflictError("project_closed", "project is already completed")
                         if int(proj_row["state_version"]) != exp_state_ver:
@@ -2622,6 +3006,13 @@ class ReviewStore:
 
                 next_is_final = bool(room_row["is_final_review"])
                 next_map_snap_json: str | None = room_row["map_snapshot_json"]
+                cur_artifacts: list[dict[str, Any]] = (
+                    _load_stored_artifacts(proj_row["artifacts_json"])
+                    if proj_row is not None
+                    else []
+                )
+                reviewer_ver_changed = False
+
                 if proj_row is not None and has_map_edit:
                     cur_done = [str(x) for x in _safe_json_list(proj_row["done_items_json"])]
                     cur_rem = [str(x) for x in _safe_json_list(proj_row["remaining_items_json"])]
@@ -2630,6 +3021,16 @@ class ReviewStore:
                         for d in _safe_json_list(proj_row["deferred_items_json"])
                         if isinstance(d, dict)
                     ]
+                    eff_goal = (
+                        cleaned_goal_edit
+                        if cleaned_goal_edit is not None
+                        else str(proj_row["goal"] or "")
+                    )
+                    eff_goal_spec = (
+                        cleaned_goal_spec_edit
+                        if cleaned_goal_spec_edit is not None
+                        else str(proj_row["goal_spec"] or "")
+                    )
                     eff_done = cleaned_done_edit if cleaned_done_edit is not None else cur_done
                     eff_rem = cleaned_rem_edit if cleaned_rem_edit is not None else cur_rem
                     eff_def = cleaned_def_edit if cleaned_def_edit is not None else cur_def
@@ -2638,37 +3039,49 @@ class ReviewStore:
                         if cleaned_stage_edit is not None
                         else (cleaned_subtask if has_subtask else (proj_row["current_stage"] or ""))
                     )
+                    if parsed_artifacts_edit is not None:
+                        cur_artifacts, _ = _apply_author_artifacts_update(
+                            cur_artifacts, parsed_artifacts_edit, now
+                        )
                     if final_rev_edit is not None:
                         next_is_final = final_rev_edit
                     if not eff_done and not eff_rem and not eff_def:
                         raise ValidationError("project map cannot have empty done_items and remaining_items")
-                    if next_is_final and len(eff_rem) > 0:
-                        raise ValidationError(
-                            "final_review requires remaining_items to be empty; move postponed tasks to deferred_items with a reason"
-                        )
+                    if next_is_final:
+                        if len(eff_rem) > 0:
+                            raise ValidationError(
+                                "final_review requires remaining_items to be empty; move postponed tasks to deferred_items with a reason"
+                            )
+                        _ensure_no_unfinished_artifacts(cur_artifacts, context="set final_review=True")
                     next_map_snap_json = json.dumps(
-                        {
-                            "goal": proj_row["goal"] or "",
-                            "current_stage": eff_stage,
-                            "done_items": eff_done,
-                            "remaining_items": eff_rem,
-                            "deferred_items": eff_def,
-                        },
+                        _build_map_snapshot_dict(
+                            goal=eff_goal,
+                            goal_spec=eff_goal_spec,
+                            current_stage=eff_stage,
+                            done_items=eff_done,
+                            remaining_items=eff_rem,
+                            deferred_items=eff_def,
+                            artifacts=cur_artifacts,
+                        ),
                         ensure_ascii=False,
                         separators=(",", ":"),
                     )
                     conn.execute(
                         """
                         UPDATE projects
-                        SET current_stage = ?, done_items_json = ?, remaining_items_json = ?,
-                            deferred_items_json = ?, state_version = state_version + 1, updated_at = ?
+                        SET goal = ?, goal_spec = ?, current_stage = ?,
+                            done_items_json = ?, remaining_items_json = ?, deferred_items_json = ?,
+                            artifacts_json = ?, state_version = state_version + 1, updated_at = ?
                         WHERE project_id = ?
                         """,
                         (
+                            eff_goal,
+                            eff_goal_spec,
                             eff_stage,
                             json.dumps(eff_done, ensure_ascii=False, separators=(",", ":")),
                             json.dumps(eff_rem, ensure_ascii=False, separators=(",", ":")),
                             json.dumps(eff_def, ensure_ascii=False, separators=(",", ":")),
+                            json.dumps(cur_artifacts, ensure_ascii=False, separators=(",", ":")),
                             now,
                             room_proj_id,
                         ),
@@ -2677,6 +3090,43 @@ class ReviewStore:
                         "SELECT * FROM projects WHERE project_id = ?",
                         (room_proj_id,),
                     ).fetchone()
+
+                if proj_row is not None and actor == "reviewer":
+                    rem_for_rev = [str(x) for x in _safe_json_list(proj_row["remaining_items_json"])]
+                    is_final_rev_done = bool(
+                        action == "done" and next_is_final and len(rem_for_rev) == 0
+                    )
+                    if is_final_rev_done:
+                        _ensure_no_unfinished_artifacts(
+                            cur_artifacts, context="approve final project review"
+                        )
+                    if cleaned_verified_keys is not None or is_final_rev_done:
+                        cur_artifacts, reviewer_ver_changed = _apply_reviewer_artifact_verification(
+                            cur_artifacts,
+                            cleaned_verified_keys,
+                            promote_all_ready=is_final_rev_done,
+                            now=now,
+                        )
+                        if reviewer_ver_changed:
+                            cur_done_rev = [str(x) for x in _safe_json_list(proj_row["done_items_json"])]
+                            cur_def_rev = [
+                                {"item": str(d.get("item", "")), "reason": str(d.get("reason", ""))}
+                                for d in _safe_json_list(proj_row["deferred_items_json"])
+                                if isinstance(d, dict)
+                            ]
+                            next_map_snap_json = json.dumps(
+                                _build_map_snapshot_dict(
+                                    goal=str(proj_row["goal"] or ""),
+                                    goal_spec=str(proj_row["goal_spec"] or ""),
+                                    current_stage=str(proj_row["current_stage"] or ""),
+                                    done_items=cur_done_rev,
+                                    remaining_items=rem_for_rev,
+                                    deferred_items=cur_def_rev,
+                                    artifacts=cur_artifacts,
+                                ),
+                                ensure_ascii=False,
+                                separators=(",", ":"),
+                            )
 
                 next_seq = current_turn_count + 1
                 conn.execute(
@@ -2764,8 +3214,15 @@ class ReviewStore:
                         )
                     if action == "done":
                         rem_now = [str(x) for x in _safe_json_list(proj_row["remaining_items_json"])]
+                        is_paused_now = bool(proj_row["operator_paused"])
                         completes_proj = bool(
-                            actor == "reviewer" and next_is_final and len(rem_now) == 0
+                            actor == "reviewer"
+                            and next_is_final
+                            and len(rem_now) == 0
+                            and not is_paused_now
+                        )
+                        art_json_str = json.dumps(
+                            cur_artifacts, ensure_ascii=False, separators=(",", ":")
                         )
                         if completes_proj:
                             conn.execute(
@@ -2773,10 +3230,11 @@ class ReviewStore:
                                 UPDATE projects
                                 SET active_room_id = NULL, status = 'completed', completed_by = 'reviewer',
                                     completion_summary = ?, current_stage = '',
+                                    artifacts_json = ?, operator_paused = 0, pause_reason = '', paused_at = NULL,
                                     state_version = state_version + 1, updated_at = ?, completed_at = ?
                                 WHERE project_id = ?
                                 """,
-                                (summary_primary, now, now, room_proj_id),
+                                (summary_primary, art_json_str, now, now, room_proj_id),
                             )
                             ev_type = "project_approved"
                         else:
@@ -2784,11 +3242,25 @@ class ReviewStore:
                                 """
                                 UPDATE projects
                                 SET active_room_id = CASE WHEN active_room_id = ? THEN NULL ELSE active_room_id END,
+                                    artifacts_json = ?,
                                     state_version = state_version + 1, updated_at = ?
                                 WHERE project_id = ?
                                 """,
-                                (room_id, now, room_proj_id),
+                                (room_id, art_json_str, now, room_proj_id),
                             )
+                    elif reviewer_ver_changed:
+                        conn.execute(
+                            """
+                            UPDATE projects
+                            SET artifacts_json = ?, state_version = state_version + 1, updated_at = ?
+                            WHERE project_id = ?
+                            """,
+                            (
+                                json.dumps(cur_artifacts, ensure_ascii=False, separators=(",", ":")),
+                                now,
+                                room_proj_id,
+                            ),
+                        )
 
                 self._record_event(
                     conn,
@@ -2886,7 +3358,16 @@ class ReviewStore:
 
         has_map_edit = any(
             k in payload and payload.get(k) is not None
-            for k in ("done_items", "remaining_items", "deferred_items", "current_stage", "final_review")
+            for k in (
+                "goal",
+                "goal_spec",
+                "artifacts",
+                "done_items",
+                "remaining_items",
+                "deferred_items",
+                "current_stage",
+                "final_review",
+            )
         )
         raw_exp_state_ver = payload.get("expected_state_version")
         exp_state_ver: int | None = None
@@ -2900,6 +3381,21 @@ class ReviewStore:
             if exp_state_ver is None:
                 raise ValidationError("expected_state_version is required when updating project map")
 
+        cleaned_goal_edit: str | None = (
+            _clean_required_line(payload["goal"], "goal", MAX_GOAL_CHARS)
+            if "goal" in payload and payload.get("goal") is not None
+            else None
+        )
+        cleaned_goal_spec_edit: str | None = (
+            _clean_goal_spec(payload["goal_spec"])
+            if "goal_spec" in payload and payload.get("goal_spec") is not None
+            else None
+        )
+        parsed_artifacts_edit: list[dict[str, Any]] | None = (
+            _parse_artifacts_input(payload["artifacts"])
+            if "artifacts" in payload and payload.get("artifacts") is not None
+            else None
+        )
         cleaned_done_edit: list[str] | None = (
             _clean_map_items(payload["done_items"], "done_items", allow_empty=True)
             if "done_items" in payload and payload.get("done_items") is not None
@@ -2945,7 +3441,7 @@ class ReviewStore:
                         f"room {room_id!r} does not belong to project {expected_proj_id!r}",
                     )
                 if has_map_edit and not room_proj_id:
-                    raise ValidationError("project map fields can only be updated on a project review room")
+                    raise ValidationError("project map and artifact fields can only be updated on a project review room")
 
                 current_ball = room_row["ball"]
                 if current_ball == "done":
@@ -3019,6 +3515,17 @@ class ReviewStore:
                         for d in _safe_json_list(proj_row["deferred_items_json"])
                         if isinstance(d, dict)
                     ]
+                    cur_artifacts = _load_stored_artifacts(proj_row["artifacts_json"])
+                    eff_goal = (
+                        cleaned_goal_edit
+                        if cleaned_goal_edit is not None
+                        else str(proj_row["goal"] or "")
+                    )
+                    eff_goal_spec = (
+                        cleaned_goal_spec_edit
+                        if cleaned_goal_spec_edit is not None
+                        else str(proj_row["goal_spec"] or "")
+                    )
                     eff_done = cleaned_done_edit if cleaned_done_edit is not None else cur_done
                     eff_rem = cleaned_rem_edit if cleaned_rem_edit is not None else cur_rem
                     eff_def = cleaned_def_edit if cleaned_def_edit is not None else cur_def
@@ -3027,37 +3534,50 @@ class ReviewStore:
                         if cleaned_stage_edit is not None
                         else (proj_row["current_stage"] or "")
                     )
+                    eff_artifacts = cur_artifacts
+                    if parsed_artifacts_edit is not None:
+                        eff_artifacts, _ = _apply_author_artifacts_update(
+                            cur_artifacts, parsed_artifacts_edit, now
+                        )
                     if final_rev_edit is not None:
                         next_is_final = final_rev_edit
                     if not eff_done and not eff_rem and not eff_def:
                         raise ValidationError("project map cannot have empty done_items and remaining_items")
-                    if next_is_final and len(eff_rem) > 0:
-                        raise ValidationError(
-                            "final_review requires remaining_items to be empty; move postponed tasks to deferred_items with a reason"
-                        )
+                    if next_is_final:
+                        if len(eff_rem) > 0:
+                            raise ValidationError(
+                                "final_review requires remaining_items to be empty; move postponed tasks to deferred_items with a reason"
+                            )
+                        _ensure_no_unfinished_artifacts(eff_artifacts, context="set final_review=True")
                     next_map_snap_json = json.dumps(
-                        {
-                            "goal": proj_row["goal"] or "",
-                            "current_stage": eff_stage,
-                            "done_items": eff_done,
-                            "remaining_items": eff_rem,
-                            "deferred_items": eff_def,
-                        },
+                        _build_map_snapshot_dict(
+                            goal=eff_goal,
+                            goal_spec=eff_goal_spec,
+                            current_stage=eff_stage,
+                            done_items=eff_done,
+                            remaining_items=eff_rem,
+                            deferred_items=eff_def,
+                            artifacts=eff_artifacts,
+                        ),
                         ensure_ascii=False,
                         separators=(",", ":"),
                     )
                     conn.execute(
                         """
                         UPDATE projects
-                        SET current_stage = ?, done_items_json = ?, remaining_items_json = ?,
-                            deferred_items_json = ?, state_version = state_version + 1, updated_at = ?
+                        SET goal = ?, goal_spec = ?, current_stage = ?,
+                            done_items_json = ?, remaining_items_json = ?, deferred_items_json = ?,
+                            artifacts_json = ?, state_version = state_version + 1, updated_at = ?
                         WHERE project_id = ?
                         """,
                         (
+                            eff_goal,
+                            eff_goal_spec,
                             eff_stage,
                             json.dumps(eff_done, ensure_ascii=False, separators=(",", ":")),
                             json.dumps(eff_rem, ensure_ascii=False, separators=(",", ":")),
                             json.dumps(eff_def, ensure_ascii=False, separators=(",", ":")),
+                            json.dumps(eff_artifacts, ensure_ascii=False, separators=(",", ":")),
                             now,
                             room_proj_id,
                         ),
@@ -3364,6 +3884,13 @@ class ReviewStore:
 
         title = _clean_required_line(payload.get("title"), "title", MAX_TITLE_CHARS)
         goal = _clean_required_line(payload.get("goal"), "goal", MAX_GOAL_CHARS)
+        goal_spec = _clean_goal_spec(payload.get("goal_spec"))
+        has_init_artifacts = "artifacts" in payload and payload.get("artifacts") is not None
+        parsed_init_artifacts = (
+            _parse_artifacts_input(payload.get("artifacts"))
+            if has_init_artifacts
+            else []
+        )
         done_items = (
             _clean_map_items(payload.get("done_items"), "done_items", allow_empty=True)
             if payload.get("done_items") is not None
@@ -3545,6 +4072,10 @@ class ReviewStore:
         }
         if is_operator_created:
             create_hash_fields["created_by"] = "operator"
+        if goal_spec:
+            create_hash_fields["goal_spec"] = goal_spec
+        if has_init_artifacts:
+            create_hash_fields["artifacts"] = parsed_init_artifacts
         if initial_message:
             create_hash_fields["initial_message"] = initial_message
             create_hash_fields["initial_message_author"] = init_msg_author
@@ -3553,6 +4084,9 @@ class ReviewStore:
         create_hash = _payload_digest(create_hash_fields)
 
         now = self._clock()
+        init_artifacts, _ = _apply_author_artifacts_update([], parsed_init_artifacts, now)
+        if raw_final_rev:
+            _ensure_no_unfinished_artifacts(init_artifacts, context="open final_review")
         replayed = False
         with self._cond:
             conn = self._connect()
@@ -3601,23 +4135,25 @@ class ReviewStore:
                 conn.execute(
                     """
                     INSERT INTO projects (
-                        project_id, title, goal, current_stage, developer_client, reviewer_client,
+                        project_id, title, goal, goal_spec, current_stage, developer_client, reviewer_client,
                         status, completed_by, completion_summary,
-                        done_items_json, remaining_items_json, deferred_items_json,
+                        done_items_json, remaining_items_json, deferred_items_json, artifacts_json,
                         review_count, active_room_id, state_version, event_seq,
                         create_request_id, create_payload_hash, created_at, updated_at, completed_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, 'active', NULL, '', ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, NULL)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', NULL, '', ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, NULL)
                     """,
                     (
                         project_id,
                         title,
                         goal,
+                        goal_spec,
                         current_stage,
                         developer_client,
                         reviewer_client,
                         json.dumps(done_items, ensure_ascii=False, separators=(",", ":")),
                         json.dumps(remaining_items, ensure_ascii=False, separators=(",", ":")),
                         json.dumps(deferred_items, ensure_ascii=False, separators=(",", ":")),
+                        json.dumps(init_artifacts, ensure_ascii=False, separators=(",", ":")),
                         1 if room_id is not None else 0,
                         room_id,
                         create_req_id,
@@ -3631,13 +4167,15 @@ class ReviewStore:
                     act, s_primary, s_next, details, turn_req_id = parsed_initial
                     initial_ball = "reviewer" if act == "review" else "operator_dev"
                     map_snap_str = json.dumps(
-                        {
-                            "goal": goal,
-                            "current_stage": current_stage,
-                            "done_items": done_items,
-                            "remaining_items": remaining_items,
-                            "deferred_items": deferred_items,
-                        },
+                        _build_map_snapshot_dict(
+                            goal=goal,
+                            goal_spec=goal_spec,
+                            current_stage=current_stage,
+                            done_items=done_items,
+                            remaining_items=remaining_items,
+                            deferred_items=deferred_items,
+                            artifacts=init_artifacts,
+                        ),
                         ensure_ascii=False,
                         separators=(",", ":"),
                     )
@@ -4027,6 +4565,21 @@ class ReviewStore:
         remaining_items = _clean_map_items(payload.get("remaining_items"), "remaining_items", allow_empty=True)
         has_def = "deferred_items" in payload and payload.get("deferred_items") is not None
         deferred_items_in = _clean_deferred_items(payload.get("deferred_items")) if has_def else None
+        goal_in: str | None = (
+            _clean_required_line(payload["goal"], "goal", MAX_GOAL_CHARS)
+            if "goal" in payload and payload.get("goal") is not None
+            else None
+        )
+        goal_spec_in: str | None = (
+            _clean_goal_spec(payload["goal_spec"])
+            if "goal_spec" in payload and payload.get("goal_spec") is not None
+            else None
+        )
+        parsed_artifacts_in: list[dict[str, Any]] | None = (
+            _parse_artifacts_input(payload["artifacts"])
+            if "artifacts" in payload and payload.get("artifacts") is not None
+            else None
+        )
 
         raw_final_rev = payload.get("final_review", False)
         if not isinstance(raw_final_rev, bool):
@@ -4078,27 +4631,32 @@ class ReviewStore:
             explicit_rid = explicit_rid.strip()
 
         req_id = _clean_request_id(payload.get("request_id") or initial_turn.get("request_id"))
-        req_hash = _payload_digest(
-            {
-                "op": "start_project_review",
-                "project_id": project_id,
-                "expected_state_version": exp_state_ver,
-                "room_id": explicit_rid,
-                "title": explicit_title or "",
-                "subtask": cleaned_subtask,
-                "current_stage": cleaned_stage,
-                "done_items": done_items,
-                "remaining_items": remaining_items,
-                "deferred_items": deferred_items_in,
-                "final_review": raw_final_rev,
-                "initial_turn": {
-                    "action": act,
-                    "summary_primary": s_primary,
-                    "summary_next": s_next,
-                    "details": details,
-                },
-            }
-        )
+        req_hash_fields: dict[str, Any] = {
+            "op": "start_project_review",
+            "project_id": project_id,
+            "expected_state_version": exp_state_ver,
+            "room_id": explicit_rid,
+            "title": explicit_title or "",
+            "subtask": cleaned_subtask,
+            "current_stage": cleaned_stage,
+            "done_items": done_items,
+            "remaining_items": remaining_items,
+            "deferred_items": deferred_items_in,
+            "final_review": raw_final_rev,
+            "initial_turn": {
+                "action": act,
+                "summary_primary": s_primary,
+                "summary_next": s_next,
+                "details": details,
+            },
+        }
+        if goal_in is not None:
+            req_hash_fields["goal"] = goal_in
+        if goal_spec_in is not None:
+            req_hash_fields["goal_spec"] = goal_spec_in
+        if parsed_artifacts_in is not None:
+            req_hash_fields["artifacts"] = parsed_artifacts_in
+        req_hash = _payload_digest(req_hash_fields)
 
         now = self._clock()
         replayed = False
@@ -4145,6 +4703,15 @@ class ReviewStore:
                             f"review room {cur_active_rid!r} is still open in project {project_id!r}",
                         )
 
+                if bool(p_row["operator_paused"]):
+                    raise ConflictError(
+                        "project_paused",
+                        (
+                            f"project /p/{project_id} is paused at checkpoint; "
+                            "save checkpoint state via 'progress' if needed and wait on 'listen' until resumed"
+                        ),
+                    )
+
                 if int(p_row["state_version"]) != exp_state_ver:
                     raise ConflictError(
                         "project_version_mismatch",
@@ -4176,6 +4743,15 @@ class ReviewStore:
                 if not done_items and not remaining_items and not eff_deferred:
                     raise ValidationError("project map must contain at least one item")
 
+                cur_artifacts_before = _load_stored_artifacts(p_row["artifacts_json"])
+                eff_artifacts = cur_artifacts_before
+                if parsed_artifacts_in is not None:
+                    eff_artifacts, _ = _apply_author_artifacts_update(
+                        cur_artifacts_before, parsed_artifacts_in, now
+                    )
+                if raw_final_rev:
+                    _ensure_no_unfinished_artifacts(eff_artifacts, context="open final_review")
+
                 if explicit_rid is not None:
                     exists_r = conn.execute(
                         "SELECT 1 FROM rooms WHERE room_id = ?",
@@ -4190,6 +4766,10 @@ class ReviewStore:
                 next_rev_num = int(p_row["review_count"]) + 1
                 dev_client = explicit_client or p_row["developer_client"] or "Author"
                 rev_client = p_row["reviewer_client"] or ""
+                eff_goal = goal_in if goal_in is not None else str(p_row["goal"] or "")
+                eff_goal_spec = (
+                    goal_spec_in if goal_spec_in is not None else str(p_row["goal_spec"] or "")
+                )
                 eff_stage = cleaned_stage or cleaned_subtask or (
                     remaining_items[0] if remaining_items else (p_row["current_stage"] or "")
                 )
@@ -4197,13 +4777,15 @@ class ReviewStore:
                 room_title = explicit_title or f"{p_row['title']} · Ревью № {next_rev_num}"
                 initial_ball = "reviewer" if act == "review" else "operator_dev"
                 map_snap_str = json.dumps(
-                    {
-                        "goal": p_row["goal"] or "",
-                        "current_stage": eff_stage,
-                        "done_items": done_items,
-                        "remaining_items": remaining_items,
-                        "deferred_items": eff_deferred,
-                    },
+                    _build_map_snapshot_dict(
+                        goal=eff_goal,
+                        goal_spec=eff_goal_spec,
+                        current_stage=eff_stage,
+                        done_items=done_items,
+                        remaining_items=remaining_items,
+                        deferred_items=eff_deferred,
+                        artifacts=eff_artifacts,
+                    ),
                     ensure_ascii=False,
                     separators=(",", ":"),
                 )
@@ -4273,18 +4855,21 @@ class ReviewStore:
                 conn.execute(
                     """
                     UPDATE projects
-                    SET developer_client = ?, current_stage = ?,
+                    SET developer_client = ?, goal = ?, goal_spec = ?, current_stage = ?,
                         done_items_json = ?, remaining_items_json = ?, deferred_items_json = ?,
-                        review_count = ?, active_room_id = ?,
+                        artifacts_json = ?, review_count = ?, active_room_id = ?,
                         state_version = state_version + 1, updated_at = ?
                     WHERE project_id = ?
                     """,
                     (
                         dev_client,
+                        eff_goal,
+                        eff_goal_spec,
                         eff_stage,
                         json.dumps(done_items, ensure_ascii=False, separators=(",", ":")),
                         json.dumps(remaining_items, ensure_ascii=False, separators=(",", ":")),
                         json.dumps(eff_deferred, ensure_ascii=False, separators=(",", ":")),
+                        json.dumps(eff_artifacts, ensure_ascii=False, separators=(",", ":")),
                         next_rev_num,
                         room_id,
                         now,
@@ -4392,6 +4977,21 @@ class ReviewStore:
             if "deferred_items" in payload and payload.get("deferred_items") is not None
             else None
         )
+        goal_in: str | None = (
+            _clean_required_line(payload["goal"], "goal", MAX_GOAL_CHARS)
+            if "goal" in payload and payload.get("goal") is not None
+            else None
+        )
+        goal_spec_in: str | None = (
+            _clean_goal_spec(payload["goal_spec"])
+            if "goal_spec" in payload and payload.get("goal_spec") is not None
+            else None
+        )
+        parsed_artifacts_in: list[dict[str, Any]] | None = (
+            _parse_artifacts_input(payload["artifacts"])
+            if "artifacts" in payload and payload.get("artifacts") is not None
+            else None
+        )
         explicit_client = _clean_optional_text(
             payload.get("client_name"),
             "client_name",
@@ -4448,15 +5048,26 @@ class ReviewStore:
                     for d in _safe_json_list(p_row["deferred_items_json"])
                     if isinstance(d, dict)
                 ]
+                cur_artifacts = _load_stored_artifacts(p_row["artifacts_json"])
                 was_map_empty = not cur_done and not cur_rem and not cur_def
                 touched_map_lists = (
                     done_in is not None or rem_in is not None or def_in is not None
+                )
+                eff_goal = goal_in if goal_in is not None else str(p_row["goal"] or "")
+                eff_goal_spec = (
+                    goal_spec_in if goal_spec_in is not None else str(p_row["goal_spec"] or "")
                 )
                 eff_done = done_in if done_in is not None else cur_done
                 eff_rem = rem_in if rem_in is not None else cur_rem
                 eff_def = def_in if def_in is not None else cur_def
                 eff_stage = cleaned_stage if has_stage else (p_row["current_stage"] or "")
                 eff_dev = explicit_client or p_row["developer_client"]
+                eff_artifacts = cur_artifacts
+                artifacts_changed = False
+                if parsed_artifacts_in is not None:
+                    eff_artifacts, artifacts_changed = _apply_author_artifacts_update(
+                        cur_artifacts, parsed_artifacts_in, now
+                    )
 
                 if was_map_empty:
                     if touched_map_lists and not eff_rem:
@@ -4471,7 +5082,10 @@ class ReviewStore:
                     )
 
                 changed = (
-                    eff_done != cur_done
+                    eff_goal != str(p_row["goal"] or "")
+                    or eff_goal_spec != str(p_row["goal_spec"] or "")
+                    or artifacts_changed
+                    or eff_done != cur_done
                     or eff_rem != cur_rem
                     or eff_def != cur_def
                     or eff_stage != (p_row["current_stage"] or "")
@@ -4481,30 +5095,35 @@ class ReviewStore:
                     conn.execute(
                         """
                         UPDATE projects
-                        SET developer_client = ?, current_stage = ?,
+                        SET developer_client = ?, goal = ?, goal_spec = ?, current_stage = ?,
                             done_items_json = ?, remaining_items_json = ?, deferred_items_json = ?,
-                            state_version = state_version + 1, updated_at = ?
+                            artifacts_json = ?, state_version = state_version + 1, updated_at = ?
                         WHERE project_id = ?
                         """,
                         (
                             eff_dev,
+                            eff_goal,
+                            eff_goal_spec,
                             eff_stage,
                             json.dumps(eff_done, ensure_ascii=False, separators=(",", ":")),
                             json.dumps(eff_rem, ensure_ascii=False, separators=(",", ":")),
                             json.dumps(eff_def, ensure_ascii=False, separators=(",", ":")),
+                            json.dumps(eff_artifacts, ensure_ascii=False, separators=(",", ":")),
                             now,
                             project_id,
                         ),
                     )
                     if ar_row is not None and active_rid is not None:
                         snap_str = json.dumps(
-                            {
-                                "goal": p_row["goal"] or "",
-                                "current_stage": eff_stage,
-                                "done_items": eff_done,
-                                "remaining_items": eff_rem,
-                                "deferred_items": eff_def,
-                            },
+                            _build_map_snapshot_dict(
+                                goal=eff_goal,
+                                goal_spec=eff_goal_spec,
+                                current_stage=eff_stage,
+                                done_items=eff_done,
+                                remaining_items=eff_rem,
+                                deferred_items=eff_def,
+                                artifacts=eff_artifacts,
+                            ),
                             ensure_ascii=False,
                             separators=(",", ":"),
                         )
@@ -4588,6 +5207,21 @@ class ReviewStore:
             if "deferred_items" in payload and payload.get("deferred_items") is not None
             else None
         )
+        goal_in: str | None = (
+            _clean_required_line(payload["goal"], "goal", MAX_GOAL_CHARS)
+            if "goal" in payload and payload.get("goal") is not None
+            else None
+        )
+        goal_spec_in: str | None = (
+            _clean_goal_spec(payload["goal_spec"])
+            if "goal_spec" in payload and payload.get("goal_spec") is not None
+            else None
+        )
+        parsed_artifacts_in: list[dict[str, Any]] | None = (
+            _parse_artifacts_input(payload["artifacts"])
+            if "artifacts" in payload and payload.get("artifacts") is not None
+            else None
+        )
         req_id = _clean_request_id(payload.get("request_id"))
         comp_hash = _payload_digest(
             {
@@ -4648,6 +5282,12 @@ class ReviewStore:
                             f"close active review room {cur_active_rid!r} before completing the project",
                         )
 
+                if bool(p_row["operator_paused"]):
+                    raise ConflictError(
+                        "project_paused",
+                        f"project /p/{project_id} is paused by operator; resume project before completing it",
+                    )
+
                 if int(p_row["state_version"]) != exp_state_ver:
                     raise ConflictError(
                         "project_version_mismatch",
@@ -4678,6 +5318,16 @@ class ReviewStore:
                 if not eff_done and not eff_def:
                     raise ValidationError("project map must have at least one completed or deferred item")
 
+                cur_artifacts = _load_stored_artifacts(p_row["artifacts_json"])
+                _ensure_no_unfinished_artifacts(cur_artifacts, context="complete project")
+                if actor == "reviewer":
+                    cur_artifacts, _ = _apply_reviewer_artifact_verification(
+                        cur_artifacts,
+                        None,
+                        promote_all_ready=True,
+                        now=now,
+                    )
+
                 latest_op_row = conn.execute(
                     """
                     SELECT COALESCE(MAX(message_id), 0) AS m
@@ -4703,6 +5353,7 @@ class ReviewStore:
                     SET status = 'completed', completed_by = ?, completion_summary = ?,
                         current_stage = '', active_room_id = NULL,
                         done_items_json = ?, remaining_items_json = '[]', deferred_items_json = ?,
+                        artifacts_json = ?, operator_paused = 0, pause_reason = '', paused_at = NULL,
                         state_version = state_version + 1,
                         complete_request_id = ?, complete_payload_hash = ?,
                         updated_at = ?, completed_at = ?
@@ -4713,6 +5364,7 @@ class ReviewStore:
                         summary_primary,
                         json.dumps(eff_done, ensure_ascii=False, separators=(",", ":")),
                         json.dumps(eff_def, ensure_ascii=False, separators=(",", ":")),
+                        json.dumps(cur_artifacts, ensure_ascii=False, separators=(",", ":")),
                         req_id,
                         comp_hash,
                         now,
@@ -4751,6 +5403,117 @@ class ReviewStore:
             "completed_by": pview["completed_by"],
             "approved_by_reviewer": pview["approved_by_reviewer"],
             "replayed": False,
+        }
+
+    def set_project_paused(
+        self,
+        project_id: str,
+        payload: dict[str, Any],
+        token: str | None = None,
+        require_auth: bool = False,
+    ) -> dict[str, Any]:
+        """Request checkpoint pause (`paused=True`) or resume (`paused=False`) without bumping `state_version`."""
+        if require_auth:
+            self.verify_read_token(token)
+        raw_paused = payload.get("paused")
+        if not isinstance(raw_paused, bool):
+            raise ValidationError("paused must be a boolean")
+        raw_reason = _clean_optional_text(payload.get("reason"), "reason", MAX_PAUSE_REASON_CHARS)
+        cleaned_reason = " ".join(raw_reason.split()) if raw_reason else ""
+
+        now = self._clock()
+        with self._cond:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                p_row = conn.execute(
+                    "SELECT * FROM projects WHERE project_id = ?",
+                    (project_id,),
+                ).fetchone()
+                if p_row is None:
+                    raise NotFoundError(f"project not found: {project_id}")
+                if p_row["status"] == "completed":
+                    raise ConflictError(
+                        "project_closed",
+                        "cannot pause or resume a completed project",
+                    )
+
+                active_rid: str | None = p_row["active_room_id"]
+                if active_rid:
+                    ar_row = conn.execute(
+                        "SELECT ball FROM rooms WHERE room_id = ?",
+                        (active_rid,),
+                    ).fetchone()
+                    if ar_row is None or ar_row["ball"] == "done":
+                        active_rid = None
+
+                cur_paused = bool(p_row["operator_paused"])
+                cur_reason = str(p_row["pause_reason"] or "")
+                if raw_paused:
+                    eff_reason = cleaned_reason if (cleaned_reason or not cur_paused) else cur_reason
+                    changed = (not cur_paused) or (eff_reason != cur_reason)
+                    if changed:
+                        eff_paused_at = (
+                            float(p_row["paused_at"])
+                            if (cur_paused and p_row["paused_at"] is not None)
+                            else now
+                        )
+                        conn.execute(
+                            """
+                            UPDATE projects
+                            SET operator_paused = 1, pause_reason = ?, paused_at = ?, updated_at = ?
+                            WHERE project_id = ?
+                            """,
+                            (eff_reason, eff_paused_at, now, project_id),
+                        )
+                        self._record_event(
+                            conn,
+                            active_rid,
+                            "project_paused",
+                            now,
+                            project_id=project_id,
+                        )
+                else:
+                    changed = cur_paused
+                    if changed:
+                        conn.execute(
+                            """
+                            UPDATE projects
+                            SET operator_paused = 0, pause_reason = '', paused_at = NULL, updated_at = ?
+                            WHERE project_id = ?
+                            """,
+                            (now, project_id),
+                        )
+                        self._record_event(
+                            conn,
+                            active_rid,
+                            "project_resumed",
+                            now,
+                            project_id=project_id,
+                        )
+
+                updated_p = conn.execute(
+                    "SELECT * FROM projects WHERE project_id = ?",
+                    (project_id,),
+                ).fetchone()
+                assert updated_p is not None
+                pview = self._build_project_view(conn, updated_p, include_details=True)
+                self._sync_next_timeout_deadline_from_conn(conn)
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+            if changed:
+                self._refresh_deadline_db_sig()
+                self._bump_write_gen_and_notify()
+
+        return {
+            "project": pview,
+            "room": pview["active_room"],
+            "changed": changed,
         }
 
     def add_project_operator_message(

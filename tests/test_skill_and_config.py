@@ -384,10 +384,21 @@ class SkillAndConfigTest(unittest.TestCase):
         self.assertIn("Гарантия качества и ответственность ревьюера", ru_text)
         self.assertIn("Предварительное согласование этапов ревью", ru_text)
         self.assertIn("Запрет закрывать проект до достижения цели", ru_text)
-        self.assertIn("done_items", ru_text)
-        self.assertIn("done_items", en_text)
         self.assertIn("resume_listen_hint", ru_text)
         self.assertIn("skill_updated", ru_text)
+
+        en_web_join_line = next(
+            line
+            for line in en_text.splitlines()
+            if "Joining a project already created in the web UI:" in line
+        )
+        ru_web_join_line = next(
+            line
+            for line in ru_text.splitlines()
+            if "Подключение к проекту, уже созданному человеком на сайте:" in line
+        )
+        self.assertIn("done_items", en_web_join_line)
+        self.assertIn("done_items", ru_web_join_line)
 
     def test_cli_start_preserves_receipt_and_honors_opt_out_when_git_config_contains_latin1_bytes(
         self,
@@ -706,6 +717,197 @@ class SkillAndConfigTest(unittest.TestCase):
             res = json.loads(buf.getvalue().strip())
             self.assertEqual(res["status"], "updated")
             self.assertEqual(res["new"], sha_v2)
+
+    def test_update_script_reports_updated_even_when_stamp_files_are_readonly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            upstream, clone = _setup_skill_clone_and_upstream(tmp)
+            sha_v1 = run_git(clone, "rev-parse", "HEAD")
+
+            checked = clone / ".git" / "cross-review-last-check"
+            last_srv = clone / ".git" / "cross-review-last-server-sha"
+            checked.write_text("0", encoding="utf-8")
+            last_srv.write_text(sha_v1, encoding="utf-8")
+            checked.chmod(0o444)
+            last_srv.chmod(0o444)
+            try:
+                update_src = (clone / "scripts" / "update.py").read_text(encoding="utf-8")
+                sha_v2 = commit_files(
+                    upstream,
+                    {"SKILL.md": "# Cross-Review v2\n", "scripts/update.py": update_src},
+                    "v2",
+                )
+                res = _run_updater(clone, "--server-version", sha_v2)
+                self.assertEqual(res["status"], "updated")
+                self.assertEqual(res["old"], sha_v1)
+                self.assertEqual(res["new"], sha_v2)
+                self.assertEqual(run_git(clone, "rev-parse", "HEAD"), sha_v2)
+            finally:
+                checked.chmod(0o644)
+                last_srv.chmod(0o644)
+
+    def test_site_hosted_skill_bootstrap_and_auto_update_on_cli_connection_while_preserving_local_edits(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            srv_skill_root = tmp / "server-skill-src"
+            srv_skill_root.mkdir()
+            for rel in (
+                "SKILL.md",
+                "SKILL.ru.md",
+                "scripts/update.py",
+                "bin/xreview",
+                "xreview/__init__.py",
+                "xreview/cli.py",
+                "xreview/client.py",
+                "xreview/store.py",
+                "xreview/server.py",
+                "xreview/ui.py",
+            ):
+                dst = srv_skill_root / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(REPO_ROOT / rel, dst)
+
+            standalone_skill = tmp / "standalone-non-git-skill"
+            standalone_skill.mkdir()
+            (standalone_skill / "scripts").mkdir()
+            shutil.copy2(REPO_ROOT / "scripts" / "update.py", standalone_skill / "scripts" / "update.py")
+
+            harness = SwappableServerHarness(tmp / "site_sync.db", version="d" * 40)
+            harness.app = type(harness.app)(
+                harness.store,
+                version="d" * 40,
+                skill_root=srv_skill_root,
+            )
+            try:
+                spec = importlib.util.spec_from_file_location(
+                    "site_update_mod",
+                    standalone_skill / "scripts" / "update.py",
+                )
+                assert spec is not None and spec.loader is not None
+                site_update_mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(site_update_mod)
+
+                class _FakeResp(io.BytesIO):
+                    def __init__(self, status: int, raw: bytes) -> None:
+                        super().__init__(raw)
+                        self.status = status
+
+                    def __enter__(self) -> "_FakeResp":
+                        return self
+
+                    def __exit__(self, *exc_info: object) -> None:
+                        self.close()
+
+                def _fake_urlopen(req: object, timeout: float = 10.0) -> _FakeResp:
+                    full_url = getattr(req, "full_url", "")
+                    path_and_q = full_url.split("http://127.0.0.1:8765", 1)[1]
+                    st, body = harness.transport(
+                        "GET",
+                        path_and_q,
+                        {"Accept": "application/json"},
+                        None,
+                        timeout,
+                    )
+                    return _FakeResp(st, body)
+
+                # 1. Bootstrap non-Git standalone skill directory from server `/api/skill?include_files=1`.
+                buf_boot = io.StringIO()
+                with (
+                    patch.object(site_update_mod, "urlopen", side_effect=_fake_urlopen),
+                    patch("sys.stdout", buf_boot),
+                ):
+                    site_update_mod.main(
+                        ["--bootstrap-from-server", "--force", "--server", "http://127.0.0.1:8765"]
+                    )
+                boot_res = json.loads(buf_boot.getvalue().strip())
+                self.assertEqual(boot_res["status"], "updated")
+                hash_v1 = harness.app.skill_hash
+                self.assertEqual(boot_res["skill_hash"], hash_v1)
+                self.assertTrue((standalone_skill / ".xreview-skill-manifest.json").is_file())
+                self.assertTrue(os.access(standalone_skill / "bin" / "xreview", os.X_OK))
+
+                # 2. Deploy updated SKILL.md on server -> CLI connection detects X-XReview-Skill-Hash mismatch and updates!
+                (srv_skill_root / "SKILL.md").write_text(
+                    (srv_skill_root / "SKILL.md").read_text(encoding="utf-8")
+                    + "\n<!-- site-bundle-v2 -->\n",
+                    encoding="utf-8",
+                )
+                harness.app = type(harness.app)(
+                    harness.store,
+                    version="e" * 40,
+                    skill_root=srv_skill_root,
+                )
+                hash_v2 = harness.app.skill_hash
+                self.assertNotEqual(hash_v1, hash_v2)
+
+                real_subproc_run = subprocess.run
+                updater_path_str = str(standalone_skill / "scripts" / "update.py")
+
+                def _fake_subproc_run(cmd: list[str], **kwargs: Any):
+                    if updater_path_str not in cmd:
+                        return real_subproc_run(cmd, **kwargs)
+                    # Route subprocess update.py call inside cli._sync_site_skill_to_server_hash through site_update_mod.
+                    argv_start = cmd.index(updater_path_str) + 1
+                    sub_buf = io.StringIO()
+                    with (
+                        patch.object(site_update_mod, "urlopen", side_effect=_fake_urlopen),
+                        patch("sys.stdout", sub_buf),
+                    ):
+                        site_update_mod.main(cmd[argv_start:])
+                    return subprocess.CompletedProcess(cmd, 0, stdout=sub_buf.getvalue(), stderr="")
+
+                cfg_dir = tmp / "site-cli-cfg"
+                cfg_dir.mkdir()
+
+                def _make_harness_client(base_url: str = "http://127.0.0.1:8765", token: str | None = None):
+                    c = harness.client(token=token)
+                    c.base_url = base_url.rstrip("/")
+                    return c
+
+                out_cli = io.StringIO()
+                with (
+                    patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir)}, clear=False),
+                    patch.object(cli, "SKILL_REPO_ROOT", standalone_skill),
+                    patch.object(cli, "ReviewClient", side_effect=_make_harness_client),
+                    patch.object(cli.subprocess, "run", side_effect=_fake_subproc_run),
+                    patch("sys.stdout", out_cli),
+                ):
+                    rc = cli.main(["status", "--server", "http://127.0.0.1:8765"])
+                self.assertEqual(rc, 0)
+                cli_doc = json.loads(out_cli.getvalue())
+                self.assertIn("skill_updated", cli_doc)
+                self.assertEqual(cli_doc["skill_updated"]["old"], hash_v1)
+                self.assertEqual(cli_doc["skill_updated"]["new"], hash_v2)
+                self.assertIn(
+                    "<!-- site-bundle-v2 -->",
+                    (standalone_skill / "SKILL.md").read_text(encoding="utf-8"),
+                )
+
+                # 3. Local edit in standalone skill directory is preserved and never overwritten!
+                (standalone_skill / "SKILL.md").write_text("# Local customization\n", encoding="utf-8")
+                (srv_skill_root / "SKILL.md").write_text("# Server v3\n", encoding="utf-8")
+                harness.app = type(harness.app)(
+                    harness.store,
+                    version="f" * 40,
+                    skill_root=srv_skill_root,
+                )
+                buf_dirty = io.StringIO()
+                with (
+                    patch.object(site_update_mod, "urlopen", side_effect=_fake_urlopen),
+                    patch("sys.stdout", buf_dirty),
+                ):
+                    site_update_mod.main(["--force", "--server", "http://127.0.0.1:8765"])
+                dirty_res = json.loads(buf_dirty.getvalue().strip())
+                self.assertEqual(dirty_res["status"], "skipped")
+                self.assertIn("local changes", dirty_res["reason"])
+                self.assertEqual(
+                    (standalone_skill / "SKILL.md").read_text(encoding="utf-8"),
+                    "# Local customization\n",
+                )
+            finally:
+                harness.close()
 
 
 if __name__ == "__main__":

@@ -16,7 +16,7 @@ from urllib.parse import urlencode, urlparse
 from urllib.request import Request, urlopen
 import uuid
 
-from .server import ReviewHTTPApp, make_handler_class
+from .server import MAX_BODY_BYTES, ReviewHTTPApp, make_handler_class
 from .store import actionable_balls_for_role, normalize_role
 
 
@@ -574,6 +574,9 @@ class ReviewClient:
         self.base_url = base_url.rstrip("/")
         self.token = token
         self.last_server_version: str | None = None
+        self.last_server_skill_hash: str | None = None
+        self.last_server_capabilities: set[str] = set()
+        self._saw_response_headers: bool = False
         self._transport = transport or urllib_transport(
             self.base_url,
             on_response_headers=self._capture_response_headers,
@@ -586,12 +589,69 @@ class ReviewClient:
     def _capture_response_headers(self, resp_headers: Any) -> None:
         if resp_headers is None:
             return
-        ver = None
         getter = getattr(resp_headers, "get", None)
-        if callable(getter):
-            ver = getter("X-XReview-Version") or getter("x-xreview-version")
+        if not callable(getter):
+            return
+        self._saw_response_headers = True
+        ver = getter("X-XReview-Version") or getter("x-xreview-version")
         if isinstance(ver, str) and ver.strip():
             self.last_server_version = ver.strip()
+        sk_hash = getter("X-XReview-Skill-Hash") or getter("x-xreview-skill-hash")
+        if isinstance(sk_hash, str) and sk_hash.strip():
+            self.last_server_skill_hash = sk_hash.strip()
+        caps = getter("X-XReview-Capabilities") or getter("x-xreview-capabilities")
+        if isinstance(caps, str):
+            self.last_server_capabilities = {
+                item.strip() for item in caps.split(",") if item.strip()
+            }
+        else:
+            self.last_server_capabilities = set()
+
+    def ensure_server_supports_features(
+        self,
+        required_features: set[str],
+        timeout: float = 10.0,
+    ) -> bool:
+        """Verify server capabilities before mutating calls so old servers never silently strip fields."""
+        if not required_features:
+            return False
+        if not self._saw_response_headers:
+            self.health(timeout=timeout)
+        if self._saw_response_headers:
+            missing = sorted(required_features - self.last_server_capabilities)
+            if missing:
+                raise RemoteAPIError(
+                    501,
+                    "feature_not_supported",
+                    (
+                        f"server {self.base_url} does not support {', '.join(missing)}; "
+                        "upgrade/deploy the Cross-Review server before using these fields"
+                    ),
+                )
+            return True
+        return False
+
+    def _verify_post_response_features(
+        self,
+        required_features: set[str],
+        checked_headers: bool,
+        project_obj: dict[str, Any] | None,
+    ) -> None:
+        if not required_features or checked_headers or not isinstance(project_obj, dict):
+            return
+        missing: list[str] = []
+        if "goal_spec" in required_features and "goal_spec" not in project_obj:
+            missing.append("goal_spec")
+        if "artifacts" in required_features and "artifacts" not in project_obj:
+            missing.append("artifacts")
+        if "project_pause" in required_features and "operator_paused" not in project_obj:
+            missing.append("project_pause")
+        if missing:
+            raise RemoteAPIError(
+                501,
+                "feature_not_supported",
+                f"server {self.base_url} does not support {', '.join(missing)}",
+            )
 
     def _request(
         self,
@@ -609,6 +669,15 @@ class ReviewClient:
         if payload is not None:
             headers["Content-Type"] = "application/json"
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            if len(body) > MAX_BODY_BYTES:
+                raise RemoteAPIError(
+                    413,
+                    "payload_too_large",
+                    (
+                        f"request body ({len(body)} bytes) exceeds {MAX_BODY_BYTES} byte limit; "
+                        "omit unchanged artifact 'content' fields when updating by key"
+                    ),
+                )
 
         status, raw = self._transport(method, path, headers, body, timeout)
         try:
@@ -630,6 +699,10 @@ class ReviewClient:
         if isinstance(ver, str) and ver.strip():
             self.last_server_version = ver.strip()
         return res
+
+    def get_skill_bundle(self, include_files: bool = False, timeout: float = 30.0) -> dict[str, Any]:
+        suffix = "?include_files=1" if include_files else ""
+        return self._request("GET", f"/api/skill{suffix}", timeout=timeout)
 
     def list_rooms(self, timeout: float = 30.0) -> list[dict[str, Any]]:
         return self._request("GET", "/api/rooms", timeout=timeout)["rooms"]
@@ -693,7 +766,24 @@ class ReviewClient:
         claim: bool = True,
         client_name: str | None = None,
         timeout: float = 30.0,
+        *,
+        expected_state_version: int | None = None,
+        goal: str | None = None,
+        goal_spec: str | None = None,
+        artifacts: list[dict[str, Any]] | None = None,
+        done_items: list[str] | None = None,
+        remaining_items: list[str] | None = None,
+        deferred_items: list[dict[str, str]] | None = None,
+        current_stage: str | None = None,
+        final_review: bool | None = None,
     ) -> dict[str, Any]:
+        req_caps: set[str] = set()
+        if goal is not None or goal_spec is not None:
+            req_caps.add("goal_spec")
+        if artifacts is not None:
+            req_caps.add("artifacts")
+        checked = self.ensure_server_supports_features(req_caps, timeout=min(10.0, timeout))
+
         payload: dict[str, Any] = {
             "actor": actor,
             "expected_turn_seq": expected_turn_seq,
@@ -703,12 +793,32 @@ class ReviewClient:
             payload["subtask"] = subtask
         if client_name is not None:
             payload["client_name"] = client_name
-        return self._request(
+        if expected_state_version is not None:
+            payload["expected_state_version"] = expected_state_version
+        if goal is not None:
+            payload["goal"] = goal
+        if goal_spec is not None:
+            payload["goal_spec"] = goal_spec
+        if artifacts is not None:
+            payload["artifacts"] = artifacts
+        if done_items is not None:
+            payload["done_items"] = done_items
+        if remaining_items is not None:
+            payload["remaining_items"] = remaining_items
+        if deferred_items is not None:
+            payload["deferred_items"] = deferred_items
+        if current_stage is not None:
+            payload["current_stage"] = current_stage
+        if final_review is not None:
+            payload["final_review"] = final_review
+        res = self._request(
             "POST",
             f"/api/rooms/{room_id}/progress",
             payload=payload,
             timeout=timeout,
         )
+        self._verify_post_response_features(req_caps, checked, res.get("project"))
+        return res
 
     def send_turn(
         self,
@@ -725,12 +835,23 @@ class ReviewClient:
         request_id: str | None = None,
         *,
         expected_state_version: int | None = None,
+        goal: str | None = None,
+        goal_spec: str | None = None,
+        artifacts: list[dict[str, Any]] | None = None,
+        verified_artifact_keys: list[str] | None = None,
         done_items: list[str] | None = None,
         remaining_items: list[str] | None = None,
         deferred_items: list[dict[str, str]] | None = None,
         current_stage: str | None = None,
         final_review: bool | None = None,
     ) -> dict[str, Any]:
+        req_caps: set[str] = set()
+        if goal is not None or goal_spec is not None:
+            req_caps.add("goal_spec")
+        if artifacts is not None or verified_artifact_keys is not None:
+            req_caps.add("artifacts")
+        checked = self.ensure_server_supports_features(req_caps)
+
         payload: dict[str, Any] = {
             "actor": actor,
             "expected_turn_seq": expected_turn_seq,
@@ -749,6 +870,14 @@ class ReviewClient:
             payload["seen_operator_msg_id"] = seen_operator_msg_id
         if expected_state_version is not None:
             payload["expected_state_version"] = expected_state_version
+        if goal is not None:
+            payload["goal"] = goal
+        if goal_spec is not None:
+            payload["goal_spec"] = goal_spec
+        if artifacts is not None:
+            payload["artifacts"] = artifacts
+        if verified_artifact_keys is not None:
+            payload["verified_artifact_keys"] = verified_artifact_keys
         if done_items is not None:
             payload["done_items"] = done_items
         if remaining_items is not None:
@@ -759,7 +888,9 @@ class ReviewClient:
             payload["current_stage"] = current_stage
         if final_review is not None:
             payload["final_review"] = final_review
-        return self._request("POST", f"/api/rooms/{room_id}/turns", payload=payload)
+        res = self._request("POST", f"/api/rooms/{room_id}/turns", payload=payload)
+        self._verify_post_response_features(req_caps, checked, res.get("project"))
+        return res
 
     def send_operator_message(
         self,
@@ -791,6 +922,8 @@ class ReviewClient:
         remaining_items: list[str],
         done_items: list[str] | None = None,
         deferred_items: list[dict[str, str]] | None = None,
+        goal_spec: str | None = None,
+        artifacts: list[dict[str, Any]] | None = None,
         current_stage: str | None = None,
         subtask: str | None = None,
         developer_client: str = "Antigravity",
@@ -802,6 +935,13 @@ class ReviewClient:
         initial_turn: dict[str, Any] | None = None,
         request_id: str | None = None,
     ) -> dict[str, Any]:
+        req_caps: set[str] = set()
+        if goal_spec is not None:
+            req_caps.add("goal_spec")
+        if artifacts is not None:
+            req_caps.add("artifacts")
+        checked = self.ensure_server_supports_features(req_caps)
+
         payload: dict[str, Any] = {
             "title": title,
             "goal": goal,
@@ -809,6 +949,10 @@ class ReviewClient:
             "developer_client": developer_client,
             "final_review": final_review,
         }
+        if goal_spec is not None:
+            payload["goal_spec"] = goal_spec
+        if artifacts is not None:
+            payload["artifacts"] = artifacts
         if done_items is not None:
             payload["done_items"] = done_items
         if deferred_items is not None:
@@ -829,7 +973,9 @@ class ReviewClient:
             payload["initial_turn"] = initial_turn
         if request_id is not None:
             payload["request_id"] = request_id
-        return self._request("POST", "/api/projects", payload=payload)["project"]
+        proj = self._request("POST", "/api/projects", payload=payload)["project"]
+        self._verify_post_response_features(req_caps, checked, proj)
+        return proj
 
     def join_project(
         self,
@@ -859,6 +1005,9 @@ class ReviewClient:
         details: str = "",
         action: str = "review",
         deferred_items: list[dict[str, str]] | None = None,
+        goal: str | None = None,
+        goal_spec: str | None = None,
+        artifacts: list[dict[str, Any]] | None = None,
         current_stage: str | None = None,
         subtask: str | None = None,
         title: str | None = None,
@@ -867,6 +1016,13 @@ class ReviewClient:
         room_id: str | None = None,
         request_id: str | None = None,
     ) -> dict[str, Any]:
+        req_caps: set[str] = set()
+        if goal is not None or goal_spec is not None:
+            req_caps.add("goal_spec")
+        if artifacts is not None:
+            req_caps.add("artifacts")
+        checked = self.ensure_server_supports_features(req_caps)
+
         req_id = request_id or f"rev-{uuid.uuid4().hex}"
         payload: dict[str, Any] = {
             "expected_state_version": expected_state_version,
@@ -882,6 +1038,12 @@ class ReviewClient:
                 "request_id": req_id,
             },
         }
+        if goal is not None:
+            payload["goal"] = goal
+        if goal_spec is not None:
+            payload["goal_spec"] = goal_spec
+        if artifacts is not None:
+            payload["artifacts"] = artifacts
         if deferred_items is not None:
             payload["deferred_items"] = deferred_items
         if current_stage is not None:
@@ -894,7 +1056,9 @@ class ReviewClient:
             payload["developer_client"] = client_name
         if room_id is not None:
             payload["room_id"] = room_id
-        return self._request("POST", f"/api/projects/{project_id}/reviews", payload=payload)
+        res = self._request("POST", f"/api/projects/{project_id}/reviews", payload=payload)
+        self._verify_post_response_features(req_caps, checked, res.get("project"))
+        return res
 
     def update_project_progress(
         self,
@@ -905,6 +1069,9 @@ class ReviewClient:
         expected_turn_seq: int | None = None,
         subtask: str | None = None,
         current_stage: str | None = None,
+        goal: str | None = None,
+        goal_spec: str | None = None,
+        artifacts: list[dict[str, Any]] | None = None,
         done_items: list[str] | None = None,
         remaining_items: list[str] | None = None,
         deferred_items: list[dict[str, str]] | None = None,
@@ -913,6 +1080,13 @@ class ReviewClient:
         client_name: str | None = None,
         timeout: float = 30.0,
     ) -> dict[str, Any]:
+        req_caps: set[str] = set()
+        if goal is not None or goal_spec is not None:
+            req_caps.add("goal_spec")
+        if artifacts is not None:
+            req_caps.add("artifacts")
+        checked = self.ensure_server_supports_features(req_caps, timeout=min(10.0, timeout))
+
         payload: dict[str, Any] = {
             "actor": actor,
             "claim": claim,
@@ -927,6 +1101,12 @@ class ReviewClient:
             payload["subtask"] = subtask
         if current_stage is not None:
             payload["current_stage"] = current_stage
+        if goal is not None:
+            payload["goal"] = goal
+        if goal_spec is not None:
+            payload["goal_spec"] = goal_spec
+        if artifacts is not None:
+            payload["artifacts"] = artifacts
         if done_items is not None:
             payload["done_items"] = done_items
         if remaining_items is not None:
@@ -937,12 +1117,14 @@ class ReviewClient:
             payload["final_review"] = final_review
         if client_name is not None:
             payload["client_name"] = client_name
-        return self._request(
+        res = self._request(
             "POST",
             f"/api/projects/{project_id}/progress",
             payload=payload,
             timeout=timeout,
         )
+        self._verify_post_response_features(req_caps, checked, res.get("project"))
+        return res
 
     def send_project_turn(
         self,
@@ -958,6 +1140,10 @@ class ReviewClient:
         subtask: str | None = None,
         seen_operator_msg_id: int | None = None,
         expected_state_version: int | None = None,
+        goal: str | None = None,
+        goal_spec: str | None = None,
+        artifacts: list[dict[str, Any]] | None = None,
+        verified_artifact_keys: list[str] | None = None,
         done_items: list[str] | None = None,
         remaining_items: list[str] | None = None,
         deferred_items: list[dict[str, str]] | None = None,
@@ -965,6 +1151,13 @@ class ReviewClient:
         final_review: bool | None = None,
         request_id: str | None = None,
     ) -> dict[str, Any]:
+        req_caps: set[str] = set()
+        if goal is not None or goal_spec is not None:
+            req_caps.add("goal_spec")
+        if artifacts is not None or verified_artifact_keys is not None:
+            req_caps.add("artifacts")
+        checked = self.ensure_server_supports_features(req_caps)
+
         payload: dict[str, Any] = {
             "room_id": room_id,
             "actor": actor,
@@ -984,6 +1177,14 @@ class ReviewClient:
             payload["seen_operator_msg_id"] = seen_operator_msg_id
         if expected_state_version is not None:
             payload["expected_state_version"] = expected_state_version
+        if goal is not None:
+            payload["goal"] = goal
+        if goal_spec is not None:
+            payload["goal_spec"] = goal_spec
+        if artifacts is not None:
+            payload["artifacts"] = artifacts
+        if verified_artifact_keys is not None:
+            payload["verified_artifact_keys"] = verified_artifact_keys
         if done_items is not None:
             payload["done_items"] = done_items
         if remaining_items is not None:
@@ -994,7 +1195,9 @@ class ReviewClient:
             payload["current_stage"] = current_stage
         if final_review is not None:
             payload["final_review"] = final_review
-        return self._request("POST", f"/api/projects/{project_id}/turns", payload=payload)
+        res = self._request("POST", f"/api/projects/{project_id}/turns", payload=payload)
+        self._verify_post_response_features(req_caps, checked, res.get("project"))
+        return res
 
     def complete_project(
         self,
@@ -1042,6 +1245,35 @@ class ReviewClient:
         if target_role is not None:
             payload["target_role"] = target_role
         return self._request("POST", f"/api/projects/{project_id}/messages", payload=payload)
+
+    def pause_project(
+        self,
+        project_id: str,
+        reason: str | None = None,
+        timeout: float = 30.0,
+    ) -> dict[str, Any]:
+        checked = self.ensure_server_supports_features({"project_pause"}, timeout=min(10.0, timeout))
+        payload: dict[str, Any] = {"paused": True}
+        if reason is not None:
+            payload["reason"] = reason
+        res = self._request("POST", f"/api/projects/{project_id}/pause", payload=payload, timeout=timeout)
+        self._verify_post_response_features({"project_pause"}, checked, res.get("project"))
+        return res
+
+    def resume_project(
+        self,
+        project_id: str,
+        timeout: float = 30.0,
+    ) -> dict[str, Any]:
+        checked = self.ensure_server_supports_features({"project_pause"}, timeout=min(10.0, timeout))
+        res = self._request(
+            "POST",
+            f"/api/projects/{project_id}/resume",
+            payload={"paused": False},
+            timeout=timeout,
+        )
+        self._verify_post_response_features({"project_pause"}, checked, res.get("project"))
+        return res
 
     @contextmanager
     def stream_events(
@@ -1342,6 +1574,8 @@ class ReviewClient:
             return False
 
         # Author (`developer`):
+        if project.get("operator_paused") and project.get("active_room") is None:
+            return False
         if watched_room_id is None:
             active = project.get("active_room")
             if active is None:
@@ -1472,6 +1706,13 @@ class ReviewClient:
                 return None, fresh_proj, None
 
             # Author (`developer`):
+            if (
+                fresh_proj.get("status") != "completed"
+                and fresh_proj.get("operator_paused")
+                and fresh_proj.get("active_room") is None
+            ):
+                return None, fresh_proj, eff_watched_rid
+
             if eff_watched_rid is None:
                 if fresh_proj.get("status") == "completed":
                     return (

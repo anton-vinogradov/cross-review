@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+import hashlib
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -27,8 +28,46 @@ ROOM_API_RE = re.compile(r"^/api/rooms/([A-Za-z0-9._-]{2,64})(?:/([a-z-]+))?$")
 ROOM_PAGE_RE = re.compile(r"^/r/([A-Za-z0-9._-]{2,64})/?$")
 PROJECT_API_RE = re.compile(r"^/api/projects/([A-Za-z0-9._-]{2,64})(?:/([a-z-]+))?$")
 PROJECT_PAGE_RE = re.compile(r"^/p/([A-Za-z0-9._-]{2,64})/?$")
-MAX_BODY_BYTES = 262_144
+MAX_BODY_BYTES = 2 * 1024 * 1024
 AUTH_COOKIE_NAME = "xreview_auth"
+SERVER_CAPABILITIES = "goal_spec,artifacts,project_pause,site_skill"
+SKILL_BUNDLE_REL_PATHS = (
+    "SKILL.md",
+    "SKILL.ru.md",
+    "README.md",
+    "README.ru.md",
+    "agents/openai.yaml",
+    "bin/xreview",
+    "scripts/update.py",
+    "xreview/__init__.py",
+    "xreview/cli.py",
+    "xreview/client.py",
+    "xreview/store.py",
+    "xreview/server.py",
+    "xreview/ui.py",
+)
+SKILL_EXECUTABLE_REL_PATHS = ("bin/xreview", "scripts/update.py")
+
+
+def build_skill_bundle(skill_root: Path) -> dict[str, Any]:
+    files_meta: dict[str, dict[str, Any]] = {}
+    contents: dict[str, str] = {}
+    overall = hashlib.sha256()
+    for rel_path in SKILL_BUNDLE_REL_PATHS:
+        full_path = skill_root / rel_path
+        if not full_path.is_file():
+            continue
+        raw = full_path.read_bytes()
+        f_hash = hashlib.sha256(raw).hexdigest()
+        overall.update(f"{rel_path}:{f_hash}\n".encode("utf-8"))
+        files_meta[rel_path] = {"sha256": f_hash, "size": len(raw)}
+        contents[rel_path] = raw.decode("utf-8")
+    return {
+        "skill_hash": overall.hexdigest(),
+        "files": files_meta,
+        "contents": contents,
+        "executable": [p for p in SKILL_EXECUTABLE_REL_PATHS if p in files_meta],
+    }
 
 
 @dataclass(frozen=True)
@@ -157,6 +196,7 @@ class ReviewHTTPApp:
         version: str | None = None,
         sse_keepalive_sec: float = 15.0,
         stop_event: threading.Event | None = None,
+        skill_root: Path | None = None,
     ) -> None:
         self.store = store
         self.require_write_auth = require_write_auth
@@ -165,6 +205,9 @@ class ReviewHTTPApp:
         self.version = version or resolve_app_version()
         self.sse_keepalive_sec = sse_keepalive_sec
         self.stop_event = stop_event or threading.Event()
+        self.skill_root = skill_root or Path(__file__).resolve().parent.parent
+        self._skill_bundle = build_skill_bundle(self.skill_root)
+        self.skill_hash: str = str(self._skill_bundle["skill_hash"])
 
     def dispatch(
         self,
@@ -176,6 +219,8 @@ class ReviewHTTPApp:
     ) -> HttpResponse | SseStreamResponse:
         res = self._dispatch_inner(method, raw_path, headers, body, abort_check=abort_check)
         res.headers["X-XReview-Version"] = self.version
+        res.headers["X-XReview-Skill-Hash"] = self.skill_hash
+        res.headers["X-XReview-Capabilities"] = SERVER_CAPABILITIES
         return res
 
     def _dispatch_inner(
@@ -195,6 +240,36 @@ class ReviewHTTPApp:
         try:
             if method == "GET" and path == "/api/health":
                 return _json_response(200, {"status": "ok", "version": self.version})
+
+            if method == "GET" and path in ("/SKILL.md", "/SKILL.ru.md"):
+                rel_doc = path.lstrip("/")
+                doc_text = self._skill_bundle["contents"].get(rel_doc)
+                if doc_text is None:
+                    return _json_response(404, {"code": "not_found", "error": f"{rel_doc} not found"})
+                return HttpResponse(
+                    status=200,
+                    headers={
+                        "Content-Type": "text/markdown; charset=utf-8",
+                        "Cache-Control": "no-store",
+                        "X-Content-Type-Options": "nosniff",
+                    },
+                    body=doc_text.encode("utf-8"),
+                )
+
+            if path == "/api/skill":
+                if method != "GET":
+                    return _json_response(405, {"code": "method_not_allowed", "error": "Method not allowed"})
+                inc_raw = (query.get("include_files") or ["0"])[0].strip().lower()
+                include_files = inc_raw in ("1", "true", "yes")
+                skill_payload: dict[str, Any] = {
+                    "version": self.version,
+                    "skill_hash": self.skill_hash,
+                    "files": self._skill_bundle["files"],
+                    "executable": self._skill_bundle["executable"],
+                }
+                if include_files:
+                    skill_payload["contents"] = self._skill_bundle["contents"]
+                return _json_response(200, skill_payload)
 
             if method == "GET" and path == "/favicon.svg":
                 return HttpResponse(
@@ -348,6 +423,28 @@ class ReviewHTTPApp:
 
                 if method != "POST":
                     return _json_response(405, {"code": "method_not_allowed", "error": "Method not allowed"})
+
+                if proj_action in ("pause", "resume"):
+                    self._verify_browser_origin(headers)
+                    pause_payload = (
+                        self._parse_json_body(headers, body)
+                        if body.strip()
+                        else {}
+                    )
+                    patched_pause = dict(pause_payload)
+                    if proj_action == "resume":
+                        patched_pause["paused"] = False
+                    elif "paused" not in patched_pause:
+                        patched_pause["paused"] = True
+                    return _json_response(
+                        200,
+                        self.store.set_project_paused(
+                            project_id,
+                            patched_pause,
+                            token=read_token,
+                            require_auth=(self.require_write_auth or self.require_read_auth),
+                        ),
+                    )
 
                 payload = self._parse_json_body(headers, body)
                 if proj_action == "join":
@@ -739,7 +836,10 @@ class ReviewHTTPApp:
 
     def _parse_json_body(self, headers: Mapping[str, str], body: bytes) -> dict[str, Any]:
         if len(body) > MAX_BODY_BYTES:
-            raise ValidationError("request body exceeds 256 KiB limit")
+            raise ValidationError(
+                f"request body ({len(body)} bytes) exceeds {MAX_BODY_BYTES} byte limit; "
+                "omit unchanged artifact 'content' fields when updating by key"
+            )
         ctype = _get_header(headers, "Content-Type") or ""
         if not ctype.lower().startswith("application/json"):
             raise ValidationError("Content-Type must be application/json")
@@ -837,9 +937,18 @@ def make_handler_class(app: ReviewHTTPApp) -> type[BaseHTTPRequestHandler]:
                     413 if length > MAX_BODY_BYTES else 400,
                     {
                         "code": "payload_too_large" if length > MAX_BODY_BYTES else "bad_request",
-                        "error": "invalid or oversized Content-Length",
+                        "error": (
+                            f"request body ({length} bytes) exceeds {MAX_BODY_BYTES} byte limit; "
+                            "omit unchanged artifact 'content' fields when updating by key"
+                            if length > MAX_BODY_BYTES
+                            else "invalid Content-Length"
+                        ),
                     },
-                    extra_headers={"X-XReview-Version": app.version},
+                    extra_headers={
+                        "X-XReview-Version": app.version,
+                        "X-XReview-Skill-Hash": app.skill_hash,
+                        "X-XReview-Capabilities": SERVER_CAPABILITIES,
+                    },
                 )
             else:
                 body = self.rfile.read(length) if length > 0 else b""

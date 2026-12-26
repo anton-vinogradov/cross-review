@@ -7800,6 +7800,812 @@ vm.runInNewContext(uiCode, {
 """
         )
 
+    def test_legacy_projects_schema_migrates_goal_spec_artifacts_and_pause_columns(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            db_path = Path(tmp_str) / "legacy_proj.db"
+            conn = sqlite3.connect(str(db_path))
+            conn.executescript(
+                """
+                CREATE TABLE projects (
+                    project_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    goal TEXT NOT NULL DEFAULT '',
+                    current_stage TEXT NOT NULL DEFAULT '',
+                    developer_client TEXT NOT NULL,
+                    reviewer_client TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'active',
+                    completed_by TEXT,
+                    completion_summary TEXT NOT NULL DEFAULT '',
+                    done_items_json TEXT NOT NULL DEFAULT '[]',
+                    remaining_items_json TEXT NOT NULL DEFAULT '[]',
+                    deferred_items_json TEXT NOT NULL DEFAULT '[]',
+                    review_count INTEGER NOT NULL DEFAULT 0,
+                    active_room_id TEXT,
+                    state_version INTEGER NOT NULL DEFAULT 1,
+                    event_seq INTEGER NOT NULL DEFAULT 0,
+                    create_request_id TEXT,
+                    create_payload_hash TEXT,
+                    complete_request_id TEXT,
+                    complete_payload_hash TEXT,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    completed_at REAL
+                );
+                INSERT INTO projects (
+                    project_id, title, goal, current_stage, developer_client, reviewer_client,
+                    done_items_json, remaining_items_json, created_at, updated_at
+                ) VALUES (
+                    'leg-p1', 'Legacy Project', 'Original headline goal', 'Stage 1',
+                    'Antigravity', 'Codex', '[]', '["Stage 1"]', 100.0, 100.0
+                );
+                """
+            )
+            conn.close()
+
+            store = ReviewStore(db_path)
+            try:
+                proj = store.get_project("leg-p1")
+                self.assertEqual(proj["goal"], "Original headline goal")
+                self.assertEqual(proj["goal_spec"], "")
+                self.assertEqual(proj["artifacts"], [])
+                self.assertFalse(proj["operator_paused"])
+                self.assertEqual(proj["pause_reason"], "")
+                self.assertIsNone(proj["paused_at"])
+                self.assertEqual(proj["phase"], "developing")
+            finally:
+                store.close()
+
+    def test_artifact_updates_preserve_omitted_content_clear_empty_string_and_stabilize_updated_at(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            now = [1_000.0]
+            store = ReviewStore(Path(tmp_str) / "art_merge.db", clock=lambda: now[0])
+            try:
+                p0 = store.create_project(
+                    {
+                        "project_id": "p-art",
+                        "title": "Artifact Merge",
+                        "goal": "Keep artifacts accurate across stages",
+                        "goal_spec": "## Outcome\n- Accurate live artifacts\n- Verified completion gate",
+                        "developer_client": "Antigravity",
+                        "remaining_items": ["Stage 1", "Stage 2"],
+                        "artifacts": [
+                            {
+                                "key": "spec",
+                                "title": "Formal Specification",
+                                "status": "ready",
+                                "summary": "Approved spec v1",
+                                "location": "docs/spec.md",
+                                "content": "## Spec v1\nAll invariants listed.",
+                            },
+                            {
+                                "key": "api",
+                                "title": "HTTP API",
+                                "status": "in_progress",
+                                "summary": "Endpoints in progress",
+                                "content": "## API Draft\nWork in progress.",
+                            },
+                        ],
+                    }
+                )
+                self.assertEqual(p0["goal_spec"], "## Outcome\n- Accurate live artifacts\n- Verified completion gate")
+                self.assertEqual(p0["artifacts"][0]["updated_at"], 1_000.0)
+                self.assertEqual(p0["artifacts"][1]["updated_at"], 1_000.0)
+
+                # Omitting `content` preserves stored Markdown; untouched `spec` keeps `updated_at == 1000.0`.
+                now[0] = 1_050.0
+                p1 = store.update_project_progress(
+                    "p-art",
+                    {
+                        "actor": "author",
+                        "expected_state_version": p0["state_version"],
+                        "artifacts": [
+                            {
+                                "key": "spec",
+                                "title": "Formal Specification",
+                                "status": "ready",
+                                "summary": "Approved spec v1",
+                                "location": "docs/spec.md",
+                            },
+                            {
+                                "key": "api",
+                                "title": "HTTP API",
+                                "status": "ready",
+                                "summary": "Endpoints ready for review",
+                            },
+                        ],
+                    },
+                )["project"]
+                self.assertEqual(p1["artifacts"][0]["content"], "## Spec v1\nAll invariants listed.")
+                self.assertEqual(p1["artifacts"][0]["updated_at"], 1_000.0)
+                self.assertEqual(p1["artifacts"][1]["content"], "## API Draft\nWork in progress.")
+                self.assertEqual(p1["artifacts"][1]["updated_at"], 1_050.0)
+
+                # Explicit `"content": ""` clears content; deleting `spec` and re-adding it later does NOT resurrect old content.
+                now[0] = 1_100.0
+                p2 = store.update_project_progress(
+                    "p-art",
+                    {
+                        "actor": "author",
+                        "expected_state_version": p1["state_version"],
+                        "artifacts": [
+                            {
+                                "key": "api",
+                                "title": "HTTP API",
+                                "status": "ready",
+                                "summary": "Endpoints ready for review",
+                                "content": "",
+                            }
+                        ],
+                    },
+                )["project"]
+                self.assertEqual([a["key"] for a in p2["artifacts"]], ["api"])
+                self.assertEqual(p2["artifacts"][0]["content"], "")
+                self.assertFalse(p2["artifacts"][0]["has_content"])
+
+                now[0] = 1_150.0
+                p3 = store.update_project_progress(
+                    "p-art",
+                    {
+                        "actor": "author",
+                        "expected_state_version": p2["state_version"],
+                        "artifacts": [
+                            {
+                                "key": "spec",
+                                "title": "Formal Specification Recreated",
+                                "status": "planned",
+                                "summary": "Fresh spec placeholder",
+                            }
+                        ],
+                    },
+                )["project"]
+                self.assertEqual(p3["artifacts"][0]["content"], "")
+                self.assertFalse(p3["artifacts"][0]["has_content"])
+            finally:
+                store.close()
+
+    def test_author_cannot_self_verify_artifact_and_editing_verified_artifact_resets_status_to_ready(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            now = [2_000.0]
+            harness = SwappableServerHarness(Path(tmp_str) / "art_ver.db", clock=lambda: now[0])
+            try:
+                client = harness.client()
+                with self.assertRaises(RemoteAPIError) as bad_create:
+                    client.create_project(
+                        title="Bad Self Verify",
+                        goal="Test author self-verify rejection",
+                        remaining_items=["Stage 1"],
+                        artifacts=[
+                            {
+                                "key": "spec",
+                                "title": "Spec",
+                                "status": "verified",
+                                "summary": "Cannot self-verify",
+                            }
+                        ],
+                    )
+                self.assertEqual(bad_create.exception.status, 400)
+
+                proj = client.create_project(
+                    project_id="p-ver",
+                    room_id="r-ver-1",
+                    title="Verification Rules",
+                    goal="Enforce reviewer verification",
+                    remaining_items=["Stage 1", "Stage 2"],
+                    artifacts=[
+                        {
+                            "key": "spec",
+                            "title": "Architecture Spec",
+                            "status": "ready",
+                            "summary": "Spec ready",
+                            "content": "v1 content",
+                        },
+                        {
+                            "key": "ui",
+                            "title": "Web UI",
+                            "status": "planned",
+                            "summary": "Planned for Stage 2",
+                        },
+                    ],
+                    initial_turn={"summary_primary": "Opened Stage 1", "summary_next": "Verify spec"},
+                )
+
+                # Reviewer cannot verify a `planned` artifact (`ui`) or verify without `expected_state_version`.
+                with self.assertRaises(RemoteAPIError) as missing_ver:
+                    client.send_project_turn(
+                        project_id="p-ver",
+                        room_id="r-ver-1",
+                        actor="reviewer",
+                        expected_turn_seq=1,
+                        action="return",
+                        summary_primary="Missing version",
+                        summary_next="Fix",
+                        verified_artifact_keys=["spec"],
+                    )
+                self.assertEqual(missing_ver.exception.status, 400)
+
+                with self.assertRaises(RemoteAPIError) as unfin_ver:
+                    client.send_project_turn(
+                        project_id="p-ver",
+                        room_id="r-ver-1",
+                        actor="reviewer",
+                        expected_turn_seq=1,
+                        expected_state_version=proj["state_version"],
+                        action="return",
+                        summary_primary="Cannot verify planned",
+                        summary_next="Fix",
+                        verified_artifact_keys=["ui"],
+                    )
+                self.assertEqual(unfin_ver.exception.status, 400)
+
+                # Reviewer explicitly verifies `spec` while closing intermediate Review #1 (`done`).
+                now[0] = 2_030.0
+                rev_done = client.send_project_turn(
+                    project_id="p-ver",
+                    room_id="r-ver-1",
+                    actor="reviewer",
+                    expected_turn_seq=1,
+                    expected_state_version=proj["state_version"],
+                    seen_operator_msg_id=0,
+                    action="done",
+                    summary_primary="Spec verified",
+                    summary_next="Build UI",
+                    verified_artifact_keys=["spec"],
+                )["project"]
+                self.assertEqual(rev_done["phase"], "developing")
+                art_by_key = {a["key"]: a for a in rev_done["artifacts"]}
+                self.assertEqual(art_by_key["spec"]["status"], "verified")
+                self.assertEqual(art_by_key["spec"]["updated_at"], 2_030.0)
+                self.assertEqual(art_by_key["ui"]["status"], "planned")
+
+                # Author re-sending unchanged `spec` as `verified` preserves `verified` and `updated_at`;
+                # modifying `spec` while sending `status="verified"` automatically downgrades it to `ready`!
+                now[0] = 2_060.0
+                kept = client.update_project_progress(
+                    project_id="p-ver",
+                    actor="author",
+                    expected_state_version=rev_done["state_version"],
+                    artifacts=[
+                        {
+                            "key": "spec",
+                            "title": "Architecture Spec",
+                            "status": "verified",
+                            "summary": "Spec ready",
+                        },
+                        {
+                            "key": "ui",
+                            "title": "Web UI",
+                            "status": "in_progress",
+                            "summary": "Building UI",
+                        },
+                    ],
+                )["project"]
+                kept_spec = {a["key"]: a for a in kept["artifacts"]}["spec"]
+                self.assertEqual(kept_spec["status"], "verified")
+                self.assertEqual(kept_spec["updated_at"], 2_030.0)
+
+                now[0] = 2_090.0
+                downgraded = client.update_project_progress(
+                    project_id="p-ver",
+                    actor="author",
+                    expected_state_version=kept["state_version"],
+                    artifacts=[
+                        {
+                            "key": "spec",
+                            "title": "Architecture Spec",
+                            "status": "verified",
+                            "summary": "Spec edited in Stage 2",
+                            "content": "v2 modified content",
+                        },
+                        {
+                            "key": "ui",
+                            "title": "Web UI",
+                            "status": "ready",
+                            "summary": "UI ready",
+                        },
+                    ],
+                )["project"]
+                down_spec = {a["key"]: a for a in downgraded["artifacts"]}["spec"]
+                self.assertEqual(down_spec["status"], "ready")
+                self.assertEqual(down_spec["updated_at"], 2_090.0)
+            finally:
+                harness.close()
+
+    def test_unfinished_artifacts_block_final_review_and_project_completion_atomically(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            harness = SwappableServerHarness(Path(tmp_str) / "art_gate.db")
+            try:
+                client = harness.client()
+                p = client.create_project(
+                    project_id="p-gate",
+                    title="Completion Gate",
+                    goal="Never close with unfinished artifacts",
+                    remaining_items=["Stage 1"],
+                    artifacts=[
+                        {
+                            "key": "code",
+                            "title": "Implementation",
+                            "status": "ready",
+                            "summary": "Code ready",
+                        },
+                        {
+                            "key": "tests",
+                            "title": "Regression Suite",
+                            "status": "in_progress",
+                            "summary": "Still writing tests",
+                        },
+                    ],
+                )
+
+                # 1. Opening `final_review=True` while `tests` is `in_progress` fails atomically without creating a room.
+                with self.assertRaises(RemoteAPIError) as err_final_open:
+                    client.start_project_review(
+                        project_id="p-gate",
+                        expected_state_version=p["state_version"],
+                        done_items=["Stage 1"],
+                        remaining_items=[],
+                        final_review=True,
+                        summary_primary="Premature final review",
+                        summary_next="Approve",
+                    )
+                self.assertEqual(err_final_open.exception.status, 400)
+                self.assertEqual(client.get_project("p-gate")["review_count"], 0)
+
+                # 2. `complete_project` while `tests` is `in_progress` fails atomically.
+                p_map_done = client.update_project_progress(
+                    project_id="p-gate",
+                    actor="author",
+                    expected_state_version=p["state_version"],
+                    done_items=["Stage 1"],
+                    remaining_items=[],
+                )["project"]
+                with self.assertRaises(RemoteAPIError) as err_comp:
+                    client.complete_project(
+                        project_id="p-gate",
+                        actor="author",
+                        expected_state_version=p_map_done["state_version"],
+                        summary_primary="Premature close",
+                    )
+                self.assertEqual(err_comp.exception.status, 400)
+                self.assertEqual(client.get_project("p-gate")["status"], "active")
+
+                # 3. Once `tests` reaches `ready`, final review opens and final reviewer `done` promotes all `ready -> verified`!
+                rev_opened = client.start_project_review(
+                    project_id="p-gate",
+                    room_id="r-gate-final",
+                    expected_state_version=p_map_done["state_version"],
+                    done_items=["Stage 1"],
+                    remaining_items=[],
+                    final_review=True,
+                    artifacts=[
+                        {
+                            "key": "code",
+                            "title": "Implementation",
+                            "status": "ready",
+                            "summary": "Code ready",
+                        },
+                        {
+                            "key": "tests",
+                            "title": "Regression Suite",
+                            "status": "ready",
+                            "summary": "All tests passing",
+                        },
+                    ],
+                    summary_primary="Ready for final review",
+                    summary_next="Verify and close",
+                )
+                done_res = client.send_project_turn(
+                    project_id="p-gate",
+                    room_id="r-gate-final",
+                    actor="reviewer",
+                    expected_turn_seq=1,
+                    seen_operator_msg_id=0,
+                    action="done",
+                    summary_primary="All artifacts verified and goal achieved",
+                    summary_next="Completed",
+                )["project"]
+                self.assertEqual(done_res["status"], "completed")
+                self.assertTrue(done_res["approved_by_reviewer"])
+                self.assertEqual(
+                    [a["status"] for a in done_res["artifacts"]],
+                    ["verified", "verified"],
+                )
+                # Closed final review's frozen `map_snapshot` also records `verified` statuses:
+                self.assertEqual(
+                    [a["status"] for a in done_res["latest_room"]["map_snapshot"]["artifacts"]],
+                    ["verified", "verified"],
+                )
+
+                # 4. Separate check: author `complete_project` on ready artifacts leaves them `ready` (not `verified`).
+                p_auth = client.create_project(
+                    project_id="p-auth-close",
+                    title="Author Close",
+                    goal="Author closes without reviewer verification",
+                    remaining_items=["Stage 1"],
+                    artifacts=[
+                        {
+                            "key": "doc",
+                            "title": "Doc",
+                            "status": "ready",
+                            "summary": "Ready doc",
+                        }
+                    ],
+                )
+                closed_by_auth = client.complete_project(
+                    project_id="p-auth-close",
+                    actor="author",
+                    expected_state_version=p_auth["state_version"],
+                    done_items=["Stage 1"],
+                    remaining_items=[],
+                    summary_primary="Closed by author",
+                )["project"]
+                self.assertEqual(closed_by_auth["status"], "completed")
+                self.assertFalse(closed_by_auth["approved_by_reviewer"])
+                self.assertEqual(closed_by_auth["artifacts"][0]["status"], "ready")
+            finally:
+                harness.close()
+
+    def test_summary_views_omit_artifact_content_while_detail_views_include_content_and_freeze_closed_review_snapshots(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            harness = SwappableServerHarness(tmp / "views.db")
+            state_dir = tmp / "cli-state"
+            try:
+                rc_start, docs_start = self._run_cli(
+                    harness,
+                    state_dir,
+                    ["start"],
+                    payload={
+                        "project_id": "p-views",
+                        "room_id": "r-views-1",
+                        "title": "Views & Snapshots",
+                        "goal": "Keep list payloads compact",
+                        "goal_spec": "Spec v1",
+                        "remaining_items": ["Stage 1", "Stage 2"],
+                        "artifacts": [
+                            {
+                                "key": "report",
+                                "title": "Audit Report",
+                                "status": "ready",
+                                "summary": "Stage 1 report",
+                                "content": "FULL_MARKDOWN_REPORT_BODY_V1",
+                            }
+                        ],
+                        "summary": "Opened Review 1",
+                        "next": "Review Stage 1",
+                    },
+                )
+                self.assertEqual(rc_start, 0)
+                # Compact CLI mutation output omits `content` while keeping `has_content: True`:
+                cli_art = docs_start[0]["project"]["artifacts"][0]
+                self.assertNotIn("content", cli_art)
+                self.assertTrue(cli_art["has_content"])
+
+                # `bin/xreview status /p/p-views` returns full `content`:
+                rc_st, docs_st = self._run_cli(
+                    harness,
+                    state_dir,
+                    ["status", "http://127.0.0.1:8765/p/p-views"],
+                )
+                self.assertEqual(rc_st, 0)
+                self.assertEqual(
+                    docs_st[0]["project"]["artifacts"][0]["content"],
+                    "FULL_MARKDOWN_REPORT_BODY_V1",
+                )
+
+                # `GET /api/projects` list omits `content` while keeping `has_content`:
+                client = harness.client()
+                listed = client.list_projects()
+                self.assertEqual(len(listed), 1)
+                self.assertNotIn("content", listed[0]["artifacts"][0])
+                self.assertTrue(listed[0]["artifacts"][0]["has_content"])
+
+                # Close Review 1, then modify `goal_spec` and `artifacts` in Stage 2 -> Review 1's `map_snapshot` stays frozen!
+                client.send_project_turn(
+                    project_id="p-views",
+                    room_id="r-views-1",
+                    actor="reviewer",
+                    expected_turn_seq=1,
+                    seen_operator_msg_id=0,
+                    action="done",
+                    summary_primary="Approved R1",
+                    summary_next="Proceed to Stage 2",
+                )
+                p_after_r1 = client.get_project("p-views")
+                client.update_project_progress(
+                    project_id="p-views",
+                    actor="author",
+                    expected_state_version=p_after_r1["state_version"],
+                    goal_spec="Spec v2 updated",
+                    artifacts=[
+                        {
+                            "key": "report",
+                            "title": "Audit Report v2",
+                            "status": "in_progress",
+                            "summary": "Rewriting report",
+                            "content": "FULL_MARKDOWN_REPORT_BODY_V2",
+                        }
+                    ],
+                )
+                p_stage2 = client.get_project("p-views")
+                self.assertEqual(p_stage2["goal_spec"], "Spec v2 updated")
+                r1_snap = p_stage2["reviews"][0]["map_snapshot"]
+                self.assertEqual(r1_snap["goal_spec"], "Spec v1")
+                self.assertEqual(r1_snap["artifacts"][0]["title"], "Audit Report")
+                self.assertNotIn("content", r1_snap["artifacts"][0])
+            finally:
+                harness.close()
+
+    def test_large_cyrillic_multi_artifact_payload_succeeds_under_2mib_body_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            harness = SwappableServerHarness(Path(tmp_str) / "large_utf8.db")
+            try:
+                client = harness.client()
+                cyrillic_block = ("Раздел спецификации и проверки инвариантов хранилища. " * 280)[:15_000]
+                large_artifacts = [
+                    {
+                        "key": f"art-{idx}",
+                        "title": f"Артефакт этапа № {idx}",
+                        "status": "ready",
+                        "summary": f"Подробный актуальный артефакт № {idx}",
+                        "content": cyrillic_block,
+                    }
+                    for idx in range(12)
+                ]
+                # 12 * ~28 KB UTF-8 > 330 KB (exceeds the old 256 KiB limit, well within 2 MiB)
+                created = client.create_project(
+                    project_id="p-large",
+                    title="Крупный пакет артефактов",
+                    goal="Хранить до 30 актуальных артефактов на русском языке",
+                    goal_spec="Формальное описание цели " * 120,
+                    remaining_items=["Этап 1"],
+                    artifacts=large_artifacts,
+                )
+                self.assertEqual(len(created["artifacts"]), 12)
+                self.assertEqual(len(created["artifacts"][11]["content"]), len(cyrillic_block))
+            finally:
+                harness.close()
+
+    def test_client_rejects_goal_spec_and_artifacts_before_creating_stripped_project_on_old_server(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            calls: list[tuple[str, str]] = []
+
+            def _old_server_transport(
+                method: str,
+                path: str,
+                headers: dict[str, str],
+                body: bytes | None,
+                timeout: float,
+            ) -> tuple[int, bytes]:
+                calls.append((method, path))
+                if method == "GET" and path == "/api/health":
+                    return 200, b'{"status":"ok","version":"old-1642649"}'
+                raise AssertionError(f"POST must never be sent to an outdated server: {method} {path}")
+
+            old_client: ReviewClient | None = None
+
+            def _make_old_client(base_url: str = "http://127.0.0.1:8765", token: str | None = None) -> ReviewClient:
+                nonlocal old_client
+                c = ReviewClient(base_url=base_url, token=token)
+
+                def _wrapped_transport(
+                    method: str,
+                    path: str,
+                    headers: dict[str, str],
+                    body: bytes | None,
+                    timeout: float,
+                ) -> tuple[int, bytes]:
+                    # Simulate old HTTP server headers (X-XReview-Version present, X-XReview-Capabilities absent).
+                    c._capture_response_headers({"X-XReview-Version": "1" * 40})
+                    return _old_server_transport(method, path, headers, body, timeout)
+
+                c._transport = _wrapped_transport
+                old_client = c
+                return c
+
+            cfg_dir = tmp / "old-srv-cfg"
+            cfg_dir.mkdir()
+            pf = tmp / "start-new-fields.json"
+            pf.write_text(
+                json.dumps(
+                    {
+                        "server": "http://127.0.0.1:8765",
+                        "title": "New Project on Old Server",
+                        "goal": "Headline",
+                        "goal_spec": "Detailed spec that old server would drop",
+                        "remaining_items": ["Stage 1"],
+                        "artifacts": [
+                            {
+                                "key": "spec",
+                                "title": "Spec",
+                                "status": "ready",
+                                "summary": "Ready",
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with (
+                patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir)}, clear=False),
+                patch.object(cli, "ReviewClient", side_effect=_make_old_client),
+            ):
+                with self.assertRaises(RemoteAPIError) as err:
+                    cli.main(["start", "--payload-file", str(pf)])
+            self.assertEqual(err.exception.status, 501)
+            self.assertEqual(err.exception.code, "feature_not_supported")
+            self.assertEqual(calls, [("GET", "/api/health")])
+            self.assertIsNotNone(old_client)
+            # Pending request journal was cleaned up on 501 so no stale request_id remains:
+            state_files = list((cfg_dir / "state").glob("pending-*.json"))
+            self.assertEqual(state_files, [])
+
+    def test_checkpoint_pause_finishes_open_review_parks_author_without_bumping_state_version_and_wakes_on_resume(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            harness = SwappableServerHarness(Path(tmp_str) / "pause.db")
+            try:
+                author = harness.client()
+                reviewer = harness.client()
+                operator = harness.client()
+
+                proj = author.create_project(
+                    project_id="p-pause",
+                    room_id="r-pause-1",
+                    title="Checkpoint Pause",
+                    goal="Reach checkpoint cleanly and hold until resumed",
+                    remaining_items=["Stage 1", "Stage 2"],
+                    artifacts=[
+                        {
+                            "key": "plan",
+                            "title": "Stage Plan",
+                            "status": "ready",
+                            "summary": "Initial stage plan",
+                        }
+                    ],
+                    initial_turn={"summary_primary": "Opened Review 1", "summary_next": "Approve plan"},
+                )
+                ver_before_pause = proj["state_version"]
+
+                # 1. Operator requests pause while Review #1 is open:
+                #    `state_version` MUST NOT change, `phase` remains `"in_review"` with `operator_paused=True`.
+                paused_in_rev = operator.pause_project("p-pause", reason="Ждём подтверждения бюджета")["project"]
+                self.assertEqual(paused_in_rev["state_version"], ver_before_pause)
+                self.assertEqual(paused_in_rev["phase"], "in_review")
+                self.assertTrue(paused_in_rev["operator_paused"])
+                self.assertEqual(paused_in_rev["pause_reason"], "Ждём подтверждения бюджета")
+
+                # Start author background listener watching `r-pause-1`:
+                wake_holder: dict[str, Any] = {}
+                listener_started = threading.Event()
+
+                def _author_wait() -> None:
+                    listener_started.set()
+                    wake_holder["outcome"] = author.listen_for_project(
+                        "p-pause",
+                        role="author",
+                        watched_room_id="r-pause-1",
+                        overall_timeout_sec=4.0,
+                    )
+
+                wait_thread = threading.Thread(target=_author_wait, daemon=True)
+                wait_thread.start()
+                listener_started.wait(timeout=1.0)
+                time.sleep(0.08)
+
+                # 2. Active Review #1 is allowed to finish to its checkpoint (`done`):
+                done_r1 = reviewer.send_project_turn(
+                    project_id="p-pause",
+                    room_id="r-pause-1",
+                    actor="reviewer",
+                    expected_turn_seq=1,
+                    expected_state_version=ver_before_pause,
+                    seen_operator_msg_id=0,
+                    action="done",
+                    summary_primary="Plan approved",
+                    summary_next="Pause at checkpoint",
+                    verified_artifact_keys=["plan"],
+                )["project"]
+                self.assertEqual(done_r1["phase"], "paused")
+                self.assertTrue(done_r1["operator_paused"])
+                self.assertIsNone(done_r1["active_room"])
+
+                # Author listener MUST stay parked while `phase == "paused"`!
+                time.sleep(0.15)
+                self.assertTrue(wait_thread.is_alive())
+                self.assertNotIn("outcome", wake_holder)
+
+                # While paused at checkpoint: saving `progress` and `operator_messages` works,
+                # whereas opening Review #2 or completing the project is blocked with `409 project_paused`!
+                prog_while_paused = author.update_project_progress(
+                    project_id="p-pause",
+                    actor="author",
+                    expected_state_version=done_r1["state_version"],
+                    current_stage="На контрольной точке после Этапа 1",
+                )["project"]
+                self.assertEqual(prog_while_paused["phase"], "paused")
+                operator.send_project_operator_message("p-pause", text="Бюджет согласован, продолжаем!")
+
+                with self.assertRaises(RemoteAPIError) as blocked_rev:
+                    author.start_project_review(
+                        project_id="p-pause",
+                        expected_state_version=prog_while_paused["state_version"],
+                        done_items=["Stage 1"],
+                        remaining_items=["Stage 2"],
+                        summary_primary="Blocked while paused",
+                        summary_next="Review",
+                    )
+                self.assertEqual(blocked_rev.exception.status, 409)
+                self.assertEqual(blocked_rev.exception.code, "project_paused")
+
+                # 3. Operator resumes project -> `phase` becomes `"developing"` and sleeping author wakes immediately!
+                resumed = operator.resume_project("p-pause")["project"]
+                self.assertEqual(resumed["phase"], "developing")
+                self.assertFalse(resumed["operator_paused"])
+                self.assertEqual(resumed["pause_reason"], "")
+
+                wait_thread.join(timeout=2.0)
+                self.assertFalse(wait_thread.is_alive())
+                self.assertEqual(wake_holder["outcome"]["event"], "ball_ready")
+                self.assertEqual(wake_holder["outcome"]["project"]["phase"], "developing")
+                self.assertEqual(wake_holder["outcome"]["room"]["room_id"], "r-pause-1")
+                self.assertEqual(wake_holder["outcome"]["room"]["ball"], "done")
+
+                # 4. Also verify pause requested during `final_review=True`: final reviewer `done` closes the room
+                #    and verifies artifacts, but parks the project at `phase == "paused"` instead of irreversible completion!
+                rev2 = author.start_project_review(
+                    project_id="p-pause",
+                    room_id="r-pause-final",
+                    expected_state_version=resumed["state_version"],
+                    done_items=["Stage 1", "Stage 2"],
+                    remaining_items=[],
+                    final_review=True,
+                    artifacts=[
+                        {
+                            "key": "plan",
+                            "title": "Stage Plan",
+                            "status": "verified",
+                            "summary": "Initial stage plan",
+                        },
+                        {
+                            "key": "release",
+                            "title": "Release Package",
+                            "status": "ready",
+                            "summary": "Ready release",
+                        },
+                    ],
+                    summary_primary="Final review",
+                    summary_next="Verify release",
+                )
+                operator.pause_project("p-pause", reason="Не закрывать проект до финальной отмашки")
+                held_final = reviewer.send_project_turn(
+                    project_id="p-pause",
+                    room_id="r-pause-final",
+                    actor="reviewer",
+                    expected_turn_seq=1,
+                    seen_operator_msg_id=resumed["last_operator_msg_id"],
+                    action="done",
+                    summary_primary="Release verified",
+                    summary_next="Parked before project close",
+                )["project"]
+                self.assertEqual(held_final["status"], "active")
+                self.assertEqual(held_final["phase"], "paused")
+                self.assertEqual(
+                    [a["status"] for a in held_final["artifacts"]],
+                    ["verified", "verified"],
+                )
+            finally:
+                harness.close()
+
 
 if __name__ == "__main__":
     unittest.main()

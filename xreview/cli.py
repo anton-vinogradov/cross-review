@@ -84,20 +84,104 @@ def _read_git_head_sha_fast(repo_root: Path) -> str | None:
     return None
 
 
+def _is_site_auto_update_disabled_fast(skill_root: Path) -> bool:
+    try:
+        cfg = json.loads((skill_root / ".xreview-skill-config.json").read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return False
+    return bool(isinstance(cfg, dict) and cfg.get("auto_update") is False)
+
+
+def _sync_site_skill_to_server_hash(
+    client: ReviewClient | None,
+    server_url: str | None,
+    root: Path,
+) -> dict[str, Any] | None:
+    srv_hash = (client.last_server_skill_hash or "").strip() if client is not None else ""
+    if not srv_hash or not server_url:
+        return None
+    manifest_path = root / ".xreview-skill-manifest.json"
+    if not manifest_path.is_file() or _is_site_auto_update_disabled_fast(root):
+        return None
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return None
+    local_hash = str(manifest.get("skill_hash") or "").strip() if isinstance(manifest, dict) else ""
+    if not local_hash or local_hash == srv_hash:
+        return None
+    retry_stamp = root / ".xreview-cli-autosync"
+    now = time.time()
+    try:
+        stamp_parts = retry_stamp.read_text(encoding="utf-8", errors="replace").strip().split()
+        if (
+            len(stamp_parts) == 2
+            and stamp_parts[0] == srv_hash
+            and 0 <= now - float(stamp_parts[1]) < CLI_AUTOSYNC_RETRY_INTERVAL
+        ):
+            return None
+    except (OSError, ValueError):
+        pass
+    updater = root / "scripts" / "update.py"
+    if not updater.is_file():
+        return None
+    cmd = [
+        sys.executable,
+        "-B",
+        str(updater),
+        "--force",
+        "--server",
+        server_url,
+        "--server-skill-hash",
+        srv_hash,
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=12,
+            check=False,
+        )
+        parsed = json.loads((proc.stdout or "").strip())
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError, ValueError):
+        try:
+            retry_stamp.write_text(f"{srv_hash} {now}\n", encoding="utf-8")
+        except OSError:
+            pass
+        return None
+    if isinstance(parsed, dict) and parsed.get("status") == "updated":
+        return {
+            "old": parsed.get("old", local_hash),
+            "new": parsed.get("new", srv_hash),
+            "skill_hash": srv_hash,
+            "server_version": (client.last_server_version if client else None) or parsed.get("server_version"),
+            "action": "reread SKILL.md before continuing",
+        }
+    try:
+        retry_stamp.write_text(f"{srv_hash} {now}\n", encoding="utf-8")
+    except OSError:
+        pass
+    return None
+
+
 def maybe_sync_skill_to_server_version(
     client: ReviewClient | None,
     server_url: str | None = None,
     skill_root: Path | None = None,
 ) -> dict[str, Any] | None:
-    """Best-effort fast-forward of a standalone Git skill clone when the live server runs a newer commit."""
+    """Best-effort fast-forward of a standalone Git or site-synced skill when the live server deploys an update."""
     try:
         if os.environ.get("XREVIEW_DISABLE_AUTO_UPDATE", "").strip() == "1":
             return None
+        root = skill_root or SKILL_REPO_ROOT
+        git_dir = root / ".git"
+        if not git_dir.exists():
+            eff_srv = server_url or (client.base_url if client is not None else None)
+            return _sync_site_skill_to_server_hash(client, eff_srv, root)
         srv_ver = (client.last_server_version or "").strip() if client is not None else ""
         if not COMMIT_SHA_RE.match(srv_ver):
             return None
-        root = skill_root or SKILL_REPO_ROOT
-        git_dir = root / ".git"
         local_sha = _read_git_head_sha_fast(root)
         if local_sha is None or local_sha == srv_ver:
             return None
@@ -184,6 +268,11 @@ START_PAYLOAD_KEYS = frozenset(
         "title",
         "review_title",
         "goal",
+        "goal_spec",
+        "goal_spec_file",
+        "artifacts",
+        "artifacts_file",
+        "empty_artifacts",
         "current_stage",
         "subtask",
         "done_items",
@@ -234,6 +323,12 @@ PROGRESS_PAYLOAD_KEYS = frozenset(
         "expected_seq",
         "expected_turn_seq",
         "expected_state_version",
+        "goal",
+        "goal_spec",
+        "goal_spec_file",
+        "artifacts",
+        "artifacts_file",
+        "empty_artifacts",
         "subtask",
         "current_stage",
         "done_items",
@@ -258,6 +353,13 @@ SEND_PAYLOAD_KEYS = frozenset(
         "expected_state_version",
         "seen_operator_msg",
         "seen_operator_msg_id",
+        "goal",
+        "goal_spec",
+        "goal_spec_file",
+        "artifacts",
+        "artifacts_file",
+        "empty_artifacts",
+        "verified_artifact_keys",
         "subtask",
         "current_stage",
         "done_items",
@@ -307,6 +409,9 @@ MESSAGE_PAYLOAD_KEYS = frozenset(
         "request_id",
     }
 )
+PAUSE_PAYLOAD_KEYS = frozenset({"server", "token_file", "project", "room", "reason"})
+RESUME_PAYLOAD_KEYS = frozenset({"server", "token_file", "project", "room"})
+SYNC_SKILL_PAYLOAD_KEYS = frozenset({"server", "bootstrap"})
 
 
 def default_config_dir() -> Path:
@@ -876,6 +981,62 @@ def _pick_opt_deferred_list(
     return None
 
 
+def _pick_opt_goal_spec(
+    cli_text: str | None,
+    cli_file: str | None,
+    payload: dict[str, Any],
+) -> str | None:
+    if cli_text is not None:
+        return cli_text
+    if cli_file:
+        return Path(cli_file).expanduser().read_text(encoding="utf-8")
+    if "goal_spec" in payload and payload["goal_spec"] is not None:
+        val = payload["goal_spec"]
+        if not isinstance(val, str):
+            raise ValueError("payload field 'goal_spec' must be a string")
+        return val
+    if "goal_spec_file" in payload and payload["goal_spec_file"] is not None:
+        fval = payload["goal_spec_file"]
+        if not isinstance(fval, str) or not fval.strip():
+            raise ValueError("payload field 'goal_spec_file' must be a file path string")
+        return Path(fval).expanduser().read_text(encoding="utf-8")
+    return None
+
+
+def _pick_opt_artifacts_list(
+    cli_file: str | None,
+    cli_empty: bool,
+    payload: dict[str, Any],
+) -> list[dict[str, Any]] | None:
+    if cli_empty or payload.get("empty_artifacts") is True:
+        return []
+    raw_val: Any = None
+    source_label = "artifacts"
+    if cli_file:
+        source_label = f"--artifacts-file {cli_file!r}"
+        try:
+            raw_val = json.loads(Path(cli_file).expanduser().read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"invalid JSON in {source_label}: {exc}") from exc
+    elif "artifacts" in payload and payload["artifacts"] is not None:
+        raw_val = payload["artifacts"]
+    elif "artifacts_file" in payload and payload["artifacts_file"] is not None:
+        fval = payload["artifacts_file"]
+        if not isinstance(fval, str) or not fval.strip():
+            raise ValueError("payload field 'artifacts_file' must be a file path string")
+        source_label = f"artifacts_file {fval!r}"
+        try:
+            raw_val = json.loads(Path(fval).expanduser().read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"invalid JSON in {source_label}: {exc}") from exc
+    else:
+        return None
+
+    if not isinstance(raw_val, list) or any(not isinstance(item, dict) for item in raw_val):
+        raise ValueError(f"{source_label} must be a JSON array of artifact objects")
+    return [dict(item) for item in raw_val]
+
+
 def _pick_target_and_default_kind(
     cli_room: str | None,
     cli_project: str | None,
@@ -904,7 +1065,11 @@ def _pick_target_and_default_kind(
 def _compact_room_summary(room: Any) -> dict[str, Any] | None:
     if not isinstance(room, dict):
         return None
-    out = {k: v for k, v in room.items() if k not in ("turns", "operator_messages")}
+    out = {
+        k: v
+        for k, v in room.items()
+        if k not in ("turns", "operator_messages", "map_snapshot")
+    }
     lt = out.get("latest_turn")
     if isinstance(lt, dict) and "details" in lt:
         lt_slim = {k: v for k, v in lt.items() if k != "details"}
@@ -939,6 +1104,14 @@ def _compact_project_view(project: dict[str, Any]) -> dict[str, Any]:
         out["reviews"] = [
             s for r in project["reviews"] if (s := _compact_room_summary(r)) is not None
         ]
+    if isinstance(project.get("artifacts"), list):
+        slim_arts: list[dict[str, Any]] = []
+        for art in project["artifacts"]:
+            if isinstance(art, dict):
+                a_slim = {k: v for k, v in art.items() if k != "content"}
+                a_slim["has_content"] = bool(art.get("has_content") or art.get("content"))
+                slim_arts.append(a_slim)
+        out["artifacts"] = slim_arts
     return out
 
 
@@ -956,6 +1129,7 @@ def _project_view_fields(
         "project_url": f"{server_url}/p/{project_id}",
         "state_version": project["state_version"],
         "phase": project["phase"],
+        "operator_paused": bool(project.get("operator_paused", False)),
         "project": proj_out,
         "active_room": proj_out.get("active_room"),
         "latest_room": proj_out.get("latest_room"),
@@ -1186,6 +1360,16 @@ def cmd_start(args: argparse.Namespace) -> int:
     project_target = _pick_opt_str(getattr(args, "project", None), payload, ("project",))
     project_id_opt = _pick_opt_str(getattr(args, "project_id", None), payload, ("project_id",))
     goal = _pick_opt_str(getattr(args, "goal", None), payload, ("goal",))
+    goal_spec = _pick_opt_goal_spec(
+        getattr(args, "goal_spec", None),
+        getattr(args, "goal_spec_file", None),
+        payload,
+    )
+    artifacts = _pick_opt_artifacts_list(
+        getattr(args, "artifacts_file", None),
+        bool(getattr(args, "empty_artifacts", False)),
+        payload,
+    )
     current_stage = _pick_opt_str(getattr(args, "current_stage", None), payload, ("current_stage",))
     review_title = _pick_opt_str(getattr(args, "review_title", None), payload, ("review_title",))
     done_items = _pick_opt_str_list(
@@ -1278,6 +1462,12 @@ def cmd_start(args: argparse.Namespace) -> int:
             "details": details_text,
             "session": session_id,
         }
+        if goal is not None:
+            rev_intent["goal"] = goal
+        if goal_spec is not None:
+            rev_intent["goal_spec"] = goal_spec
+        if artifacts is not None:
+            rev_intent["artifacts"] = artifacts
         req_id, journal_path = acquire_durable_request_id(
             intent=rev_intent,
             explicit_request_id=explicit_req_id,
@@ -1299,6 +1489,9 @@ def cmd_start(args: argparse.Namespace) -> int:
                 details=details_text,
                 action=eff_action,
                 deferred_items=deferred_items,
+                goal=goal,
+                goal_spec=goal_spec,
+                artifacts=artifacts,
                 current_stage=current_stage,
                 subtask=subtask,
                 title=opt_title,
@@ -1308,7 +1501,7 @@ def cmd_start(args: argparse.Namespace) -> int:
                 request_id=req_id,
             )
         except RemoteAPIError as exc:
-            if 400 <= exc.status < 500:
+            if 400 <= exc.status < 500 or exc.status == 501:
                 clear_durable_request_id(journal_path)
             raise
 
@@ -1420,6 +1613,10 @@ def cmd_start(args: argparse.Namespace) -> int:
             "initial_turn": initial_turn_proj,
             "session": session_id,
         }
+        if goal_spec is not None:
+            proj_intent["goal_spec"] = goal_spec
+        if artifacts is not None:
+            proj_intent["artifacts"] = artifacts
         req_id, journal_path = acquire_durable_request_id(
             intent=proj_intent,
             explicit_request_id=explicit_req_id,
@@ -1440,6 +1637,8 @@ def cmd_start(args: argparse.Namespace) -> int:
                 remaining_items=remaining_items,
                 done_items=done_items,
                 deferred_items=deferred_items,
+                goal_spec=goal_spec,
+                artifacts=artifacts,
                 current_stage=current_stage,
                 subtask=subtask,
                 developer_client=eff_client,
@@ -1452,7 +1651,7 @@ def cmd_start(args: argparse.Namespace) -> int:
                 request_id=req_id,
             )
         except RemoteAPIError as exc:
-            if 400 <= exc.status < 500:
+            if 400 <= exc.status < 500 or exc.status == 501:
                 clear_durable_request_id(journal_path)
             raise
 
@@ -1542,6 +1741,8 @@ def cmd_start(args: argparse.Namespace) -> int:
         val is not None
         for val in (
             project_id_opt,
+            goal_spec,
+            artifacts,
             current_stage,
             review_title,
             done_items,
@@ -1759,12 +1960,20 @@ def cmd_join(args: argparse.Namespace) -> int:
                 isinstance(active_r, dict) and active_r.get("ball") in ("reviewer", "operator_rev")
             )
         else:
+            is_parked_at_pause = bool(
+                proj.get("status") != "completed"
+                and proj.get("operator_paused")
+                and active_r is None
+            )
             ready_now = (
                 proj["status"] == "completed"
-                or active_r is None
+                or (active_r is None and not is_parked_at_pause)
                 or (
                     isinstance(active_r, dict)
-                    and active_r.get("ball") in ("developer", "operator_dev", "done")
+                    and (
+                        active_r.get("ball") in ("developer", "operator_dev")
+                        or (active_r.get("ball") == "done" and not is_parked_at_pause)
+                    )
                 )
             )
 
@@ -1969,6 +2178,17 @@ def cmd_progress(args: argparse.Namespace) -> int:
     role_raw = _pick_req_str(args.role, payload, ("role",), "--role")
     subtask = _pick_opt_str(args.subtask, payload, ("subtask",))
     current_stage = _pick_opt_str(getattr(args, "current_stage", None), payload, ("current_stage",))
+    goal = _pick_opt_str(getattr(args, "goal", None), payload, ("goal",))
+    goal_spec = _pick_opt_goal_spec(
+        getattr(args, "goal_spec", None),
+        getattr(args, "goal_spec_file", None),
+        payload,
+    )
+    artifacts = _pick_opt_artifacts_list(
+        getattr(args, "artifacts_file", None),
+        bool(getattr(args, "empty_artifacts", False)),
+        payload,
+    )
     explicit_room_id = _pick_opt_str(getattr(args, "room_id", None), payload, ("room_id",))
     expected_state_ver = _pick_opt_int(
         getattr(args, "expected_state_version", None),
@@ -2037,6 +2257,9 @@ def cmd_progress(args: argparse.Namespace) -> int:
             expected_turn_seq=expected_seq,
             subtask=subtask,
             current_stage=current_stage,
+            goal=goal,
+            goal_spec=goal_spec,
+            artifacts=artifacts,
             done_items=done_items,
             remaining_items=remaining_items,
             deferred_items=deferred_items,
@@ -2084,29 +2307,23 @@ def cmd_progress(args: argparse.Namespace) -> int:
             "--expected-seq is required (via CLI flag, --payload-file, or a bound per-chat --session)"
         )
 
-    prog_payload: dict[str, Any] = {
-        "actor": canonical_role,
-        "expected_turn_seq": expected_seq,
-        "claim": claim,
-    }
-    if subtask is not None:
-        prog_payload["subtask"] = subtask
-    if client_name is not None:
-        prog_payload["client_name"] = client_name
-    if expected_state_ver is not None:
-        prog_payload["expected_state_version"] = expected_state_ver
-    if current_stage is not None:
-        prog_payload["current_stage"] = current_stage
-    if done_items is not None:
-        prog_payload["done_items"] = done_items
-    if remaining_items is not None:
-        prog_payload["remaining_items"] = remaining_items
-    if deferred_items is not None:
-        prog_payload["deferred_items"] = deferred_items
-    if final_review_opt is not None:
-        prog_payload["final_review"] = final_review_opt
-
-    res = client._request("POST", f"/api/rooms/{room_id}/progress", payload=prog_payload)
+    res = client.update_progress(
+        room_id=room_id,
+        actor=canonical_role,
+        expected_turn_seq=expected_seq,
+        subtask=subtask,
+        claim=claim,
+        client_name=client_name,
+        expected_state_version=expected_state_ver,
+        goal=goal,
+        goal_spec=goal_spec,
+        artifacts=artifacts,
+        done_items=done_items,
+        remaining_items=remaining_items,
+        deferred_items=deferred_items,
+        current_stage=current_stage,
+        final_review=final_review_opt,
+    )
     room = res["room"]
     room_url = f"{server_url}/r/{room_id}"
     out_r: dict[str, Any] = {
@@ -2171,6 +2388,23 @@ def cmd_send(args: argparse.Namespace) -> int:
 
     subtask = _pick_opt_str(args.subtask, payload, ("subtask",))
     current_stage = _pick_opt_str(getattr(args, "current_stage", None), payload, ("current_stage",))
+    goal = _pick_opt_str(getattr(args, "goal", None), payload, ("goal",))
+    goal_spec = _pick_opt_goal_spec(
+        getattr(args, "goal_spec", None),
+        getattr(args, "goal_spec_file", None),
+        payload,
+    )
+    artifacts = _pick_opt_artifacts_list(
+        getattr(args, "artifacts_file", None),
+        bool(getattr(args, "empty_artifacts", False)),
+        payload,
+    )
+    verified_artifact_keys = _pick_opt_str_list(
+        getattr(args, "verified_artifact_keys", None),
+        False,
+        payload,
+        "verified_artifact_keys",
+    )
     explicit_room_id = _pick_opt_str(getattr(args, "room_id", None), payload, ("room_id",))
     expected_state_ver = _pick_opt_int(
         getattr(args, "expected_state_version", None),
@@ -2324,6 +2558,10 @@ def cmd_send(args: argparse.Namespace) -> int:
         val is not None
         for val in (
             expected_state_ver,
+            goal,
+            goal_spec,
+            artifacts,
+            verified_artifact_keys,
             done_items,
             remaining_items,
             deferred_items,
@@ -2363,7 +2601,7 @@ def cmd_send(args: argparse.Namespace) -> int:
         if project_id_for_turn is not None:
             intent["project_id"] = project_id_for_turn
         if has_map_fields:
-            intent["map_edit"] = {
+            map_edit_intent: dict[str, Any] = {
                 "expected_state_version": expected_state_ver,
                 "current_stage": current_stage,
                 "done_items": done_items,
@@ -2371,6 +2609,15 @@ def cmd_send(args: argparse.Namespace) -> int:
                 "deferred_items": deferred_items,
                 "final_review": final_review_opt,
             }
+            if goal is not None:
+                map_edit_intent["goal"] = goal
+            if goal_spec is not None:
+                map_edit_intent["goal_spec"] = goal_spec
+            if artifacts is not None:
+                map_edit_intent["artifacts"] = artifacts
+            if verified_artifact_keys is not None:
+                map_edit_intent["verified_artifact_keys"] = verified_artifact_keys
+            intent["map_edit"] = map_edit_intent
         intent["session"] = session_id
 
     req_id, journal_path = acquire_durable_request_id(
@@ -2401,6 +2648,10 @@ def cmd_send(args: argparse.Namespace) -> int:
                 subtask=subtask,
                 seen_operator_msg_id=seen_op_id,
                 expected_state_version=expected_state_ver,
+                goal=goal,
+                goal_spec=goal_spec,
+                artifacts=artifacts,
+                verified_artifact_keys=verified_artifact_keys,
                 done_items=done_items,
                 remaining_items=remaining_items,
                 deferred_items=deferred_items,
@@ -2421,6 +2672,10 @@ def cmd_send(args: argparse.Namespace) -> int:
                 subtask=subtask,
                 seen_operator_msg_id=seen_op_id,
                 expected_state_version=expected_state_ver,
+                goal=goal,
+                goal_spec=goal_spec,
+                artifacts=artifacts,
+                verified_artifact_keys=verified_artifact_keys,
                 done_items=done_items,
                 remaining_items=remaining_items,
                 deferred_items=deferred_items,
@@ -2429,7 +2684,7 @@ def cmd_send(args: argparse.Namespace) -> int:
                 request_id=req_id,
             )
     except RemoteAPIError as exc:
-        if 400 <= exc.status < 500:
+        if 400 <= exc.status < 500 or exc.status == 501:
             clear_durable_request_id(journal_path)
         raise
 
@@ -3001,6 +3256,104 @@ def cmd_message(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_pause(args: argparse.Namespace) -> int:
+    payload = _load_payload_file(args.payload_file, "pause", PAUSE_PAYLOAD_KEYS)
+    cfg_dir = default_config_dir()
+    explicit_server = _pick_opt_str(args.server, payload, ("server",))
+    token_file = _pick_opt_str(args.token_file, payload, ("token_file",))
+    raw_target, def_kind = _pick_target_and_default_kind(
+        getattr(args, "room_opt", None),
+        args.project_arg or getattr(args, "project", None),
+        payload,
+        "--project",
+    )
+    assert raw_target is not None
+    reason = _pick_opt_str(getattr(args, "reason", None), payload, ("reason",))
+
+    server_url, target_kind, target_id = parse_any_target(
+        raw_target, explicit_server, cfg_dir, default_kind=def_kind
+    )
+    if target_kind != "project":
+        raise ValueError(f"pause requires a project URL (/p/<project_id>), got {raw_target!r}")
+    token = load_auth_token(token_file, cfg_dir)
+    client = ReviewClient(base_url=server_url, token=token)
+    res = client.pause_project(target_id, reason=reason)
+    proj = res["project"]
+    out: dict[str, Any] = {
+        "event": "project_paused",
+        "changed": bool(res.get("changed", False)),
+    }
+    out.update(_project_view_fields(server_url, proj, res.get("room")))
+    _attach_skill_update_if_any(out, client, server_url)
+    print(json.dumps(out, ensure_ascii=False, indent=2), flush=True)
+    return 0
+
+
+def cmd_resume(args: argparse.Namespace) -> int:
+    payload = _load_payload_file(args.payload_file, "resume", RESUME_PAYLOAD_KEYS)
+    cfg_dir = default_config_dir()
+    explicit_server = _pick_opt_str(args.server, payload, ("server",))
+    token_file = _pick_opt_str(args.token_file, payload, ("token_file",))
+    raw_target, def_kind = _pick_target_and_default_kind(
+        getattr(args, "room_opt", None),
+        args.project_arg or getattr(args, "project", None),
+        payload,
+        "--project",
+    )
+    assert raw_target is not None
+
+    server_url, target_kind, target_id = parse_any_target(
+        raw_target, explicit_server, cfg_dir, default_kind=def_kind
+    )
+    if target_kind != "project":
+        raise ValueError(f"resume requires a project URL (/p/<project_id>), got {raw_target!r}")
+    token = load_auth_token(token_file, cfg_dir)
+    client = ReviewClient(base_url=server_url, token=token)
+    res = client.resume_project(target_id)
+    proj = res["project"]
+    out: dict[str, Any] = {
+        "event": "project_resumed",
+        "changed": bool(res.get("changed", False)),
+    }
+    out.update(_project_view_fields(server_url, proj, res.get("room")))
+    _attach_skill_update_if_any(out, client, server_url)
+    print(json.dumps(out, ensure_ascii=False, indent=2), flush=True)
+    return 0
+
+
+def cmd_sync_skill(args: argparse.Namespace) -> int:
+    payload = _load_payload_file(args.payload_file, "sync-skill", SYNC_SKILL_PAYLOAD_KEYS)
+    cfg_dir = default_config_dir()
+    explicit_server = _pick_opt_str(args.server, payload, ("server",))
+    bootstrap = _pick_bool(getattr(args, "bootstrap", None), payload, "bootstrap", default=False)
+    server_url = resolve_server_url(explicit_server, cfg_dir)
+
+    root = SKILL_REPO_ROOT
+    updater = root / "scripts" / "update.py"
+    if not updater.is_file():
+        raise ValueError(f"updater script not found at {updater}")
+    cmd = [sys.executable, "-B", str(updater), "--force", "--server", server_url]
+    if bootstrap or (
+        not (root / ".git").exists() and not (root / ".xreview-skill-manifest.json").is_file()
+    ):
+        cmd.append("--bootstrap-from-server")
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    raw_out = (proc.stdout or "").strip()
+    try:
+        parsed = json.loads(raw_out) if raw_out else {"status": "skipped", "reason": "empty updater output"}
+    except json.JSONDecodeError:
+        parsed = {"status": "skipped", "reason": raw_out or "invalid updater output"}
+    parsed["server"] = server_url
+    print(json.dumps(parsed, ensure_ascii=False, indent=2), flush=True)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--server", dest="sub_server", default=None, help="Review server base URL")
@@ -3023,6 +3376,10 @@ def main(argv: list[str] | None = None) -> int:
     p_start.add_argument("--title", default=None, help="Short task or project title")
     p_start.add_argument("--review-title", default=None, help="Optional review room title inside a project")
     p_start.add_argument("--goal", default=None, help="Project goal (enables project mode when creating)")
+    p_start.add_argument("--goal-spec", default=None, help="Formal project goal specification (Markdown)")
+    p_start.add_argument("--goal-spec-file", default=None, help="Read formal goal specification from file")
+    p_start.add_argument("--artifacts-file", default=None, help="Read JSON list of project artifacts from file")
+    p_start.add_argument("--empty-artifacts", action="store_true", default=False)
     p_start.add_argument("--current-stage", default=None, help="Current project stage")
     p_start.add_argument("--subtask", default=None, help="Initial active subtask")
     p_start.add_argument("--done-item", dest="done_items", action="append", default=None, help="Completed roadmap item (repeatable)")
@@ -3069,6 +3426,11 @@ def main(argv: list[str] | None = None) -> int:
     p_prog.add_argument("--expected-state-version", type=int, default=None, help="Expected project state_version when updating roadmap")
     p_prog.add_argument("--subtask", default=None, help="Concrete subtask currently being solved")
     p_prog.add_argument("--current-stage", default=None, help="Current project stage")
+    p_prog.add_argument("--goal", default=None, help="Updated 1-line project goal")
+    p_prog.add_argument("--goal-spec", default=None, help="Updated formal project goal specification")
+    p_prog.add_argument("--goal-spec-file", default=None, help="Read formal goal specification from file")
+    p_prog.add_argument("--artifacts-file", default=None, help="Read JSON list of project artifacts from file")
+    p_prog.add_argument("--empty-artifacts", action="store_true", default=False)
     p_prog.add_argument("--done-item", dest="done_items", action="append", default=None)
     p_prog.add_argument("--empty-done", action="store_true", default=False)
     p_prog.add_argument("--remaining-item", dest="remaining_items", action="append", default=None)
@@ -3091,6 +3453,18 @@ def main(argv: list[str] | None = None) -> int:
     p_send.add_argument("--seen-operator-msg", type=int, default=None, help="Highest operator message ID already read")
     p_send.add_argument("--subtask", default=None, help="Updated shared subtask formulation")
     p_send.add_argument("--current-stage", default=None, help="Updated project stage")
+    p_send.add_argument("--goal", default=None, help="Updated 1-line project goal")
+    p_send.add_argument("--goal-spec", default=None, help="Updated formal project goal specification")
+    p_send.add_argument("--goal-spec-file", default=None, help="Read formal goal specification from file")
+    p_send.add_argument("--artifacts-file", default=None, help="Read JSON list of project artifacts from file")
+    p_send.add_argument("--empty-artifacts", action="store_true", default=False)
+    p_send.add_argument(
+        "--verify-artifact",
+        dest="verified_artifact_keys",
+        action="append",
+        default=None,
+        help="Artifact key verified by reviewer (repeatable)",
+    )
     p_send.add_argument("--done-item", dest="done_items", action="append", default=None)
     p_send.add_argument("--empty-done", action="store_true", default=False)
     p_send.add_argument("--remaining-item", dest="remaining_items", action="append", default=None)
@@ -3146,6 +3520,23 @@ def main(argv: list[str] | None = None) -> int:
     p_msg.add_argument("--to", choices=["both", "author", "reviewer"], default=None, help="Optional recipient role")
     p_msg.add_argument("--request-id", default=None)
 
+    p_pause = sub.add_parser("pause", parents=[common])
+    p_pause.add_argument("project_arg", nargs="?", default=None, help="Project URL (/p/<id>)")
+    p_pause.add_argument("--project", default=None, help="Project URL (/p/<id>)")
+    p_pause.add_argument("--room", dest="room_opt", default=None)
+    p_pause.add_argument("--reason", default=None, help="Optional pause reason shown on the project card")
+    p_pause.add_argument("--payload-file", default=None)
+
+    p_resume = sub.add_parser("resume", parents=[common])
+    p_resume.add_argument("project_arg", nargs="?", default=None, help="Project URL (/p/<id>)")
+    p_resume.add_argument("--project", default=None, help="Project URL (/p/<id>)")
+    p_resume.add_argument("--room", dest="room_opt", default=None)
+    p_resume.add_argument("--payload-file", default=None)
+
+    p_sync = sub.add_parser("sync-skill", parents=[common])
+    p_sync.add_argument("--bootstrap", action="store_true", default=None, help="Bootstrap manifest on a clean non-Git skill dir")
+    p_sync.add_argument("--payload-file", default=None)
+
     args = parser.parse_args(argv)
     if args.cmd == "configure":
         args.server = args.cfg_server
@@ -3168,6 +3559,12 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_status(args)
     if args.cmd == "message":
         return cmd_message(args)
+    if args.cmd == "pause":
+        return cmd_pause(args)
+    if args.cmd == "resume":
+        return cmd_resume(args)
+    if args.cmd == "sync-skill":
+        return cmd_sync_skill(args)
     return 1
 
 

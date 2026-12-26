@@ -333,6 +333,40 @@ class NetworkAndDeployTest(unittest.TestCase):
                 self.assertEqual(json.loads(raw)["code"], "payload_too_large")
                 self.assertEqual(len(captured_headers), 1)
                 self.assertEqual(captured_headers[0].get("X-XReview-Version"), expected_sha)
+                self.assertTrue(captured_headers[0].get("X-XReview-Skill-Hash"))
+                self.assertIn("goal_spec", captured_headers[0].get("X-XReview-Capabilities") or "")
+            finally:
+                harness.close()
+
+    def test_server_exposes_skill_markdown_and_bundle_api_with_skill_hash_header(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            harness = SwappableServerHarness(Path(tmp_str) / "skill_srv.db", version="c" * 40)
+            try:
+                client = harness.client()
+                meta = client.get_skill_bundle(include_files=False)
+                self.assertEqual(meta["version"], "c" * 40)
+                self.assertEqual(meta["skill_hash"], client.last_server_skill_hash)
+                self.assertNotIn("contents", meta)
+                self.assertIn("SKILL.md", meta["files"])
+                self.assertIn("SKILL.ru.md", meta["files"])
+                self.assertIn("bin/xreview", meta["executable"])
+
+                full = client.get_skill_bundle(include_files=True)
+                self.assertEqual(full["skill_hash"], meta["skill_hash"])
+                self.assertIn("name: cross-review", full["contents"]["SKILL.md"])
+                self.assertIn("name: cross-review", full["contents"]["SKILL.ru.md"])
+
+                md_en = harness.app.dispatch("GET", "/SKILL.md", headers={})
+                assert isinstance(md_en, HttpResponse)
+                self.assertEqual(md_en.status, 200)
+                self.assertIn("text/markdown", md_en.headers["Content-Type"])
+                self.assertEqual(md_en.headers["X-XReview-Skill-Hash"], meta["skill_hash"])
+                self.assertIn("name: cross-review", md_en.body.decode("utf-8"))
+
+                md_ru = harness.app.dispatch("GET", "/SKILL.ru.md", headers={})
+                assert isinstance(md_ru, HttpResponse)
+                self.assertEqual(md_ru.status, 200)
+                self.assertIn("Гарантия качества", md_ru.body.decode("utf-8"))
             finally:
                 harness.close()
 
