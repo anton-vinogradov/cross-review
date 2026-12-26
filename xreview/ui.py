@@ -1216,6 +1216,103 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       font-size: 12.5px;
       margin-bottom: 12px;
     }
+    .comm-chapters-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .comm-chapter {
+      background: #0e1420;
+      border: 1px solid #223047;
+      border-radius: 14px;
+      padding: 14px 16px;
+    }
+    .comm-chapter.is-active-chapter {
+      background: #101827;
+      border-color: #2f5685;
+    }
+    .comm-chapter-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 12px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid #1c283b;
+    }
+    .comm-chapter-title-wrap {
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .comm-chapter-title-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .comm-chapter-title {
+      font-size: 15px;
+      font-weight: 700;
+      color: #f0f6fc;
+      margin: 0;
+    }
+    .comm-chapter-topic {
+      font-size: 12.8px;
+      color: #b9c9de;
+      line-height: 1.42;
+      word-break: break-word;
+    }
+    .comm-chapter-meta {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      font-size: 12px;
+      color: #8b9bb0;
+    }
+    .comm-between-block {
+      background: #101924;
+      border: 1px dashed #29435c;
+      border-radius: 12px;
+      padding: 12px 14px;
+    }
+    .comm-between-head {
+      font-size: 12px;
+      font-weight: 650;
+      color: #8fb4d8;
+      margin-bottom: 9px;
+    }
+    .live-turn-strip {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      border-radius: 10px;
+      padding: 10px 13px;
+      border: 1px solid #2a3a52;
+      background: #121b2b;
+    }
+    .live-turn-left {
+      display: flex;
+      align-items: flex-start;
+      gap: 9px;
+      min-width: 0;
+    }
+    .live-turn-title {
+      font-size: 13px;
+      font-weight: 650;
+      line-height: 1.38;
+    }
+    .live-turn-sub {
+      font-size: 12.3px;
+      opacity: 0.9;
+      margin-top: 2px;
+      line-height: 1.42;
+      word-break: break-word;
+    }
 
     .create-trigger-group {
       display: inline-flex;
@@ -1661,6 +1758,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     const messageErrorByRoom = new Map();
     const pendingMessageReqIds = new Map();
     const selectedProjectReviewByProject = new Map();
+    const projectFeedOrderByProject = new Map();
     let authTokenDraft = "";
     let createFormOpen = false;
     let createFormMode = "project";
@@ -1791,7 +1889,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const options = opts || {};
       const isClosedObj = Boolean(room.ball === "done" || room.status === "completed");
       const devName = room.developer_client || (isClosedObj ? "Автор" : "ждёт подключения");
-      const revName = room.reviewer_client || "ждёт подключения";
+      const revName = room.reviewer_client || (isClosedObj ? "Ревьюер" : "ждёт подключения");
       const ball = options.effectiveBall !== undefined ? options.effectiveBall : room.ball;
       const authorActive = Boolean(room.developer_client)
         && (ball === "developer" || ball === "operator_dev" || options.phase === "developing");
@@ -2032,8 +2130,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
 
     function isReviewerApprovedDone(room) {
-      const t = room && room.latest_turn;
-      return Boolean(room && room.ball === "done" && t && t.actor === "reviewer" && t.action === "done");
+      if (!room || room.ball !== "done") return false;
+      const turns = Array.isArray(room.turns) && room.turns.length > 0 ? room.turns : null;
+      const t = room.latest_turn || (turns ? turns[turns.length - 1] : null);
+      return Boolean(t && t.actor === "reviewer" && t.action === "done");
     }
 
     function resolveWorkState(room) {
@@ -2480,7 +2580,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             merged[k] = updated[k];
           }
         });
-        if (!updated.reviews && prev.reviews) {
+        if (!Array.isArray(updated.reviews) && Array.isArray(prev.reviews)) {
           const accRevs = prev.reviews.slice();
           [updated.active_room, updated.latest_room].forEach((cand) => {
             if (cand && cand.room_id) {
@@ -2491,13 +2591,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           });
           merged.reviews = accRevs;
         }
-        if (!updated.operator_messages && prev.operator_messages) {
-          merged.operator_messages = mergeOpMsgLists(
+        if (!Array.isArray(updated.operator_messages)) {
+          const accOps = mergeOpMsgLists(
             prev.operator_messages,
             null,
             prev.latest_operator_message,
             updated.latest_operator_message
           );
+          if (accOps.length > 0 || Array.isArray(prev.operator_messages)) {
+            merged.operator_messages = accOps;
+          }
         }
         projects[idx] = merged;
       } else {
@@ -5561,10 +5664,56 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
 
       const reviews = proj.reviews || [];
-      const allProjOps = proj.operator_messages || [];
-      const betweenRevOps = allProjOps.filter(
-        (m) => !m.room_id && Number(m.after_review_number || 0) >= Number(proj.review_count || 0)
+      const orderDir = projectFeedOrderByProject.get(proj.project_id) === "asc" ? "asc" : "desc";
+      const sortedAscReviews = reviews.slice().sort(
+        (a, b) => (Number(a.review_number || 0) - Number(b.review_number || 0))
+          || (Number(a.created_at || 0) - Number(b.created_at || 0))
+          || String(a.room_id || "").localeCompare(String(b.room_id || ""))
       );
+      const reviewsByRoomId = new Map();
+      sortedAscReviews.forEach((r) => {
+        if (r && r.room_id) reviewsByRoomId.set(r.room_id, r);
+      });
+
+      // Merge all operator messages across project and sessions by id once so no message is ever duplicated.
+      const allUnifiedOpsMap = new Map();
+      function collectUnifiedOp(m) {
+        if (!m || m.id === undefined || m.id === null) return;
+        const id = Number(m.id);
+        const prev = allUnifiedOpsMap.get(id);
+        allUnifiedOpsMap.set(id, prev ? Object.assign({}, prev, m) : m);
+      }
+      (proj.operator_messages || []).forEach(collectUnifiedOp);
+      collectUnifiedOp(proj.latest_operator_message);
+      sortedAscReviews.forEach((r) => {
+        (r.operator_messages || []).forEach(collectUnifiedOp);
+        collectUnifiedOp(r.latest_operator_message);
+      });
+
+      const inRoomOpsByRoomId = new Map();
+      const boundaryOpsByAfterRev = new Map();
+      Array.from(allUnifiedOpsMap.values()).forEach((m) => {
+        if (m.room_id && reviewsByRoomId.has(m.room_id)) {
+          const arr = inRoomOpsByRoomId.get(m.room_id) || [];
+          arr.push(m);
+          inRoomOpsByRoomId.set(m.room_id, arr);
+        } else {
+          const afterRev = Number(m.after_review_number || 0);
+          const arr = boundaryOpsByAfterRev.get(afterRev) || [];
+          arr.push(m);
+          boundaryOpsByAfterRev.set(afterRev, arr);
+        }
+      });
+
+      const lastRev = sortedAscReviews.length > 0 ? sortedAscReviews[sortedAscReviews.length - 1] : null;
+      const closedViaFinalReviewTurn = Boolean(
+        isCompleted
+        && proj.completed_by === "reviewer"
+        && lastRev
+        && lastRev.is_final_review
+        && isReviewerApprovedDone(lastRev)
+      );
+      const hasStandaloneCompletionCard = Boolean(isCompleted && !closedViaFinalReviewTurn);
 
       let selectedRoomId = selectedProjectReviewByProject.get(proj.project_id) || null;
       const hasFullDetailLoaded = Boolean(activeProjectDetail && activeProjectDetail.project_id === proj.project_id);
@@ -5574,17 +5723,33 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         }
         selectedRoomId = null;
       }
-      if (!selectedRoomId) {
-        if (proj.active_room_id && reviews.some((r) => r.room_id === proj.active_room_id)) {
-          selectedRoomId = proj.active_room_id;
-        } else if (reviews.length > 0) {
-          selectedRoomId = reviews[0].room_id;
-        }
-      }
+
+      const totalTurnsAcrossProject = sortedAscReviews.reduce(
+        (acc, r) => acc + ((r.turns || []).length),
+        0
+      );
+      const totalCommItemsCount = totalTurnsAcrossProject
+        + allUnifiedOpsMap.size
+        + (hasStandaloneCompletionCard ? 1 : 0);
 
       if (reviews.length > 0) {
         const tabsBar = document.createElement("div");
         tabsBar.className = "review-tabs-bar";
+
+        const allTabBtn = document.createElement("button");
+        allTabBtn.type = "button";
+        allTabBtn.id = "reviewTab_all";
+        allTabBtn.className = "review-tab-btn" + (selectedRoomId === null ? " active" : "");
+        allTabBtn.textContent = "Всё общение (" + totalCommItemsCount + ")";
+        allTabBtn.addEventListener("click", () => {
+          selectedProjectReviewByProject.delete(proj.project_id);
+          if (window.history && typeof window.history.replaceState === "function") {
+            window.history.replaceState({ selectedReviewRoomId: null }, "", window.location.pathname);
+          }
+          render();
+        });
+        tabsBar.appendChild(allTabBtn);
+
         reviews.forEach((revItem) => {
           const rNum = Number(revItem.review_number || 1);
           const isCurrentActive = revItem.room_id === proj.active_room_id && revItem.ball !== "done";
@@ -5605,67 +5770,549 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         feedArea.appendChild(tabsBar);
       }
 
-      if (betweenRevOps.length > 0 && !proj.active_room_id) {
-        const btTimeline = document.createElement("div");
-        btTimeline.className = "timeline";
-        btTimeline.style.marginBottom = "14px";
-        betweenRevOps.slice().sort((a, b) => Number(b.id || 0) - Number(a.id || 0)).forEach((m) => {
-          const tRole = m.target_role || inferDraftTargetRole(proj, m.text);
+      function cleanSessionLabel(rawText, rNum) {
+        let raw = String(rawText || "").trim();
+        if (!raw) return "";
+        const projTitle = String(proj.title || "").trim();
+        if (projTitle && raw.toLowerCase().startsWith(projTitle.toLowerCase())) {
+          raw = raw.slice(projTitle.length).replace(/^\\s*[·:—–-]\\s*/, "").trim();
+        }
+        const leadMatch = raw.match(/^(?:ревью|сессия|review|session)\\s*(?:№|#)?\\s*(\\d+)(?:\\s*[·:—–-]\\s*|$)/iu);
+        if (leadMatch && Number(leadMatch[1]) === rNum) {
+          raw = raw.slice(leadMatch[0].length).trim();
+        }
+        const trailMatch = raw.match(/(?:^|\\s*[·:—–-]\\s*)(?:ревью|сессия|review|session)\\s*(?:№|#)?\\s*(\\d+)\\s*$/iu);
+        if (trailMatch && Number(trailMatch[1]) === rNum) {
+          raw = raw.slice(0, raw.length - trailMatch[0].length).trim();
+        }
+        if (projTitle && raw.toLowerCase() === projTitle.toLowerCase()) {
+          return "";
+        }
+        return raw;
+      }
+
+      function describeChapterStatusPill(revRoom) {
+        if (revRoom.ball === "done") {
+          if (isReviewerApprovedDone(revRoom)) {
+            return {
+              cls: "role-pill role-done",
+              text: (revRoom.is_final_review ? "Финал · " : "") + "Одобрено ревьюером ✓"
+            };
+          }
+          const turns = revRoom.turns || [];
+          const lt = revRoom.latest_turn || (turns.length > 0 ? turns[turns.length - 1] : null);
+          if (lt && lt.actor === "developer" && lt.action === "done") {
+            return { cls: "role-pill role-op", text: "Закрыто автором" };
+          }
+          return { cls: "role-pill role-user-msg", text: "Завершено" };
+        }
+        const bInfo = describeBall(revRoom);
+        let pillCls = "role-pill role-user-msg";
+        if (bInfo.tone === "tone-rev") pillCls = "role-pill role-rev";
+        else if (bInfo.tone === "tone-dev") pillCls = "role-pill role-dev";
+        else if (bInfo.tone === "tone-op") pillCls = "role-pill role-op";
+        return {
+          cls: pillCls,
+          text: (revRoom.is_final_review ? "Финал · " : "") + bInfo.badge
+        };
+      }
+
+      function makeLiveSessionTurnStrip(revRoom) {
+        const bInfo = describeBall(revRoom);
+        const ws = resolveWorkState(revRoom);
+        const sub = String(revRoom.subtask || "").trim();
+        const strip = document.createElement("div");
+        strip.id = "liveTurnStrip_" + revRoom.room_id;
+        strip.className = "live-turn-strip " + bInfo.tone;
+
+        const left = document.createElement("div");
+        left.className = "live-turn-left";
+        const dot = document.createElement("span");
+        dot.className = "ball-chip-dot" + (bInfo.hollowDot ? " is-hollow" : "");
+        const texts = document.createElement("div");
+        const titleEl = document.createElement("div");
+        titleEl.className = "live-turn-title ball-chip-who";
+        titleEl.textContent = bInfo.bannerTitle || bInfo.badge;
+        texts.appendChild(titleEl);
+
+        let subLine = "";
+        if (revRoom.opponent_timed_out || revRoom.ball === "operator_dev" || revRoom.ball === "operator_rev") {
+          subLine = bInfo.hint || "";
+          if (sub) subLine = subLine ? (subLine + " · Тема: «" + sub + "»") : ("Тема: «" + sub + "»");
+        } else if (ws === "in_progress") {
+          if (sub) subLine = "Текущая подзадача: «" + sub + "»";
+        } else {
+          if (bInfo.hint) subLine = bInfo.hint;
+          if (sub) subLine = subLine ? (subLine + " · Тема хода: «" + sub + "»") : ("Тема хода: «" + sub + "»");
+        }
+        if (subLine) {
+          const subEl = document.createElement("div");
+          subEl.className = "live-turn-sub ball-chip-who";
+          subEl.textContent = subLine;
+          texts.appendChild(subEl);
+        }
+        left.append(dot, texts);
+
+        const timerEl = document.createElement("span");
+        timerEl.className = "mono ball-chip-who banner-timer js-elapsed";
+        timerEl.dataset.bare = "1";
+        timerEl.dataset.since = String(bInfo.since || "");
+        timerEl.textContent = formatDuration(bInfo.since);
+
+        strip.append(left, timerEl);
+        return strip;
+      }
+
+      function makeProjectOperatorMsgCard(m, inferCtx, devName, revName, badgePrefix) {
+        const isTimeoutNotice = m.kind === "opponent_timeout";
+        const tRole = m.target_role || inferDraftTargetRole(inferCtx, m.text);
+        const effDev = devName || "Автор";
+        const effRev = revName || "Ревьюер";
+        const card = document.createElement("div");
+        card.className = isTimeoutNotice ? "turn-card turn-op" : "turn-card turn-user-msg";
+        const head = document.createElement("div");
+        head.className = "turn-head";
+        const who = document.createElement("div");
+        who.className = "turn-who";
+        const authorSpan = document.createElement("span");
+        const pill = document.createElement("span");
+        if (isTimeoutNotice) {
+          if (tRole === "author") {
+            authorSpan.textContent = "Сервер → Автору (" + effDev + ")";
+          } else if (tRole === "reviewer") {
+            authorSpan.textContent = "Сервер → Ревьюеру (" + effRev + ")";
+          } else {
+            authorSpan.textContent = "Сервер → Обеим моделям";
+          }
+          pill.className = "role-pill role-op";
+          pill.textContent = "Автопроверка";
+        } else if (tRole === "author") {
+          authorSpan.textContent = (m.author_name || "Оператор") + " → Автору (" + effDev + ")";
+          pill.className = "role-pill role-dev";
+          pill.textContent = badgePrefix ? (badgePrefix + " · автору #" + m.id) : ("Сообщение автору #" + m.id);
+        } else if (tRole === "reviewer") {
+          authorSpan.textContent = (m.author_name || "Оператор") + " → Ревьюеру (" + effRev + ")";
+          pill.className = "role-pill role-rev";
+          pill.textContent = badgePrefix ? (badgePrefix + " · ревьюеру #" + m.id) : ("Сообщение ревьюеру #" + m.id);
+        } else {
+          authorSpan.textContent = (m.author_name || "Оператор") + " → Обеим моделям";
+          pill.className = "role-pill role-user-msg";
+          pill.textContent = badgePrefix ? (badgePrefix + " · общее #" + m.id) : ("Общее сообщение #" + m.id);
+        }
+        who.append(authorSpan, pill);
+        const time = document.createElement("span");
+        time.className = "turn-time mono";
+        time.textContent = formatClock(m.created_at);
+        head.append(who, time);
+        const body = document.createElement("div");
+        body.className = "user-msg-body";
+        body.textContent = m.text;
+        card.append(head, body);
+        return card;
+      }
+
+      function makeStandaloneProjectCompletionCard() {
+        const byReviewer = proj.completed_by === "reviewer" || proj.approved_by_reviewer === true;
+        const byDeveloper = proj.completed_by === "developer";
+        const card = document.createElement("div");
+        card.id = "projectStandaloneCompletionCard";
+        card.className = byReviewer ? "turn-card turn-done" : (byDeveloper ? "turn-card turn-op" : "turn-card");
+        const head = document.createElement("div");
+        head.className = "turn-head";
+        const who = document.createElement("div");
+        who.className = "turn-who";
+        const whoSpan = document.createElement("span");
+        const pill = document.createElement("span");
+        if (byReviewer) {
+          const revLabel = proj.reviewer_client ? ("Ревьюер (" + proj.reviewer_client + ")") : "Ревьюер";
+          whoSpan.textContent = revLabel + " → Завершение проекта";
+          pill.className = "role-pill role-done";
+          pill.textContent = "Проект одобрен и закрыт между сессиями";
+        } else if (byDeveloper) {
+          const devLabel = proj.developer_client ? ("Автор (" + proj.developer_client + ")") : "Автор";
+          whoSpan.textContent = devLabel + " → Завершение проекта";
+          pill.className = "role-pill role-op";
+          pill.textContent = "Проект закрыт автором без финального одобрения ревьюера";
+        } else {
+          whoSpan.textContent = "Завершение проекта";
+          pill.className = "role-pill role-user-msg";
+          pill.textContent = "Проект завершён";
+        }
+        who.append(whoSpan, pill);
+        const time = document.createElement("span");
+        time.className = "turn-time mono";
+        time.textContent = formatClock(proj.completed_at || proj.updated_at);
+        head.append(who, time);
+
+        const completionBodyText = reviews.length === 0
+          ? ("Проект завершён до открытия первого ревью." + (proj.completion_summary ? (" Итог: " + proj.completion_summary) : ""))
+          : (proj.completion_summary || "Проект завершён между сессиями ревью.");
+        const grid = makeSummaryGrid(
+          "Итог завершения проекта",
+          completionBodyText,
+          "",
+          ""
+        );
+        card.append(head, grid);
+        return card;
+      }
+
+      function buildOrderToggleBtn() {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.id = "feedOrderToggleBtn";
+        btn.className = "copy-btn";
+        btn.textContent = orderDir === "asc" ? "Порядок: с начала" : "Порядок: свежие сверху";
+        btn.addEventListener("click", () => {
+          projectFeedOrderByProject.set(proj.project_id, orderDir === "asc" ? "desc" : "asc");
+          render();
+        });
+        return btn;
+      }
+
+      function buildSessionTimelineNode(revRoom, turnsList, opsList, isClosedRoomCtx, syncToggleAllFn) {
+        const entries = [];
+        (turnsList || []).forEach((t) => {
+          entries.push({ kind: "turn", anchorSeq: Number(t.seq || 0), subOrder: 0, itemOrder: Number(t.seq || 0), turn: t });
+        });
+        (opsList || []).forEach((m) => {
+          const anchor = m.room_id ? Number(m.after_turn_seq || 0) : 0;
+          entries.push({ kind: "operator_msg", anchorSeq: anchor, subOrder: 1, itemOrder: Number(m.id || 0), msg: m });
+        });
+        if (orderDir === "asc") {
+          entries.sort((a, b) => (a.anchorSeq - b.anchorSeq) || (a.subOrder - b.subOrder) || (a.itemOrder - b.itemOrder));
+        } else {
+          entries.sort((a, b) => (b.anchorSeq - a.anchorSeq) || (b.subOrder - a.subOrder) || (b.itemOrder - a.itemOrder));
+        }
+
+        const effDevClient = revRoom.developer_client || (!isClosedRoomCtx ? (proj.developer_client || "") : "");
+        const effRevClient = revRoom.reviewer_client || (!isClosedRoomCtx ? (proj.reviewer_client || "") : "");
+        const inferCtx = { developer_client: effDevClient, reviewer_client: effRevClient };
+
+        const timeline = document.createElement("div");
+        timeline.className = "timeline";
+
+        if (revRoom.ball !== "done" && orderDir === "desc") {
+          timeline.appendChild(makeLiveSessionTurnStrip(revRoom));
+        }
+
+        entries.forEach((entry) => {
+          if (entry.kind === "operator_msg") {
+            const m = entry.msg;
+            const prefix = m.room_id ? "" : "Между ревью";
+            timeline.appendChild(makeProjectOperatorMsgCard(m, inferCtx, effDevClient, effRevClient, prefix));
+            return;
+          }
+
+          const t = entry.turn;
+          const meta = describeTurnCard(revRoom, t);
           const card = document.createElement("div");
-          card.className = "turn-card turn-user-msg";
+          card.className = "turn-card " + meta.cardClass;
           const head = document.createElement("div");
           head.className = "turn-head";
           const who = document.createElement("div");
           who.className = "turn-who";
-          const authorSpan = document.createElement("span");
+          const numSpan = document.createElement("span");
+          numSpan.textContent = "#" + t.seq + " · " + meta.arrow;
           const pill = document.createElement("span");
-          if (tRole === "author") {
-            authorSpan.textContent = (m.author_name || "Оператор") + " → Автору (" + (proj.developer_client || "Автор") + ")";
-            pill.className = "role-pill role-dev";
-            pill.textContent = "Между ревью · автору #" + m.id;
-          } else if (tRole === "reviewer") {
-            authorSpan.textContent = (m.author_name || "Оператор") + " → Ревьюеру (" + (proj.reviewer_client || "Ревьюер") + ")";
-            pill.className = "role-pill role-rev";
-            pill.textContent = "Между ревью · ревьюеру #" + m.id;
-          } else {
-            authorSpan.textContent = (m.author_name || "Оператор") + " → Обеим моделям";
-            pill.className = "role-pill role-user-msg";
-            pill.textContent = "Между ревью · общее #" + m.id;
-          }
-          who.append(authorSpan, pill);
+          pill.className = "role-pill " + meta.pillClass;
+          pill.textContent = meta.badge;
+          who.append(numSpan, pill);
           const time = document.createElement("span");
           time.className = "turn-time mono";
-          time.textContent = formatClock(m.created_at);
+          time.textContent = formatClock(t.created_at);
           head.append(who, time);
-          const body = document.createElement("div");
-          body.className = "user-msg-body";
-          body.textContent = m.text;
-          card.append(head, body);
-          btTimeline.appendChild(card);
+
+          const grid = makeSummaryGrid(
+            meta.leftLabel,
+            t.summary_primary,
+            meta.rightLabel,
+            t.summary_next
+          );
+          card.append(head, grid);
+
+          if (t.details) {
+            const detKey = revRoom.room_id + ":" + t.seq;
+            const det = document.createElement("details");
+            det.className = "raw-msg";
+            if (openDetailsKeys.has(detKey)) det.open = true;
+            det.addEventListener("toggle", () => {
+              if (det.open) openDetailsKeys.add(detKey);
+              else openDetailsKeys.delete(detKey);
+              if (typeof syncToggleAllFn === "function") syncToggleAllFn();
+            });
+            const sum = document.createElement("summary");
+            sum.textContent = "Техническое сообщение для модели";
+            const rawBody = document.createElement("div");
+            rawBody.className = "raw-body";
+            renderStructuredDetails(rawBody, t.details);
+            det.append(sum, rawBody);
+            card.appendChild(det);
+          }
+          timeline.appendChild(card);
         });
-        feedArea.appendChild(btTimeline);
+
+        if (revRoom.ball !== "done" && orderDir === "asc") {
+          timeline.appendChild(makeLiveSessionTurnStrip(revRoom));
+        }
+
+        return timeline;
       }
 
-      const selRoom = selectedRoomId
-        ? (reviews.find((r) => r.room_id === selectedRoomId) || mergeRoomForDetailView(selectedRoomId))
-        : null;
-
-      if (!selRoom) {
-        const waitCard = document.createElement("div");
-        waitCard.className = "empty-card";
-        const projHasPlan = (proj.done_items || []).length > 0
-          || (proj.remaining_items || []).length > 0
-          || (proj.deferred_items || []).length > 0;
-        if (isCompleted) {
-          waitCard.textContent = "Проект завершён до открытия первого ревью." + (proj.completion_summary ? (" Итог: " + proj.completion_summary) : "");
-        } else if (!proj.developer_client) {
-          waitCard.textContent = "Связанные сессии ревью пока не открывались — подключи чаты автора и ревьюера по постоянной ссылке /p/" + proj.project_id + ".";
-        } else if (!projHasPlan) {
-          waitCard.textContent = "Связанные сессии ревью пока не открывались — " + proj.developer_client + " составляет план этапов проекта.";
-        } else {
-          waitCard.textContent = "Ревью в проекте пока не открывались — автор ведёт разработку по карте проекта выше. Ссылка /p/" + proj.project_id + " уже готова для передачи ревьюеру.";
+      function resolveBoundaryParticipants(afterRevNum) {
+        const nextRev = sortedAscReviews.find((r) => Number(r.review_number || 0) > afterRevNum) || null;
+        if (nextRev) {
+          const nextClosed = nextRev.ball === "done" || isCompleted;
+          const d = nextRev.developer_client || (!nextClosed ? (proj.developer_client || "") : "");
+          const rv = nextRev.reviewer_client || (!nextClosed ? (proj.reviewer_client || "") : "");
+          return { dev: d, rev: rv, ctx: { developer_client: d, reviewer_client: rv }, nextRevNum: Number(nextRev.review_number || 0) };
         }
-        feedArea.appendChild(waitCard);
+        const dTail = proj.developer_client || "";
+        const rTail = proj.reviewer_client || "";
+        return { dev: dTail, rev: rTail, ctx: { developer_client: dTail, reviewer_client: rTail }, nextRevNum: null };
+      }
+
+      function makeBoundaryMessagesBlock(afterRevNum, msgsList) {
+        const sortedMsgs = msgsList.slice().sort(
+          (a, b) => orderDir === "asc"
+            ? (Number(a.id || 0) - Number(b.id || 0))
+            : (Number(b.id || 0) - Number(a.id || 0))
+        );
+        const pInfo = resolveBoundaryParticipants(afterRevNum);
+        let headingText = "";
+        let badgePrefix = "";
+        if (afterRevNum <= 0) {
+          headingText = pInfo.nextRevNum
+            ? ("Сообщения в проект до сессии № " + pInfo.nextRevNum)
+            : "Сообщения в проект до первой сессии";
+          badgePrefix = "До первой сессии";
+        } else if (pInfo.nextRevNum) {
+          headingText = "Сообщения между сессиями № " + afterRevNum + " и № " + pInfo.nextRevNum;
+          badgePrefix = "Между ревью";
+        } else {
+          headingText = "Сообщения в проект после сессии № " + afterRevNum;
+          badgePrefix = "Между ревью";
+        }
+        const box = document.createElement("div");
+        box.className = "comm-between-block";
+        const bHead = document.createElement("div");
+        bHead.className = "comm-between-head";
+        bHead.textContent = headingText;
+        const bTimeline = document.createElement("div");
+        bTimeline.className = "timeline";
+        sortedMsgs.forEach((m) => {
+          bTimeline.appendChild(makeProjectOperatorMsgCard(m, pInfo.ctx, pInfo.dev, pInfo.rev, badgePrefix));
+        });
+        box.append(bHead, bTimeline);
+        return box;
+      }
+
+      // Unified "Всё общение" mode (default when opening /p/<id>)
+      if (selectedRoomId === null) {
+        const visibleDetailKeys = [];
+        sortedAscReviews.forEach((r) => {
+          (r.turns || []).forEach((t) => {
+            if (t.details) visibleDetailKeys.push(r.room_id + ":" + t.seq);
+          });
+        });
+
+        function isEveryAllCommDetailOpen() {
+          return visibleDetailKeys.length > 0 && visibleDetailKeys.every((k) => openDetailsKeys.has(k));
+        }
+
+        let toggleAllBtn = null;
+        function syncAllCommToggleLabel() {
+          if (toggleAllBtn) {
+            toggleAllBtn.textContent = isEveryAllCommDetailOpen() ? "Свернуть все детали" : "Развернуть все детали";
+          }
+        }
+
+        if (reviews.length > 0 || allUnifiedOpsMap.size > 0 || hasStandaloneCompletionCard) {
+          const allHead = document.createElement("div");
+          allHead.className = "section-head";
+          const allTitle = document.createElement("h2");
+          allTitle.className = "section-title";
+          allTitle.style.fontSize = "15px";
+          allTitle.textContent = "Всё общение проекта · сессий: " + reviews.length;
+
+          const allRight = document.createElement("div");
+          allRight.className = "section-head-right";
+          allRight.appendChild(buildOrderToggleBtn());
+
+          if (visibleDetailKeys.length > 0) {
+            toggleAllBtn = document.createElement("button");
+            toggleAllBtn.type = "button";
+            toggleAllBtn.id = "toggleAllDetailsBtn";
+            toggleAllBtn.className = "copy-btn";
+            syncAllCommToggleLabel();
+            toggleAllBtn.addEventListener("click", () => {
+              const collapseNow = isEveryAllCommDetailOpen();
+              visibleDetailKeys.forEach((k) => {
+                if (collapseNow) openDetailsKeys.delete(k);
+                else openDetailsKeys.add(k);
+              });
+              render();
+            });
+            allRight.appendChild(toggleAllBtn);
+          }
+          allHead.append(allTitle, allRight);
+          feedArea.appendChild(allHead);
+        }
+
+        const structuralBlocks = [];
+        let maxAnchorRev = 0;
+        sortedAscReviews.forEach((r, idx) => {
+          const rNum = Number(r.review_number || (idx + 1));
+          if (rNum > maxAnchorRev) maxAnchorRev = rNum;
+          structuralBlocks.push({
+            anchorRev: rNum,
+            kindOrder: 0,
+            tieIdx: idx,
+            kind: "chapter",
+            room: r
+          });
+        });
+        Array.from(boundaryOpsByAfterRev.keys()).sort((a, b) => a - b).forEach((afterRev) => {
+          if (afterRev > maxAnchorRev) maxAnchorRev = afterRev;
+          structuralBlocks.push({
+            anchorRev: afterRev,
+            kindOrder: 1,
+            tieIdx: afterRev,
+            kind: "boundary",
+            afterRev: afterRev,
+            msgs: boundaryOpsByAfterRev.get(afterRev) || []
+          });
+        });
+        if (hasStandaloneCompletionCard) {
+          structuralBlocks.push({
+            anchorRev: maxAnchorRev + 1,
+            kindOrder: 2,
+            tieIdx: 0,
+            kind: "completion"
+          });
+        }
+
+        structuralBlocks.sort(
+          (a, b) => (a.anchorRev - b.anchorRev) || (a.kindOrder - b.kindOrder) || (a.tieIdx - b.tieIdx)
+        );
+        if (orderDir === "desc") {
+          structuralBlocks.reverse();
+        }
+
+        if (structuralBlocks.length > 0) {
+          const stack = document.createElement("div");
+          stack.id = "projectUnifiedFeed";
+          stack.className = "comm-chapters-stack";
+
+          structuralBlocks.forEach((blk) => {
+            if (blk.kind === "completion") {
+              stack.appendChild(makeStandaloneProjectCompletionCard());
+              return;
+            }
+            if (blk.kind === "boundary") {
+              stack.appendChild(makeBoundaryMessagesBlock(blk.afterRev, blk.msgs));
+              return;
+            }
+
+            const revRoom = blk.room;
+            const rNum = Number(revRoom.review_number || 1);
+            const isCurrentActive = revRoom.room_id === proj.active_room_id && revRoom.ball !== "done";
+            const isClosedChapter = !isCurrentActive && (revRoom.ball === "done" || isCompleted);
+
+            const chapter = document.createElement("section");
+            chapter.id = "projectChapter_" + revRoom.room_id;
+            chapter.className = "comm-chapter" + (isCurrentActive ? " is-active-chapter" : "");
+
+            const chHead = document.createElement("div");
+            chHead.className = "comm-chapter-head";
+
+            const chLeft = document.createElement("div");
+            chLeft.className = "comm-chapter-title-wrap";
+
+            const chTitleRow = document.createElement("div");
+            chTitleRow.className = "comm-chapter-title-row";
+            const chH3 = document.createElement("h3");
+            chH3.className = "comm-chapter-title";
+            chH3.textContent = "Ревью № " + rNum + " · переходы и сообщения";
+            const stPillMeta = describeChapterStatusPill(revRoom);
+            const stPill = document.createElement("span");
+            stPill.className = stPillMeta.cls;
+            stPill.textContent = stPillMeta.text;
+            chTitleRow.append(chH3, stPill);
+            chLeft.appendChild(chTitleRow);
+
+            const topic = cleanSessionLabel(revRoom.title, rNum);
+            const snapStage = cleanSessionLabel(revRoom.map_snapshot && revRoom.map_snapshot.current_stage, rNum);
+            const topicParts = [];
+            if (topic) topicParts.push(topic);
+            if (snapStage && snapStage.toLowerCase() !== topic.toLowerCase() && snapStage.toLowerCase() !== String(proj.title || "").trim().toLowerCase()) {
+              topicParts.push("Этап: " + snapStage);
+            }
+            if (topicParts.length > 0) {
+              const topicLine = document.createElement("div");
+              topicLine.className = "comm-chapter-topic";
+              topicLine.textContent = topicParts.join(" · ");
+              chLeft.appendChild(topicLine);
+            }
+
+            const chMeta = document.createElement("div");
+            chMeta.className = "comm-chapter-meta";
+            makeRoleBadgesNodes(revRoom).forEach((b) => chMeta.appendChild(b));
+            const turnsCountTxt = document.createElement("span");
+            turnsCountTxt.textContent = "переходов: " + Number(revRoom.turn_count || (revRoom.turns || []).length || 0);
+            chMeta.appendChild(turnsCountTxt);
+            chLeft.appendChild(chMeta);
+
+            const chRight = document.createElement("div");
+            chRight.className = "section-head-right";
+            const directBtn = document.createElement("button");
+            directBtn.type = "button";
+            directBtn.className = "copy-btn";
+            directBtn.textContent = "Сессия /r/" + revRoom.room_id + " →";
+            directBtn.addEventListener("click", () => navigateTo(revRoom.room_id));
+            chRight.appendChild(directBtn);
+
+            chHead.append(chLeft, chRight);
+            chapter.appendChild(chHead);
+
+            const roomInOps = inRoomOpsByRoomId.get(revRoom.room_id) || [];
+            chapter.appendChild(
+              buildSessionTimelineNode(revRoom, revRoom.turns || [], roomInOps, isClosedChapter, syncAllCommToggleLabel)
+            );
+            stack.appendChild(chapter);
+          });
+
+          feedArea.appendChild(stack);
+        }
+
+        if (reviews.length === 0 && !isCompleted) {
+          const waitCard = document.createElement("div");
+          waitCard.className = "empty-card";
+          if (structuralBlocks.length > 0) {
+            waitCard.style.marginTop = "14px";
+          }
+          const projHasPlan = (proj.done_items || []).length > 0
+            || (proj.remaining_items || []).length > 0
+            || (proj.deferred_items || []).length > 0;
+          if (!proj.developer_client) {
+            waitCard.textContent = "Связанные сессии ревью пока не открывались — подключи чаты автора и ревьюера по постоянной ссылке /p/" + proj.project_id + ".";
+          } else if (!projHasPlan) {
+            waitCard.textContent = "Связанные сессии ревью пока не открывались — " + proj.developer_client + " составляет план этапов проекта.";
+          } else {
+            waitCard.textContent = "Ревью в проекте пока не открывались — автор ведёт разработку по карте проекта выше. Ссылка /p/" + proj.project_id + " уже готова для передачи ревьюеру.";
+          }
+          feedArea.appendChild(waitCard);
+        }
+
+        if (!showSideCol) workspace.append(headerArea, feedArea);
+        else workspace.append(headerArea, sideCol, feedArea);
+        root.appendChild(workspace);
+        return;
+      }
+
+      // Focused single-session tab mode (when user clicked a specific session tab or linked session chip)
+      const selRoom = reviews.find((r) => r.room_id === selectedRoomId) || mergeRoomForDetailView(selectedRoomId);
+      if (!selRoom) {
         if (!showSideCol) workspace.append(headerArea, feedArea);
         else workspace.append(headerArea, sideCol, feedArea);
         root.appendChild(workspace);
@@ -5673,16 +6320,21 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
 
       const isArchiveTab = Boolean(proj.active_room_id && selRoom.room_id !== proj.active_room_id)
-        || (!proj.active_room_id && Number(selRoom.review_number || 0) < Number(proj.review_count || 0));
-      if (isArchiveTab) {
+        || (!proj.active_room_id && Number(selRoom.review_number || 0) < Number(proj.review_count || 0))
+        || selRoom.ball === "done";
+      if (Boolean(proj.active_room_id && selRoom.room_id !== proj.active_room_id)
+        || (!proj.active_room_id && Number(selRoom.review_number || 0) < Number(proj.review_count || 0))) {
         const archNote = document.createElement("div");
         archNote.className = "archive-view-banner";
         archNote.textContent = "Просмотр архива Ревью № " + (selRoom.review_number || 1) + " (завершено). Карта проекта выше и форма сообщения справа относятся к текущему состоянию проекта.";
         feedArea.appendChild(archNote);
       }
 
+      const selRevNum = Number(selRoom.review_number || 1);
+      const singleTabOps = (inRoomOpsByRoomId.get(selRoom.room_id) || []).concat(
+        boundaryOpsByAfterRev.get(selRevNum - 1) || []
+      );
       const turns = selRoom.turns || [];
-      const opMsgs = selRoom.operator_messages || [];
       const detailTurns = turns.filter((t) => Boolean(t.details));
 
       function isEveryProjDetailOpen() {
@@ -5694,7 +6346,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const secTitle = document.createElement("h2");
       secTitle.className = "section-title";
       secTitle.style.fontSize = "15px";
-      secTitle.textContent = "Ревью № " + (selRoom.review_number || 1) + " · переходы и сообщения";
+      secTitle.textContent = "Ревью № " + selRevNum + " · переходы и сообщения";
 
       const secRight = document.createElement("div");
       secRight.className = "section-head-right";
@@ -5704,10 +6356,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       roomDirectBtn.textContent = "Сессия /r/" + selRoom.room_id + " →";
       roomDirectBtn.addEventListener("click", () => navigateTo(selRoom.room_id));
       secRight.appendChild(roomDirectBtn);
-      const secSub = document.createElement("span");
-      secSub.className = "section-sub";
-      secSub.textContent = "Свежие записи сверху";
-      secRight.appendChild(secSub);
+      secRight.appendChild(buildOrderToggleBtn());
 
       let toggleAllBtn = null;
       function syncProjToggleAllLabel() {
@@ -5735,119 +6384,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       secHead.append(secTitle, secRight);
       feedArea.appendChild(secHead);
 
-      const entries = [];
-      turns.forEach((t) => {
-        entries.push({ kind: "turn", anchorSeq: Number(t.seq || 0), subOrder: 0, itemOrder: Number(t.seq || 0), turn: t });
-      });
-      opMsgs.forEach((m) => {
-        const anchor = m.room_id ? Number(m.after_turn_seq || 0) : 0;
-        entries.push({ kind: "operator_msg", anchorSeq: anchor, subOrder: 1, itemOrder: Number(m.id || 0), msg: m });
-      });
-      entries.sort((a, b) => (b.anchorSeq - a.anchorSeq) || (b.subOrder - a.subOrder) || (b.itemOrder - a.itemOrder));
-
-      const timeline = document.createElement("div");
-      timeline.className = "timeline";
-      entries.forEach((entry) => {
-        if (entry.kind === "operator_msg") {
-          const m = entry.msg;
-          const isTimeoutNotice = m.kind === "opponent_timeout";
-          const tRole = m.target_role || inferDraftTargetRole(selRoom, m.text);
-          const isClosedSelRoom = isArchiveTab || selRoom.ball === "done";
-          const roomDevName = selRoom.developer_client || (!isClosedSelRoom && proj.developer_client) || "Автор";
-          const roomRevName = selRoom.reviewer_client || (!isClosedSelRoom && proj.reviewer_client) || "Ревьюер";
-          const card = document.createElement("div");
-          card.className = isTimeoutNotice ? "turn-card turn-op" : "turn-card turn-user-msg";
-          const head = document.createElement("div");
-          head.className = "turn-head";
-          const who = document.createElement("div");
-          who.className = "turn-who";
-          const authorSpan = document.createElement("span");
-          const pill = document.createElement("span");
-          if (isTimeoutNotice) {
-            if (tRole === "author") {
-              authorSpan.textContent = "Сервер → Автору (" + roomDevName + ")";
-            } else if (tRole === "reviewer") {
-              authorSpan.textContent = "Сервер → Ревьюеру (" + roomRevName + ")";
-            } else {
-              authorSpan.textContent = "Сервер → Обеим моделям";
-            }
-            pill.className = "role-pill role-op";
-            pill.textContent = "Автопроверка";
-          } else if (tRole === "author") {
-            authorSpan.textContent = (m.author_name || "Оператор") + " → Автору (" + roomDevName + ")";
-            pill.className = "role-pill role-dev";
-            pill.textContent = "Сообщение автору #" + m.id;
-          } else if (tRole === "reviewer") {
-            authorSpan.textContent = (m.author_name || "Оператор") + " → Ревьюеру (" + roomRevName + ")";
-            pill.className = "role-pill role-rev";
-            pill.textContent = "Сообщение ревьюеру #" + m.id;
-          } else {
-            authorSpan.textContent = (m.author_name || "Оператор") + " → Обеим моделям";
-            pill.className = "role-pill role-user-msg";
-            pill.textContent = "Общее сообщение #" + m.id;
-          }
-          who.append(authorSpan, pill);
-          const time = document.createElement("span");
-          time.className = "turn-time mono";
-          time.textContent = formatClock(m.created_at);
-          head.append(who, time);
-          const body = document.createElement("div");
-          body.className = "user-msg-body";
-          body.textContent = m.text;
-          card.append(head, body);
-          timeline.appendChild(card);
-          return;
-        }
-
-        const t = entry.turn;
-        const meta = describeTurnCard(selRoom, t);
-        const card = document.createElement("div");
-        card.className = "turn-card " + meta.cardClass;
-        const head = document.createElement("div");
-        head.className = "turn-head";
-        const who = document.createElement("div");
-        who.className = "turn-who";
-        const numSpan = document.createElement("span");
-        numSpan.textContent = "#" + t.seq + " · " + meta.arrow;
-        const pill = document.createElement("span");
-        pill.className = "role-pill " + meta.pillClass;
-        pill.textContent = meta.badge;
-        who.append(numSpan, pill);
-        const time = document.createElement("span");
-        time.className = "turn-time mono";
-        time.textContent = formatClock(t.created_at);
-        head.append(who, time);
-
-        const grid = makeSummaryGrid(
-          meta.leftLabel,
-          t.summary_primary,
-          meta.rightLabel,
-          t.summary_next
-        );
-        card.append(head, grid);
-
-        if (t.details) {
-          const detKey = selRoom.room_id + ":" + t.seq;
-          const det = document.createElement("details");
-          det.className = "raw-msg";
-          if (openDetailsKeys.has(detKey)) det.open = true;
-          det.addEventListener("toggle", () => {
-            if (det.open) openDetailsKeys.add(detKey);
-            else openDetailsKeys.delete(detKey);
-            syncProjToggleAllLabel();
-          });
-          const sum = document.createElement("summary");
-          sum.textContent = "Техническое сообщение для модели";
-          const rawBody = document.createElement("div");
-          rawBody.className = "raw-body";
-          renderStructuredDetails(rawBody, t.details);
-          det.append(sum, rawBody);
-          card.appendChild(det);
-        }
-        timeline.appendChild(card);
-      });
-
-      feedArea.appendChild(timeline);
+      feedArea.appendChild(
+        buildSessionTimelineNode(selRoom, turns, singleTabOps, isArchiveTab || isCompleted, syncProjToggleAllLabel)
+      );
       if (!showSideCol) workspace.append(headerArea, feedArea);
       else workspace.append(headerArea, sideCol, feedArea);
       root.appendChild(workspace);

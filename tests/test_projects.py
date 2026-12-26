@@ -5932,6 +5932,729 @@ const rSoloDone = {
 """
         )
 
+    def test_ui_unified_project_feed_deduplicates_messages_and_attributes_historical_participants_per_chapter(
+        self,
+    ) -> None:
+        """Unified 'Всё общение' deduplicates project/room operator_messages, preserves historical participants, and strips '· Ревью № k'."""
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ReviewStore(Path(tmp) / "unified_dedup.db")
+            store.create_project(
+                {
+                    "project_id": "p-dedup",
+                    "title": "DemoProj",
+                    "goal": "Unified feed check",
+                    "developer_client": "Antigravity",
+                    "reviewer_client": "RevOne",
+                    "remaining_items": ["Stage 1", "Stage 2"],
+                    "initial_message": "PRE_R1_MSG_FOR_REV1",
+                    "initial_message_target": "reviewer",
+                }
+            )
+            # Open Review #1 with default auto-title ("DemoProj · Ревью № 1") so we test trailing suffix deduplication!
+            r1 = store.start_project_review(
+                "p-dedup",
+                {
+                    "room_id": "r-d1",
+                    "expected_state_version": 1,
+                    "done_items": ["Stage 1"],
+                    "remaining_items": ["Stage 2"],
+                    "initial_turn": {
+                        "summary_primary": "R1_T1_SUM",
+                        "summary_next": "Check R1",
+                        "details": "R1_T1_DET",
+                    },
+                },
+            )["room"]
+            self.assertTrue(r1["title"].endswith("· Ревью № 1"))
+            store.add_project_operator_message(
+                "p-dedup",
+                {"text": "IN_R1_MSG_A", "target_role": "reviewer"},
+            )
+            store.add_project_operator_message(
+                "p-dedup",
+                {"text": "IN_R1_MSG_B", "target_role": "author"},
+            )
+            store.add_turn(
+                "r-d1",
+                {
+                    "actor": "reviewer",
+                    "client_name": "RevOne",
+                    "expected_turn_seq": 1,
+                    "seen_operator_msg_id": 3,
+                    "action": "done",
+                    "summary_primary": "R1_T2_APPROVED",
+                    "summary_next": "Move to Stage 2",
+                },
+            )
+
+            # Between Review #1 and Review #2: two messages before RevTwo joins and reviews Stage 2
+            store.add_project_operator_message(
+                "p-dedup",
+                {"text": "BETWEEN_1_2_MSG_X", "target_role": "reviewer"},
+            )
+            store.add_project_operator_message(
+                "p-dedup",
+                {"text": "BETWEEN_1_2_MSG_Y", "target_role": "both"},
+            )
+            store.join_project("p-dedup", {"role": "reviewer", "client_name": "RevTwo"})
+            store.start_project_review(
+                "p-dedup",
+                {
+                    "room_id": "r-d2",
+                    "expected_state_version": 3,
+                    "title": "Сессия № 2 · Схема API",
+                    "done_items": ["Stage 1", "Stage 2"],
+                    "remaining_items": ["Polish"],
+                    "initial_turn": {
+                        "summary_primary": "R2_T1_SUM",
+                        "summary_next": "Check R2",
+                    },
+                },
+            )
+            store.add_turn(
+                "r-d2",
+                {
+                    "actor": "reviewer",
+                    "client_name": "RevTwo",
+                    "expected_turn_seq": 1,
+                    "seen_operator_msg_id": 5,
+                    "action": "done",
+                    "summary_primary": "R2_T2_APPROVED",
+                    "summary_next": "Polish next",
+                },
+            )
+
+            # Open tail after Review #2 with reviewer renamed to RevThree
+            store.join_project("p-dedup", {"role": "reviewer", "client_name": "RevThree"})
+            store.add_project_operator_message(
+                "p-dedup",
+                {"text": "TAIL_AFTER_R2_MSG", "target_role": "reviewer"},
+            )
+            proj_full = store.get_project("p-dedup")
+            assert proj_full is not None
+            proj_json = json.dumps(proj_full, ensure_ascii=False)
+
+        self._run_dashboard_node_harness(
+            f"const PROJ_FULL = {proj_json};\n"
+            + r"""
+const { doc, byId } = makeDom();
+function countOcc(hay, needle) { return String(hay || "").split(needle).length - 1; }
+function findNodesByClass(node, cls, acc) {
+  const out = acc || [];
+  if (!node) return out;
+  if (String(node.className || "").split(/\s+/).includes(cls)) out.push(node);
+  (node.children || []).forEach(c => findNodesByClass(c, cls, out));
+  return out;
+}
+
+let activeES = null;
+function FakeES() { this.listeners = {}; activeES = this; }
+FakeES.prototype.addEventListener = function(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); };
+FakeES.prototype.close = function() {};
+
+const win = {
+  location: { pathname: "/p/p-dedup", origin: "http://example.test:8765" },
+  history: { pushState(_s, _t, u) { win.location.pathname = u; } },
+  addEventListener() {}
+};
+
+async function fetchMock(url) {
+  if (url === "/api/auth") return { ok: true, status: 200, async json() { return { require_read_auth: false, authenticated: true }; } };
+  if (url === "/api/projects/p-dedup") return { ok: true, status: 200, async json() { return { project: PROJ_FULL }; } };
+  throw new Error("unexpected fetch: " + url);
+}
+
+vm.runInNewContext(uiCode, {
+  window: win, document: doc, navigator: {}, EventSource: FakeES, fetch: fetchMock,
+  setInterval: () => 1, setTimeout: () => 1,
+  Date, Number, String, Boolean, Object, Array, Set, Map, Math, JSON, encodeURIComponent
+});
+
+(async () => {
+  await new Promise(r => setTimeout(r, 15));
+  const txt = byId.appRoot.textContent;
+
+  // 1. Default tab is "Всё общение" and renders both chapters + all messages ONCE each!
+  assert(doc.getElementById("reviewTab_all").className.includes("active"), "reviewTab_all active by default");
+  ["PRE_R1_MSG_FOR_REV1", "IN_R1_MSG_A", "IN_R1_MSG_B", "BETWEEN_1_2_MSG_X", "BETWEEN_1_2_MSG_Y", "TAIL_AFTER_R2_MSG", "R1_T1_SUM", "R2_T1_SUM"].forEach(tok => {
+    assert.strictEqual(countOcc(txt, tok), 1, tok + " must appear exactly once in unified feed");
+  });
+
+  // 2. Historical recipient attribution per chapter / boundary / open tail:
+  const userCards = findNodesByClass(doc.getElementById("projectUnifiedFeed"), "turn-user-msg");
+  const cardFor = (tok) => userCards.find(c => c.textContent.includes(tok)).textContent;
+  assert(cardFor("PRE_R1_MSG_FOR_REV1").includes("Ревьюеру (RevOne)"), "pre-R1 message attributed to R1 reviewer RevOne");
+  assert(cardFor("IN_R1_MSG_A").includes("Ревьюеру (RevOne)"), "in-R1 message attributed to RevOne");
+  assert(cardFor("BETWEEN_1_2_MSG_X").includes("Ревьюеру (RevTwo)"), "between-R1-R2 message attributed to next session R2 reviewer RevTwo");
+  assert(cardFor("TAIL_AFTER_R2_MSG").includes("Ревьюеру (RevThree)"), "open tail message attributed to current project reviewer RevThree");
+
+  // 3. Default title "DemoProj · Ревью № 1" and custom "Сессия № 2 · Схема API" do NOT repeat session numbers:
+  const ch1Text = doc.getElementById("projectChapter_r-d1").children[0].textContent;
+  const ch2Text = doc.getElementById("projectChapter_r-d2").children[0].textContent;
+  assert.strictEqual(countOcc(ch1Text, "Ревью № 1"), 1, "default '· Ревью № 1' suffix must not repeat");
+  assert(ch2Text.includes("Схема API") && !ch2Text.includes("Сессия № 2"), "leading 'Сессия № 2 ·' stripped cleanly");
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+        )
+
+    def test_ui_unified_project_feed_order_toggle_reverses_chapters_and_same_timestamp_messages_keeping_headers_on_top(
+        self,
+    ) -> None:
+        """Order toggle flips chapters, turns, and multiple same-timestamp messages while keeping headers above each chapter."""
+        with tempfile.TemporaryDirectory() as tmp:
+            # Freeze clock at identical timestamp 1000.0 for EVERY event so ordering relies purely on structural keys!
+            store = ReviewStore(Path(tmp) / "same_ts.db", clock=lambda: 1000.0)
+            store.create_project(
+                {
+                    "project_id": "p-ord",
+                    "title": "OrderProj",
+                    "goal": "Same timestamp order",
+                    "developer_client": "Antigravity",
+                    "reviewer_client": "Codex",
+                    "remaining_items": ["S1", "S2"],
+                }
+            )
+            store.add_project_operator_message("p-ord", {"text": "M_PRE_1"})
+            store.add_project_operator_message("p-ord", {"text": "M_PRE_2"})
+            store.start_project_review(
+                "p-ord",
+                {
+                    "room_id": "r-o1",
+                    "expected_state_version": 1,
+                    "done_items": ["S1"],
+                    "remaining_items": ["S2"],
+                    "initial_turn": {
+                        "summary_primary": "T_R1_1",
+                        "summary_next": "N1",
+                    },
+                },
+            )
+            store.add_project_operator_message("p-ord", {"text": "M_R1_A"})
+            store.add_project_operator_message("p-ord", {"text": "M_R1_B"})
+            store.add_turn(
+                "r-o1",
+                {
+                    "actor": "reviewer",
+                    "client_name": "Codex",
+                    "expected_turn_seq": 1,
+                    "seen_operator_msg_id": 4,
+                    "action": "done",
+                    "summary_primary": "T_R1_2",
+                    "summary_next": "Next",
+                },
+            )
+            store.add_project_operator_message("p-ord", {"text": "M_MID_1"})
+            store.add_project_operator_message("p-ord", {"text": "M_MID_2"})
+            store.start_project_review(
+                "p-ord",
+                {
+                    "room_id": "r-o2",
+                    "expected_state_version": 3,
+                    "done_items": ["S1", "S2"],
+                    "remaining_items": ["S3"],
+                    "initial_turn": {
+                        "summary_primary": "T_R2_1",
+                        "summary_next": "N2",
+                    },
+                },
+            )
+            store.add_turn(
+                "r-o2",
+                {
+                    "actor": "reviewer",
+                    "client_name": "Codex",
+                    "expected_turn_seq": 1,
+                    "seen_operator_msg_id": 6,
+                    "action": "done",
+                    "summary_primary": "T_R2_2",
+                    "summary_next": "Next",
+                },
+            )
+            store.add_project_operator_message("p-ord", {"text": "M_TAIL_1"})
+            store.add_project_operator_message("p-ord", {"text": "M_TAIL_2"})
+            proj_json = json.dumps(store.get_project("p-ord"), ensure_ascii=False)
+
+        self._run_dashboard_node_harness(
+            f"const PROJ_ORD = {proj_json};\n"
+            + r"""
+const { doc, byId } = makeDom();
+function assertStrictlyOrdered(hay, tokens, label) {
+  let prev = -1;
+  tokens.forEach(tok => {
+    const idx = hay.indexOf(tok);
+    assert(idx >= 0, label + ": missing token " + tok);
+    assert(idx > prev, label + ": token " + tok + " out of order (idx=" + idx + ", prev=" + prev + ")");
+    prev = idx;
+  });
+}
+
+function FakeES() { this.listeners = {}; }
+FakeES.prototype.addEventListener = function() {};
+FakeES.prototype.close = function() {};
+
+const win = {
+  location: { pathname: "/p/p-ord", origin: "http://example.test:8765" },
+  history: { pushState(_s, _t, u) { win.location.pathname = u; } },
+  addEventListener() {}
+};
+
+async function fetchMock(url) {
+  if (url === "/api/auth") return { ok: true, status: 200, async json() { return { require_read_auth: false, authenticated: true }; } };
+  if (url === "/api/projects/p-ord") return { ok: true, status: 200, async json() { return { project: PROJ_ORD }; } };
+  throw new Error("unexpected fetch: " + url);
+}
+
+vm.runInNewContext(uiCode, {
+  window: win, document: doc, navigator: {}, EventSource: FakeES, fetch: fetchMock,
+  setInterval: () => 1, setTimeout: () => 1,
+  Date, Number, String, Boolean, Object, Array, Set, Map, Math, JSON, encodeURIComponent
+});
+
+(async () => {
+  await new Promise(r => setTimeout(r, 15));
+
+  // Default "Свежие сверху" (desc): newest blocks & newest entries first, while chapter headers stay above their chapters!
+  const descText = doc.getElementById("projectUnifiedFeed").textContent;
+  assertStrictlyOrdered(descText, [
+    "M_TAIL_2", "M_TAIL_1",
+    "Ревью № 2 · переходы и сообщения", "T_R2_2", "T_R2_1",
+    "M_MID_2", "M_MID_1",
+    "Ревью № 1 · переходы и сообщения", "T_R1_2", "M_R1_B", "M_R1_A", "T_R1_1",
+    "M_PRE_2", "M_PRE_1"
+  ], "desc order");
+
+  // Toggle to "Порядок: с начала" (asc): chronological top-to-bottom, headers STILL above their chapters!
+  doc.getElementById("feedOrderToggleBtn").click();
+  const ascText = doc.getElementById("projectUnifiedFeed").textContent;
+  assertStrictlyOrdered(ascText, [
+    "M_PRE_1", "M_PRE_2",
+    "Ревью № 1 · переходы и сообщения", "T_R1_1", "M_R1_A", "M_R1_B", "T_R1_2",
+    "M_MID_1", "M_MID_2",
+    "Ревью № 2 · переходы и сообщения", "T_R2_1", "T_R2_2",
+    "M_TAIL_1", "M_TAIL_2"
+  ], "asc order");
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+        )
+
+    def test_ui_project_accumulates_consecutive_sse_messages_during_503_and_deduplicates_on_200(
+        self,
+    ) -> None:
+        """During 503 on GET /api/projects/<id>, consecutive pre-review SSE events retain all received messages and deduplicate on 200."""
+        self._run_dashboard_node_harness(
+            r"""
+const { doc, byId } = makeDom();
+function countOcc(hay, needle) { return String(hay || "").split(needle).length - 1; }
+
+let activeES = null;
+function FakeES() { this.listeners = {}; activeES = this; }
+FakeES.prototype.addEventListener = function(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); };
+FakeES.prototype.close = function() {};
+FakeES.prototype.emit = function(ev, obj) { (this.listeners[ev] || []).forEach(fn => fn({ data: JSON.stringify(obj) })); };
+
+const win = {
+  location: { pathname: "/p/p-503", origin: "http://example.test:8765" },
+  history: { pushState(_s, _t, u) { win.location.pathname = u; } },
+  addEventListener() {}
+};
+
+const msg1 = { id: 1, project_id: "p-503", room_id: null, after_review_number: 0, kind: "operator", target_role: "both", author_name: "Оператор", text: "SSE_PRE_MSG_1", created_at: 100 };
+const msg2 = { id: 2, project_id: "p-503", room_id: null, after_review_number: 0, kind: "operator", target_role: "both", author_name: "Оператор", text: "SSE_PRE_MSG_2", created_at: 105 };
+const baseSum = {
+  project_id: "p-503", title: "PartialProj", goal: "503 accumulation", current_stage: "Init",
+  developer_client: "Antigravity", reviewer_client: "Codex", status: "active", phase: "developing",
+  done_items: [], remaining_items: ["Init"], deferred_items: [], review_count: 0,
+  active_room_id: null, active_room: null, latest_room: null, state_version: 1, updated_at: 100
+};
+
+let serverOk = false;
+async function fetchMock(url) {
+  if (url === "/api/auth") return { ok: true, status: 200, async json() { return { require_read_auth: false, authenticated: true }; } };
+  if (url === "/api/projects/p-503") {
+    if (!serverOk) return { ok: false, status: 503, async json() { return { error: "busy" }; } };
+    return {
+      ok: true, status: 200,
+      async json() {
+        return { project: Object.assign({}, baseSum, { event_seq: 12, last_operator_msg_id: 2, latest_operator_message: msg2, reviews: [], operator_messages: [msg1, msg2] }) };
+      }
+    };
+  }
+  throw new Error("unexpected fetch: " + url);
+}
+
+vm.runInNewContext(uiCode, {
+  window: win, document: doc, navigator: {}, EventSource: FakeES, fetch: fetchMock,
+  setInterval: () => 1, setTimeout: () => 1,
+  Date, Number, String, Boolean, Object, Array, Set, Map, Math, JSON, encodeURIComponent
+});
+
+(async () => {
+  await new Promise(r => setTimeout(r, 10));
+  // Event 1 (summary only, no operator_messages array) + GET returns 503:
+  activeES.emit("snapshot", { event_seq: 10, rooms: [], projects: [Object.assign({}, baseSum, { event_seq: 10, last_operator_msg_id: 1, latest_operator_message: msg1 })] });
+  await new Promise(r => setTimeout(r, 10));
+
+  // Event 2 (summary only, latest_operator_message = msg2, GET STILL returns 503):
+  activeES.emit("room_update", { event_seq: 11, project: Object.assign({}, baseSum, { event_seq: 11, last_operator_msg_id: 2, latest_operator_message: msg2 }) });
+  await new Promise(r => setTimeout(r, 10));
+
+  const during503 = byId.appRoot.textContent;
+  assert(during503.includes("HTTP 503") && during503.includes("Показана актуальная сводка"), "incomplete history warning shown on 503");
+  assert.strictEqual(countOcc(during503, "SSE_PRE_MSG_1"), 1, "first SSE message preserved across second SSE summary on 503");
+  assert.strictEqual(countOcc(during503, "SSE_PRE_MSG_2"), 1, "second SSE message shown on 503");
+
+  // Recovery: GET returns 200 with full operator_messages -> warning cleared, zero duplicates!
+  serverOk = true;
+  activeES.emit("room_update", { event_seq: 12, project: Object.assign({}, baseSum, { event_seq: 12, last_operator_msg_id: 2, latest_operator_message: msg2 }) });
+  await new Promise(r => setTimeout(r, 10));
+  const after200 = byId.appRoot.textContent;
+  assert(!after200.includes("HTTP 503"), "warning cleared after 200");
+  assert.strictEqual(countOcc(after200, "SSE_PRE_MSG_1"), 1, "msg1 deduplicated after 200");
+  assert.strictEqual(countOcc(after200, "SSE_PRE_MSG_2"), 1, "msg2 deduplicated after 200");
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+        )
+
+    def test_ui_project_completion_cards_cover_reviewer_and_author_between_session_close_without_duplicating_final_review(
+        self,
+    ) -> None:
+        """Between-session complete_project (reviewer at 0 sessions or author after R1) shows role card; final review approval adds no duplicate."""
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ReviewStore(Path(tmp) / "completions.db")
+
+            # 1. Zero-session project completed by reviewer via complete_project:
+            store.create_project(
+                {
+                    "project_id": "p-c-rev0",
+                    "title": "ZeroSessionRevClose",
+                    "goal": "G",
+                    "developer_client": "Antigravity",
+                    "reviewer_client": "Codex",
+                    "remaining_items": ["All done offline"],
+                }
+            )
+            store.update_project_progress(
+                "p-c-rev0",
+                {
+                    "actor": "developer",
+                    "expected_state_version": 1,
+                    "done_items": ["All done offline"],
+                    "remaining_items": [],
+                },
+            )
+            store.complete_project(
+                "p-c-rev0",
+                {
+                    "actor": "reviewer",
+                    "client_name": "Codex",
+                    "expected_state_version": 2,
+                    "seen_operator_msg_id": 0,
+                    "summary_primary": "REV_ZERO_SESSION_SUMMARY",
+                },
+            )
+
+            # 2. Project with intermediate Review #1 completed between sessions by author via complete_project:
+            store.create_project(
+                {
+                    "project_id": "p-c-dev1",
+                    "title": "AfterR1AuthorClose",
+                    "goal": "G",
+                    "developer_client": "Antigravity",
+                    "reviewer_client": "Codex",
+                    "remaining_items": ["S1"],
+                }
+            )
+            store.start_project_review(
+                "p-c-dev1",
+                {
+                    "room_id": "r-c-1",
+                    "expected_state_version": 1,
+                    "done_items": ["S1"],
+                    "remaining_items": [],
+                    "final_review": False,
+                    "initial_turn": {
+                        "summary_primary": "R1_INTERMEDIATE",
+                        "summary_next": "Check",
+                    },
+                },
+            )
+            store.add_turn(
+                "r-c-1",
+                {
+                    "actor": "reviewer",
+                    "client_name": "Codex",
+                    "expected_turn_seq": 1,
+                    "seen_operator_msg_id": 0,
+                    "action": "done",
+                    "summary_primary": "R1_OK",
+                    "summary_next": "Done",
+                },
+            )
+            store.complete_project(
+                "p-c-dev1",
+                {
+                    "actor": "developer",
+                    "client_name": "Antigravity",
+                    "expected_state_version": 3,
+                    "seen_operator_msg_id": 0,
+                    "summary_primary": "DEV_BETWEEN_REVIEWS_SUMMARY",
+                },
+            )
+
+            # 3. Project completed automatically via reviewer approving final_review=True:
+            store.create_project(
+                {
+                    "project_id": "p-c-fin",
+                    "title": "FinalRevAutoClose",
+                    "goal": "G",
+                    "developer_client": "Antigravity",
+                    "reviewer_client": "Codex",
+                    "remaining_items": ["S1"],
+                }
+            )
+            store.start_project_review(
+                "p-c-fin",
+                {
+                    "room_id": "r-c-fin",
+                    "expected_state_version": 1,
+                    "done_items": ["S1"],
+                    "remaining_items": [],
+                    "final_review": True,
+                    "initial_turn": {
+                        "summary_primary": "FINAL_SUBMIT",
+                        "summary_next": "Approve",
+                    },
+                },
+            )
+            store.add_turn(
+                "r-c-fin",
+                {
+                    "actor": "reviewer",
+                    "client_name": "Codex",
+                    "expected_turn_seq": 1,
+                    "seen_operator_msg_id": 0,
+                    "action": "done",
+                    "summary_primary": "FINAL_AUTO_APPROVED_TURN_SUMMARY",
+                    "summary_next": "Closed",
+                },
+            )
+
+            data_json = json.dumps(
+                {
+                    "rev0": store.get_project("p-c-rev0"),
+                    "dev1": store.get_project("p-c-dev1"),
+                    "fin": store.get_project("p-c-fin"),
+                },
+                ensure_ascii=False,
+            )
+
+        self._run_dashboard_node_harness(
+            f"const DATA = {data_json};\n"
+            + r"""
+const { doc, byId } = makeDom();
+const winListeners = {};
+const win = {
+  location: { pathname: "/p/p-c-rev0", origin: "http://example.test:8765" },
+  history: { pushState(_s, _t, u) { win.location.pathname = u; } },
+  addEventListener(ev, fn) { (winListeners[ev] = winListeners[ev] || []).push(fn); }
+};
+function FakeES() { this.listeners = {}; }
+FakeES.prototype.addEventListener = function() {};
+FakeES.prototype.close = function() {};
+
+async function fetchMock(url) {
+  if (url === "/api/auth") return { ok: true, status: 200, async json() { return { require_read_auth: false, authenticated: true }; } };
+  if (url === "/api/projects/p-c-rev0") return { ok: true, status: 200, async json() { return { project: DATA.rev0 }; } };
+  if (url === "/api/projects/p-c-dev1") return { ok: true, status: 200, async json() { return { project: DATA.dev1 }; } };
+  if (url === "/api/projects/p-c-fin") return { ok: true, status: 200, async json() { return { project: DATA.fin }; } };
+  throw new Error("unexpected fetch: " + url);
+}
+
+vm.runInNewContext(uiCode, {
+  window: win, document: doc, navigator: {}, EventSource: FakeES, fetch: fetchMock,
+  setInterval: () => 1, setTimeout: () => 1,
+  Date, Number, String, Boolean, Object, Array, Set, Map, Math, JSON, encodeURIComponent
+});
+
+(async () => {
+  await new Promise(r => setTimeout(r, 15));
+
+  // 1. Zero-session reviewer complete_project: shows reviewer role + summary, NO waiting-for-first-session card!
+  const c1 = doc.getElementById("projectStandaloneCompletionCard");
+  assert(c1 && c1.textContent.includes("Ревьюер (Codex) → Завершение проекта"), "reviewer role shown on 0-session close");
+  assert(c1.textContent.includes("REV_ZERO_SESSION_SUMMARY"));
+  assert(!byId.appRoot.textContent.includes("пока не открывались"), "waiting-for-first-session card suppressed on completed project");
+
+  // 2. Author complete_project between reviews: shows both R1 chapter and author completion card
+  win.location.pathname = "/p/p-c-dev1";
+  winListeners.popstate[0]({ state: null });
+  await new Promise(r => setTimeout(r, 15));
+  const c2 = doc.getElementById("projectStandaloneCompletionCard");
+  assert(c2 && c2.textContent.includes("Автор (Antigravity) → Завершение проекта"), "author role shown on between-session close");
+  assert(c2.textContent.includes("DEV_BETWEEN_REVIEWS_SUMMARY"));
+  assert(doc.getElementById("projectChapter_r-c-1"), "R1 chapter still visible alongside completion card");
+
+  // 3. Final review approval: outcome is already in Turn #2 of final review, so NO duplicate standalone completion card!
+  win.location.pathname = "/p/p-c-fin";
+  winListeners.popstate[0]({ state: null });
+  await new Promise(r => setTimeout(r, 15));
+  assert.strictEqual(doc.getElementById("projectStandaloneCompletionCard"), null, "no duplicate completion card on final review approval");
+  assert(byId.appRoot.textContent.includes("FINAL_AUTO_APPROVED_TURN_SUMMARY"), "final turn summary visible inside final chapter");
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+        )
+
+    def test_ui_live_turn_strip_states_and_room_named_all_navigation_details_and_draft_isolation(
+        self,
+    ) -> None:
+        """Live turn strip tracks handed_off/timeout/in_progress/paused; room_id='all' never collides with unified view; details & draft stay isolated."""
+        self._run_dashboard_node_harness(
+            r"""
+const { doc, byId } = makeDom();
+function findDetailsNodes(node, acc) {
+  const out = acc || [];
+  if (!node) return out;
+  if (node.tagName === "DETAILS") out.push(node);
+  (node.children || []).forEach(c => findDetailsNodes(c, out));
+  return out;
+}
+
+let activeES = null;
+function FakeES() { this.listeners = {}; activeES = this; }
+FakeES.prototype.addEventListener = function(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); };
+FakeES.prototype.close = function() {};
+FakeES.prototype.emit = function(ev, obj) { (this.listeners[ev] || []).forEach(fn => fn({ data: JSON.stringify(obj) })); };
+
+const histEntries = [{ state: null, url: "/p/p-live" }];
+let histIdx = 0;
+const winListeners = {};
+const win = {
+  location: { pathname: "/p/p-live", origin: "http://example.test:8765" },
+  history: {
+    get state() { return histEntries[histIdx].state; },
+    pushState(st, _t, u) { histEntries.splice(histIdx + 1); histEntries.push({ state: st, url: u }); histIdx = histEntries.length - 1; win.location.pathname = u; },
+    replaceState(st, _t, u) { histEntries[histIdx] = { state: st, url: u }; win.location.pathname = u; },
+    back() { histIdx -= 1; win.location.pathname = histEntries[histIdx].url; (winListeners.popstate || []).forEach(fn => fn({ state: histEntries[histIdx].state })); },
+    forward() { histIdx += 1; win.location.pathname = histEntries[histIdx].url; (winListeners.popstate || []).forEach(fn => fn({ state: histEntries[histIdx].state })); }
+  },
+  addEventListener(ev, fn) { (winListeners[ev] = winListeners[ev] || []).push(fn); }
+};
+
+// Session #1 literally has room_id === "all"!
+const rAll = {
+  room_id: "all", project_id: "p-live", review_number: 1, is_final_review: false,
+  title: "Room Literally Named All", subtask: "Done", developer_client: "Antigravity", reviewer_client: "Codex",
+  ball: "done", work_state: "done", turn_count: 1, event_seq: 5, updated_at: 90, ball_updated_at: 90,
+  turns: [{ seq: 1, actor: "reviewer", client_name: "Codex", action: "done", ball_after: "done", summary_primary: "R_ALL_TURN1", summary_next: "OK", details: "DET_IN_ROOM_ALL", created_at: 90 }],
+  operator_messages: []
+};
+let rActive = {
+  room_id: "r-act", project_id: "p-live", review_number: 2, is_final_review: false,
+  title: "Active Review 2", subtask: "Авторская тема до подхвата", developer_client: "Antigravity", reviewer_client: "Codex",
+  ball: "reviewer", work_state: "handed_off", turn_count: 1, event_seq: 10, updated_at: 100, ball_updated_at: 100,
+  opponent_timed_out: false, timeout_kind: null,
+  turns: [{ seq: 1, actor: "developer", client_name: "Antigravity", action: "review", ball_after: "reviewer", summary_primary: "R_ACT_TURN1", summary_next: "Check", details: "DET_IN_ROOM_ACT", created_at: 100 }],
+  operator_messages: []
+};
+let curProj = {
+  project_id: "p-live", title: "LiveProj", goal: "Live & room=all", current_stage: "S2",
+  developer_client: "Antigravity", reviewer_client: "Codex", status: "active", phase: "in_review",
+  done_items: ["S1"], remaining_items: ["S2"], deferred_items: [], review_count: 2,
+  active_room_id: "r-act", active_room: rActive, latest_room: rActive, reviews: [rActive, rAll],
+  operator_messages: [], state_version: 2, event_seq: 10, updated_at: 100
+};
+
+async function fetchMock(url) {
+  if (url === "/api/auth") return { ok: true, status: 200, async json() { return { require_read_auth: false, authenticated: true }; } };
+  if (url === "/api/projects/p-live") return { ok: true, status: 200, async json() { return { project: curProj }; } };
+  if (url === "/api/rooms/all") return { ok: true, status: 200, async json() { return { room: rAll }; } };
+  throw new Error("unexpected fetch: " + url);
+}
+
+vm.runInNewContext(uiCode, {
+  window: win, document: doc, navigator: {}, EventSource: FakeES, fetch: fetchMock,
+  setInterval: () => 1, setTimeout: () => 1,
+  Date, Number, String, Boolean, Object, Array, Set, Map, Math, JSON, encodeURIComponent
+});
+
+(async () => {
+  await new Promise(r => setTimeout(r, 15));
+
+  // 1. Handed off with pre-filled subtask: must NOT claim "В работе" or "Текущая подзадача"!
+  let strip = doc.getElementById("liveTurnStrip_r-act").textContent;
+  assert(strip.includes("Передано · ожидает Codex") && strip.includes("Тема хода: «Авторская тема до подхвата»"));
+  assert(!strip.includes("В работе") && !strip.includes("Текущая подзадача"));
+
+  // Type a draft in composer and expand Turn #1 details ONLY in room "all":
+  const ta = doc.getElementById("operatorMsgInput");
+  ta.value = "Черновик сохраняется при всех обновлениях";
+  ta.trigger("input");
+
+  const detAllBefore = findDetailsNodes(doc.getElementById("projectChapter_all"))[0];
+  const detActBefore = findDetailsNodes(doc.getElementById("projectChapter_r-act"))[0];
+  detAllBefore.open = true;
+  detAllBefore.trigger("toggle");
+  assert.strictEqual(detActBefore.open, false, "Turn #1 in r-act must stay closed when Turn #1 in room 'all' opens");
+
+  // 2. Pickup timeout fires (event_seq 11): live strip warns, timeout message recorded:
+  const tmoMsg = { id: 9, project_id: "p-live", room_id: "r-act", after_turn_seq: 1, kind: "opponent_timeout", target_role: "author", text: "Ревью не взято за 15м", created_at: 115 };
+  rActive = Object.assign({}, rActive, { event_seq: 11, opponent_timed_out: true, timeout_kind: "pickup_timeout", timeout_message_id: 9, operator_messages: [tmoMsg] });
+  curProj = Object.assign({}, curProj, { event_seq: 11, active_room: rActive, latest_room: rActive, reviews: [rActive, rAll], operator_messages: [tmoMsg] });
+  activeES.emit("room_update", { event_seq: 11, room: rActive, project: curProj });
+  await new Promise(r => setTimeout(r, 15));
+  strip = doc.getElementById("liveTurnStrip_r-act").textContent;
+  assert(strip.includes("Задание ещё не взято в работу · нет progress от Codex"), "pickup_timeout shown in live strip");
+
+  // 3. Codex calls `progress` (event_seq 12): timeout warning clears from live strip -> "В работе", historical timeout card stays in chapter!
+  rActive = Object.assign({}, rActive, { event_seq: 12, work_state: "in_progress", subtask: "Проверяю граничные сценарии", opponent_timed_out: false, timeout_kind: null, ball_claimed_at: 120 });
+  curProj = Object.assign({}, curProj, { event_seq: 12, active_room: rActive, latest_room: rActive, reviews: [rActive, rAll] });
+  activeES.emit("room_update", { event_seq: 12, room: rActive, project: curProj });
+  await new Promise(r => setTimeout(r, 15));
+  strip = doc.getElementById("liveTurnStrip_r-act").textContent;
+  assert(strip.includes("В работе · Codex") && strip.includes("Текущая подзадача: «Проверяю граничные сценарии»"));
+  assert(!strip.includes("Задание ещё не взято"), "timeout cleared from live strip after progress");
+  assert(doc.getElementById("projectChapter_r-act").textContent.includes("Ревью не взято за 15м"), "historical timeout message stays in chapter history");
+
+  // 4. Pause on operator_rev (event_seq 13):
+  rActive = Object.assign({}, rActive, { event_seq: 13, ball: "operator_rev", work_state: "paused" });
+  curProj = Object.assign({}, curProj, { event_seq: 13, active_room: rActive, latest_room: rActive, reviews: [rActive, rAll] });
+  activeES.emit("room_update", { event_seq: 13, room: rActive, project: curProj });
+  await new Promise(r => setTimeout(r, 15));
+  assert(doc.getElementById("liveTurnStrip_r-act").textContent.includes("Ждёт тебя в чате Codex"));
+
+  // Check details independence & draft preservation survived all 3 SSE updates!
+  assert.strictEqual(findDetailsNodes(doc.getElementById("projectChapter_all"))[0].open, true, "room 'all' Turn #1 stays open");
+  assert.strictEqual(findDetailsNodes(doc.getElementById("projectChapter_r-act"))[0].open, false, "room 'r-act' Turn #1 stays closed");
+  assert.strictEqual(doc.getElementById("operatorMsgInput").value, "Черновик сохраняется при всех обновлениях");
+
+  // 5. Navigation with room_id === "all" + Back/Forward:
+  // Navigate to /r/all, then click "← К проекту" -> opens single tab for room "all" (NOT unified view!), then click "Всё общение" -> unified view!
+  findBtnByText(doc.getElementById("projectChapter_all"), "Сессия /r/all").click();
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(win.location.pathname, "/r/all");
+
+  findBtnByText(byId.appRoot, "← К проекту").click();
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(win.location.pathname, "/p/p-live");
+  assert(byId.appRoot.textContent.includes("Просмотр архива Ревью № 1"), "room_id='all' opens isolated single-session tab #1");
+  assert(!byId.appRoot.textContent.includes("R_ACT_TURN1"), "active room hidden while room 'all' tab is selected");
+
+  // Go Home and click Project card -> opens unified "Всё общение" (both R_ALL_TURN1 and R_ACT_TURN1 visible), Back x2 restores room "all" tab!
+  byId.homeBtn.click();
+  doc.getElementById("projectCard_p-live").click();
+  await new Promise(r => setTimeout(r, 10));
+  assert(byId.appRoot.textContent.includes("R_ALL_TURN1") && byId.appRoot.textContent.includes("R_ACT_TURN1"), "unified view shows both rooms");
+  assert(!byId.appRoot.textContent.includes("Просмотр архива Ревью № 1"));
+
+  win.history.back();
+  win.history.back();
+  await new Promise(r => setTimeout(r, 10));
+  assert(byId.appRoot.textContent.includes("Просмотр архива Ревью № 1") && !byId.appRoot.textContent.includes("R_ACT_TURN1"), "Back x2 restores single tab for room_id='all'");
+  assert.strictEqual(doc.getElementById("operatorMsgInput").value, "Черновик сохраняется при всех обновлениях", "composer draft still intact");
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

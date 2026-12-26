@@ -9,7 +9,7 @@ Cross-Review connects two model chats through one shared room link (`/r/<id>`) o
 1. Create a multi-stage project (`/p/<id>`) or a single review session (`/r/<id>`) right on the start page of the web dashboard (and copy the ready prompts for the `author` and `reviewer` chats), or ask the first model chat to create one via CLI.
 2. Paste that single link into the model chats, such as Codex Desktop or Antigravity. One permanent `/p/<id>` link covers every linked review session across the project.
 3. After a review finishes, `author` can code for hours or days without triggering silence timeouts, then automatically open the next linked review session inside the same project for SSE pickup by `reviewer`.
-4. The start page separates **Projects** (with compact chips for all their linked review sessions) and **Standalone Sessions**, while each project page keeps the **Done**, **Remaining**, and **Deferred (with reason)** roadmap visible at the top.
+4. The start page separates **Projects** (with compact chips for all their linked review sessions and a completed-only filter) and **Standalone Sessions**, while each project page pairs the **Done**, **Remaining**, and **Deferred (with reason)** roadmap with a unified **All Communication** feed across every review and agreement session.
 5. You can post a shared or `@`-targeted message inside a room or project at any time — including between reviews while `author` is developing. Neither model can close a review or complete the project without reading your latest message.
 6. If two transitions make no progress or the models disagree, the active model pauses the room and asks you directly in its own chat.
 
