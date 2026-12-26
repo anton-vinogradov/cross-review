@@ -2071,7 +2071,10 @@ vm.runInContext(uiCode, sandbox);
                 # 2. Live browser SSE `/api/events` receives `cli_presence` on connect (0->1) and disconnect (1->0)
                 #    during `developing`, WITHOUT changing `state_version` or `updated_at`!
                 now[0] = 50_123.0
-                with c.stream_events(read_timeout=2.0) as browser_evs:
+                with c.stream_events(
+                    read_timeout=2.0,
+                    deadline=time.monotonic() + 2.5,
+                ) as browser_evs:
                     b_snap = next(browser_evs)
                     self.assertEqual(b_snap.event, "snapshot")
                     self.assertFalse(b_snap.data["projects"][0]["cli_reviewer_connected"])
@@ -3209,7 +3212,11 @@ vm.runInContext(uiCode, sandbox);
                 self.assertEqual(p_after["state_version"], ver_before)
 
                 # Browser `/api/events` reconnecting with `Last-Event-ID: last_seq` immediately receives `presence_sync`!
-                with c.stream_events(after_seq=last_seq, read_timeout=1.5) as global_evs:
+                with c.stream_events(
+                    after_seq=last_seq,
+                    read_timeout=1.5,
+                    deadline=time.monotonic() + 1.5,
+                ) as global_evs:
                     sync_ev = next(global_evs)
                     self.assertEqual(sync_ev.event, "presence_sync")
                     self.assertEqual(
@@ -3224,7 +3231,12 @@ vm.runInContext(uiCode, sandbox);
                     )
 
                 # Per-project `/api/projects/p-rst/events` reconnect also emits `presence_sync`:
-                with c.stream_events(project_id="p-rst", after_seq=last_seq, read_timeout=1.5) as proj_evs:
+                with c.stream_events(
+                    project_id="p-rst",
+                    after_seq=last_seq,
+                    read_timeout=1.5,
+                    deadline=time.monotonic() + 1.5,
+                ) as proj_evs:
                     psync_ev = next(proj_evs)
                     self.assertEqual(psync_ev.event, "presence_sync")
                     self.assertFalse(psync_ev.data["projects"][0]["cli_reviewer_connected"])
@@ -3477,6 +3489,49 @@ vm.runInContext(uiCode, sandbox);
   assert(byId.appRoot.textContent.includes("версия v3"), "roadmap state_version unchanged");
   ta = documentObj.getElementById("operatorMsgInput");
   assert.strictEqual(ta.value, "@NewName черновик переживает presence_sync", "unsent draft preserved intact");
+  // 3. P3 #1: Archived review closed with empty `reviewer_client: ""` before `NewName` joined
+  //    must show generic role `"Ревьюер"`, NOT `NewName`!
+  const archEmptyRev = Object.assign({}, archRev1, {
+    room_id: "p8-r0",
+    review_number: 1,
+    reviewer_client: "",
+    operator_messages: [
+      {
+        id: 12,
+        room_id: "p8-r0",
+        project_id: "p-ui8",
+        after_turn_seq: 1,
+        after_review_number: 1,
+        author_name: "Оператор",
+        target_role: "reviewer",
+        kind: "operator",
+        text: "@reviewer замечание до подключения ревьюера",
+        created_at: 96
+      }
+    ]
+  });
+  const activeRev2 = Object.assign({}, archRev1, {
+    room_id: "p8-r2",
+    review_number: 2,
+    ball: "reviewer",
+    work_state: "handed_off",
+    reviewer_client: "NewName",
+    operator_messages: []
+  });
+  Object.assign(proj8, {
+    review_count: 2,
+    active_room_id: "p8-r2",
+    active_room: activeRev2,
+    latest_room: activeRev2,
+    reviews: [activeRev2, archEmptyRev],
+    event_seq: 25
+  });
+  activeES.emit("room_update", { event_seq: 25, project: proj8 });
+  await new Promise(r => setTimeout(r, 10));
+  documentObj.getElementById("reviewTab_1").click();
+  const emptyArchText = byId.appRoot.textContent;
+  assert(emptyArchText.includes("Оператор → Ревьюеру (Ревьюер)"), "empty archive reviewer_client must render generic role");
+  assert(!emptyArchText.includes("Оператор → Ревьюеру (NewName)"), "empty archive reviewer_client must NOT inherit later NewName");
 })().catch(err => {
   console.error(err);
   process.exit(1);
@@ -3498,6 +3553,233 @@ vm.runInContext(uiCode, sandbox);
                 0,
                 f"Node Turn 8 UI test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
             )
+
+    def test_sse_reconnect_presence_sync_never_overwrites_cli_connect_or_disconnect_occurring_after_retry_frame(
+        self,
+    ) -> None:
+        """Turn 10 P2: CLI connect or disconnect right after SSE `retry:` frame stays consistent across `room_update`, `presence_sync`, and subsequent updates."""
+        from xreview.client import parse_sse_frames
+        from xreview.server import SseStreamResponse
+
+        def _parse_single_chunk(raw_chunk: bytes) -> Any:
+            lines = iter(raw_chunk.splitlines(keepends=True))
+            return next(parse_sse_frames(lines))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            harness = SwappableServerHarness(
+                Path(tmp) / "t10_race.sqlite3",
+                sse_keepalive_sec=0.2,
+            )
+            c = harness.client()
+            try:
+                c.create_project(
+                    title="Post-Retry Presence Race",
+                    goal="Prevent pre-retry presence snapshot from clobbering fresh cli_presence events",
+                    remaining_items=["Stage 1"],
+                    project_id="p-r10",
+                    reviewer_client="Codex",
+                )
+
+                for sse_path in ("/api/events", "/api/projects/p-r10/events"):
+                    # --- Direction 1: CLI offline before `retry:`, connects right after `retry:` ---
+                    seq0 = c.get_project("p-r10")["event_seq"]
+                    self.assertFalse(c.get_project("p-r10")["cli_reviewer_connected"])
+
+                    sse_res1 = harness.app.dispatch(
+                        "GET",
+                        sse_path,
+                        headers={"Last-Event-ID": str(seq0)},
+                    )
+                    self.assertIsInstance(sse_res1, SseStreamResponse)
+                    assert isinstance(sse_res1, SseStreamResponse)
+                    try:
+                        chunks1 = iter(sse_res1.chunks)
+                        self.assertEqual(next(chunks1), b"retry: 2000\n\n")
+
+                        # Right after `retry:` (before `events_since_or_reset` runs), connect CLI reviewer!
+                        dl1 = time.monotonic() + 2.0
+                        with harness.client().stream_events(
+                            project_id="p-r10",
+                            role="reviewer",
+                            client_kind="cli",
+                            read_timeout=1.5,
+                            deadline=dl1,
+                        ) as cli_evs:
+                            _ = next(cli_evs)
+                            ev_upd_on = _parse_single_chunk(next(chunks1))
+                            self.assertEqual(ev_upd_on.event, "room_update")
+                            self.assertTrue(ev_upd_on.data["project"]["cli_reviewer_connected"])
+
+                            ev_sync_on = _parse_single_chunk(next(chunks1))
+                            self.assertEqual(ev_sync_on.event, "presence_sync")
+                            self.assertTrue(
+                                ev_sync_on.data["projects"][0]["cli_reviewer_connected"],
+                                f"presence_sync on {sse_path} must NOT clobber post-retry CLI connect with False",
+                            )
+
+                        # Exiting `cli_evs` disconnects CLI -> cursor must still deliver follow-up `False`!
+                        ev_follow_off = _parse_single_chunk(next(chunks1))
+                        self.assertEqual(ev_follow_off.event, "room_update")
+                        self.assertFalse(ev_follow_off.data["project"]["cli_reviewer_connected"])
+                    finally:
+                        sse_res1.close()
+
+                    # --- Direction 2: CLI online before `retry:`, disconnects right after `retry:` ---
+                    dl2 = time.monotonic() + 2.0
+                    cli_cm = harness.client().stream_events(
+                        project_id="p-r10",
+                        role="reviewer",
+                        client_kind="cli",
+                        read_timeout=1.5,
+                        deadline=dl2,
+                    )
+                    cli_iter = cli_cm.__enter__()
+                    try:
+                        _ = next(cli_iter)
+                        self.assertTrue(c.get_project("p-r10")["cli_reviewer_connected"])
+                        seq1 = c.get_project("p-r10")["event_seq"]
+
+                        sse_res2 = harness.app.dispatch(
+                            "GET",
+                            sse_path,
+                            headers={"Last-Event-ID": str(seq1)},
+                        )
+                        self.assertIsInstance(sse_res2, SseStreamResponse)
+                        assert isinstance(sse_res2, SseStreamResponse)
+                        try:
+                            chunks2 = iter(sse_res2.chunks)
+                            self.assertEqual(next(chunks2), b"retry: 2000\n\n")
+
+                            # Disconnect CLI right after `retry:`!
+                            cli_cm.__exit__(None, None, None)
+                            cli_cm = None  # type: ignore[assignment]
+
+                            ev_upd_off = _parse_single_chunk(next(chunks2))
+                            self.assertEqual(ev_upd_off.event, "room_update")
+                            self.assertFalse(ev_upd_off.data["project"]["cli_reviewer_connected"])
+
+                            ev_sync_off = _parse_single_chunk(next(chunks2))
+                            self.assertEqual(ev_sync_off.event, "presence_sync")
+                            self.assertFalse(
+                                ev_sync_off.data["projects"][0]["cli_reviewer_connected"],
+                                f"presence_sync on {sse_path} must NOT clobber post-retry CLI disconnect with True",
+                            )
+
+                            # Reconnect CLI -> cursor must still deliver follow-up `True`!
+                            with harness.client().stream_events(
+                                project_id="p-r10",
+                                role="reviewer",
+                                client_kind="cli",
+                                read_timeout=1.5,
+                                deadline=dl2,
+                            ) as cli_evs_again:
+                                _ = next(cli_evs_again)
+                                ev_follow_on = _parse_single_chunk(next(chunks2))
+                                self.assertEqual(ev_follow_on.event, "room_update")
+                                self.assertTrue(ev_follow_on.data["project"]["cli_reviewer_connected"])
+                        finally:
+                            sse_res2.close()
+                    finally:
+                        if cli_cm is not None:
+                            cli_cm.__exit__(None, None, None)
+            finally:
+                harness.close()
+
+    def test_leading_dash_room_id_resume_hint_and_3e6cb48_pickup_migration_ignore_operator_prefix_collision(
+        self,
+    ) -> None:
+        """Turn 10 P3 #2 & #3: `--room-id=-one` parses cleanly in `resume_listen_hint`, and migration filters `message_kind='opponent_timeout'`."""
+        import shlex
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            now = [300_000.0]
+            harness = SwappableServerHarness(
+                tmp_path / "t10_p3.sqlite3",
+                clock=lambda: now[0],
+                opponent_timeout_sec=14400.0,
+                pickup_timeout_sec=900.0,
+            )
+            state_dir = tmp_path / "cli"
+            c = harness.client()
+            try:
+                # 1. Leading-dash `room_id="-one"` in `resume_listen_hint`:
+                c.create_project(
+                    title="Dash Room ID Project",
+                    goal="Ensure --room-id=-one works when room_id starts with '-'",
+                    remaining_items=["A"],
+                    project_id="p-dash",
+                    room_id="-one",
+                    reviewer_client="Codex",
+                    initial_turn={
+                        "action": "review",
+                        "summary_primary": "Ready",
+                        "summary_next": "Check",
+                    },
+                )
+                now[0] += 901.0
+                rc_t, docs_t = self._run_cli(
+                    harness,
+                    state_dir,
+                    ["listen", "--room", "http://127.0.0.1:8765/p/p-dash", "--role", "author"],
+                )
+                self.assertEqual(rc_t, 0)
+                hint = docs_t[0]["resume_listen_hint"]
+                self.assertIn("--room-id=-one", hint)
+                c.send_turn("-one", "reviewer", 1, "Approved", "Done", action="done")
+                rc_res, docs_res = self._run_cli(harness, state_dir, shlex.split(hint)[1:])
+                self.assertEqual(rc_res, 0)
+                self.assertEqual(docs_res[0]["room"]["room_id"], "-one")
+                self.assertEqual(docs_res[0]["room"]["ball"], "done")
+
+                # 2. Simulate intermediate `3e6cb48` DB row (`pickup_timeout_message_id IS NULL` and `timeout_kind='opponent_timeout'`)
+                #    followed by a human operator message whose custom `request_id` starts with `sys-pickup-`:
+                c.create_project(
+                    title="Migration Prefix Guard",
+                    goal="Never pick human operator message with sys-pickup-* request_id as timeout notice",
+                    remaining_items=["B"],
+                    project_id="p-mig10",
+                    room_id="r-mig10",
+                    reviewer_client="Codex",
+                    initial_turn={
+                        "action": "review",
+                        "summary_primary": "Ready",
+                        "summary_next": "Check",
+                    },
+                )
+                now[0] += 900.0
+                fired_p = harness.store.check_expired_opponent_timeouts()
+                true_pickup_id = fired_p[0]["timeout_message_id"]
+                human_collision = c.send_project_operator_message(
+                    "p-mig10",
+                    text="Hello from human with colliding request_id",
+                    request_id="sys-pickup-note",
+                )
+                self.assertGreater(human_collision["message"]["id"], true_pickup_id)
+
+                # Clear `pickup_timeout_message_id` in SQLite to simulate a `3e6cb48` database before migration:
+                raw_conn = sqlite3.connect(str(tmp_path / "t10_p3.sqlite3"))
+                try:
+                    raw_conn.execute(
+                        """
+                        UPDATE rooms
+                        SET pickup_timeout_message_id = NULL, timeout_kind = 'opponent_timeout'
+                        WHERE room_id = 'r-mig10'
+                        """
+                    )
+                    raw_conn.commit()
+                finally:
+                    raw_conn.close()
+
+                # Restart `ReviewStore` so `_init_schema` backfill runs:
+                harness.restart(clock=lambda: now[0])
+                room_after_mig = harness.client().get_room("r-mig10")
+                self.assertTrue(room_after_mig["opponent_timed_out"])
+                self.assertEqual(room_after_mig["timeout_kind"], "pickup_timeout")
+                self.assertEqual(room_after_mig["timeout_message_id"], true_pickup_id)
+                self.assertNotEqual(room_after_mig["timeout_message"], "Hello from human with colliding request_id")
+            finally:
+                harness.close()
 
 
 if __name__ == "__main__":

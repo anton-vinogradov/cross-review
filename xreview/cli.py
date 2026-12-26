@@ -893,7 +893,14 @@ def _print_opponent_timeout(
         and exc.room.get("room_id")
     ):
         eff_hint_room_id = str(exc.room["room_id"])
-    room_id_part = f" --room-id {eff_hint_room_id}" if (is_project and eff_hint_room_id) else ""
+    if is_project and eff_hint_room_id:
+        room_id_part = (
+            f" --room-id={eff_hint_room_id}"
+            if eff_hint_room_id.startswith("-")
+            else f" --room-id {eff_hint_room_id}"
+        )
+    else:
+        room_id_part = ""
     room_url = (
         f"{server_url}/r/{exc.room['room_id']}"
         if server_url

@@ -4457,8 +4457,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           const m = entry.msg;
           const isTimeoutNotice = m.kind === "opponent_timeout";
           const tRole = m.target_role || inferDraftTargetRole(selRoom, m.text);
-          const roomDevName = selRoom.developer_client || proj.developer_client || "Автор";
-          const roomRevName = selRoom.reviewer_client || proj.reviewer_client || "Ревьюер";
+          const isClosedSelRoom = isArchiveTab || selRoom.ball === "done";
+          const roomDevName = selRoom.developer_client || (!isClosedSelRoom && proj.developer_client) || "Автор";
+          const roomRevName = selRoom.reviewer_client || (!isClosedSelRoom && proj.reviewer_client) || "Ревьюер";
           const card = document.createElement("div");
           card.className = isTimeoutNotice ? "turn-card turn-op" : "turn-card turn-user-msg";
           const head = document.createElement("div");

@@ -474,6 +474,55 @@ class ReviewStore:
                 return True
             return False
 
+    def list_live_project_presence(
+        self,
+        project_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Read current live CLI SSE presence for one or all projects after SSE event replay."""
+        with self._read_tx() as conn:
+            if project_id is not None:
+                p_rows = conn.execute(
+                    "SELECT project_id, status, active_room_id FROM projects WHERE project_id = ?",
+                    (project_id,),
+                ).fetchall()
+            else:
+                p_rows = conn.execute(
+                    """
+                    SELECT project_id, status, active_room_id
+                    FROM projects
+                    ORDER BY CASE WHEN status = 'completed' THEN 1 ELSE 0 END ASC,
+                             updated_at DESC
+                    """
+                ).fetchall()
+            out: list[dict[str, Any]] = []
+            for row in p_rows:
+                pid = str(row["project_id"])
+                is_comp = str(row["status"] or "active") == "completed"
+                active_rid: str | None = row["active_room_id"]
+                if active_rid and not is_comp:
+                    ar = conn.execute(
+                        "SELECT ball FROM rooms WHERE room_id = ?",
+                        (active_rid,),
+                    ).fetchone()
+                    if ar is None or ar["ball"] == "done":
+                        active_rid = None
+                out.append(
+                    {
+                        "project_id": pid,
+                        "cli_author_connected": (
+                            False
+                            if is_comp
+                            else self._is_cli_role_connected(pid, active_rid, "developer")
+                        ),
+                        "cli_reviewer_connected": (
+                            False
+                            if is_comp
+                            else self._is_cli_role_connected(pid, active_rid, "reviewer")
+                        ),
+                    }
+                )
+            return out
+
     def close(self) -> None:
         with self._cond:
             self._closed = True
@@ -933,6 +982,7 @@ class ReviewStore:
                         SELECT MAX(m.message_id)
                         FROM operator_messages m
                         WHERE m.room_id = rooms.room_id
+                          AND COALESCE(m.message_kind, 'operator') = 'opponent_timeout'
                           AND m.request_id LIKE 'sys-pickup-%'
                     ),
                     CASE WHEN timeout_kind = 'pickup_timeout' THEN timeout_message_id ELSE NULL END
@@ -1256,7 +1306,9 @@ class ReviewStore:
                     fb_opp = conn.execute(
                         """
                         SELECT message_id FROM operator_messages
-                        WHERE room_id = ? AND request_id LIKE 'sys-timeout-%'
+                        WHERE room_id = ?
+                          AND COALESCE(message_kind, 'operator') = 'opponent_timeout'
+                          AND request_id LIKE 'sys-timeout-%'
                         ORDER BY message_id DESC LIMIT 1
                         """,
                         (room_id,),
@@ -1280,7 +1332,9 @@ class ReviewStore:
                     fb_pick = conn.execute(
                         """
                         SELECT message_id FROM operator_messages
-                        WHERE room_id = ? AND request_id LIKE 'sys-pickup-%'
+                        WHERE room_id = ?
+                          AND COALESCE(message_kind, 'operator') = 'opponent_timeout'
+                          AND request_id LIKE 'sys-pickup-%'
                         ORDER BY message_id DESC LIMIT 1
                         """,
                         (room_id,),
