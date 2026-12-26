@@ -100,15 +100,20 @@ def _sync_site_skill_to_server_hash(
     srv_hash = (client.last_server_skill_hash or "").strip() if client is not None else ""
     if not srv_hash or not server_url:
         return None
+    has_journal = (root / ".xreview-update-journal.json").is_file()
     manifest_path = root / ".xreview-skill-manifest.json"
-    if not manifest_path.is_file() or _is_site_auto_update_disabled_fast(root):
+    if (not manifest_path.is_file() and not has_journal) or _is_site_auto_update_disabled_fast(root):
         return None
-    try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8", errors="replace"))
-    except (OSError, json.JSONDecodeError, ValueError):
-        return None
-    local_hash = str(manifest.get("skill_hash") or "").strip() if isinstance(manifest, dict) else ""
-    if not local_hash or local_hash == srv_hash:
+    local_hash = ""
+    if manifest_path.is_file():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, json.JSONDecodeError, ValueError):
+            if not has_journal:
+                return None
+            manifest = {}
+        local_hash = str(manifest.get("skill_hash") or "").strip() if isinstance(manifest, dict) else ""
+    if not has_journal and (not local_hash or local_hash == srv_hash):
         return None
     retry_stamp = root / ".xreview-cli-autosync"
     now = time.time()
@@ -151,11 +156,15 @@ def _sync_site_skill_to_server_hash(
             pass
         return None
     if isinstance(parsed, dict) and parsed.get("status") == "updated":
+        actual_hash = str(parsed.get("skill_hash") or parsed.get("new") or srv_hash)
+        actual_srv_ver = parsed.get("server_version") or (
+            client.last_server_version if client is not None else None
+        )
         return {
             "old": parsed.get("old", local_hash),
-            "new": parsed.get("new", srv_hash),
-            "skill_hash": srv_hash,
-            "server_version": (client.last_server_version if client else None) or parsed.get("server_version"),
+            "new": actual_hash,
+            "skill_hash": actual_hash,
+            "server_version": actual_srv_ver,
             "action": "reread SKILL.md before continuing",
         }
     try:
@@ -742,7 +751,7 @@ def acquire_durable_request_id(
     server_url: str = "",
     room_id: str | None = None,
     canonical_role: str | None = None,
-) -> tuple[str, Path | None]:
+) -> tuple[str, Path | None, bool]:
     """Persist content-addressed request_id BEFORE network I/O, preserving 2f650c5/f83eb51 upgrades."""
     state_dir = _resolve_state_dir(config_dir)
     digest = _intent_digest(intent)
@@ -789,13 +798,13 @@ def acquire_durable_request_id(
     if explicit_request_id:
         for _, cand_path, cand_req_id in candidate_records:
             if cand_req_id == explicit_request_id:
-                return explicit_request_id, cand_path
-        return explicit_request_id, None
+                return explicit_request_id, cand_path, True
+        return explicit_request_id, None, False
 
     op = str(intent.get("op", ""))
     for kind, cand_path, cand_req_id in candidate_records:
         if kind == "current":
-            return cand_req_id, cand_path
+            return cand_req_id, cand_path, True
         if _is_legacy_pending_unambiguous(
             state_dir=state_dir,
             op=op,
@@ -804,7 +813,7 @@ def acquire_durable_request_id(
             room_id=room_id,
             canonical_role=canonical_role,
         ):
-            return cand_req_id, cand_path
+            return cand_req_id, cand_path, True
         _raise_ambiguous_legacy_pending(
             op=op,
             legacy_path=cand_path,
@@ -818,7 +827,15 @@ def acquire_durable_request_id(
         journal_path,
         {"intent_digest": digest, "request_id": req_id, "intent": intent},
     )
-    return req_id, journal_path
+    return req_id, journal_path, False
+
+
+def _should_clear_journal_on_remote_error(exc: RemoteAPIError, reused_existing: bool) -> bool:
+    if 400 <= exc.status < 500:
+        return True
+    if exc.status == 501 and not reused_existing and not bool(getattr(exc, "after_mutation", False)):
+        return True
+    return False
 
 
 def clear_durable_request_id(journal_path: Path | None) -> None:
@@ -1468,7 +1485,7 @@ def cmd_start(args: argparse.Namespace) -> int:
             rev_intent["goal_spec"] = goal_spec
         if artifacts is not None:
             rev_intent["artifacts"] = artifacts
-        req_id, journal_path = acquire_durable_request_id(
+        req_id, journal_path, reused_rev_j = acquire_durable_request_id(
             intent=rev_intent,
             explicit_request_id=explicit_req_id,
             prefix="rev",
@@ -1501,7 +1518,7 @@ def cmd_start(args: argparse.Namespace) -> int:
                 request_id=req_id,
             )
         except RemoteAPIError as exc:
-            if 400 <= exc.status < 500 or exc.status == 501:
+            if _should_clear_journal_on_remote_error(exc, reused_rev_j):
                 clear_durable_request_id(journal_path)
             raise
 
@@ -1617,7 +1634,7 @@ def cmd_start(args: argparse.Namespace) -> int:
             proj_intent["goal_spec"] = goal_spec
         if artifacts is not None:
             proj_intent["artifacts"] = artifacts
-        req_id, journal_path = acquire_durable_request_id(
+        req_id, journal_path, reused_proj_j = acquire_durable_request_id(
             intent=proj_intent,
             explicit_request_id=explicit_req_id,
             prefix="proj",
@@ -1651,7 +1668,7 @@ def cmd_start(args: argparse.Namespace) -> int:
                 request_id=req_id,
             )
         except RemoteAPIError as exc:
-            if 400 <= exc.status < 500 or exc.status == 501:
+            if _should_clear_journal_on_remote_error(exc, reused_proj_j):
                 clear_durable_request_id(journal_path)
             raise
 
@@ -1808,7 +1825,7 @@ def cmd_start(args: argparse.Namespace) -> int:
             dict(base_start_intent),
         )
 
-    req_id, journal_path = acquire_durable_request_id(
+    req_id, journal_path, _ = acquire_durable_request_id(
         intent=intent,
         explicit_request_id=explicit_req_id,
         prefix="start",
@@ -2070,8 +2087,23 @@ def cmd_join(args: argparse.Namespace) -> int:
     role = joined["role"]
     room_url = f"{server_url}/r/{room_id}"
     actionable = actionable_balls_for_role(canonical_role)
+    room_ready_now = room["ball"] in actionable
+    if (
+        listen
+        and room_ready_now
+        and canonical_role == "developer"
+        and room.get("project_id")
+        and room["ball"] == "done"
+    ):
+        proj_for_join = client.get_project(str(room["project_id"]))
+        if (
+            proj_for_join.get("status") != "completed"
+            and proj_for_join.get("operator_paused")
+            and proj_for_join.get("active_room") is None
+        ):
+            room_ready_now = False
 
-    if not listen or room["ball"] in actionable:
+    if not listen or room_ready_now:
         out_jr: dict[str, Any] = {
             "event": "joined",
             "role": role,
@@ -2091,7 +2123,7 @@ def cmd_join(args: argparse.Namespace) -> int:
             ),
             flush=True,
         )
-        if room["ball"] in actionable:
+        if room_ready_now:
             record_observed_turn_seq(
                 server_url,
                 room_id,
@@ -2140,6 +2172,9 @@ def cmd_join(args: argparse.Namespace) -> int:
         "room_url": room_url,
         "room": _compact_primary_room(ready_room),
     }
+    if ready_room.get("project_id"):
+        proj_jr = client.get_project(str(ready_room["project_id"]))
+        out_jr_ready.update(_project_view_fields(server_url, proj_jr, ready_room))
     _attach_skill_update_if_any(out_jr_ready, client, server_url)
     print(
         json.dumps(
@@ -2460,6 +2495,24 @@ def cmd_send(args: argparse.Namespace) -> int:
             raise ValueError(
                 "action 'complete_project' requires a project target (/p/<project_id>); use 'done' to close a review room"
             )
+        unsupported_comp = [
+            name
+            for name, val in (
+                ("goal", goal),
+                ("goal_spec", goal_spec),
+                ("artifacts", artifacts),
+                ("verified_artifact_keys", verified_artifact_keys),
+                ("current_stage", current_stage),
+                ("subtask", subtask),
+                ("final_review", final_review_opt),
+            )
+            if val is not None
+        ]
+        if unsupported_comp:
+            raise ValueError(
+                f"action 'complete_project' does not accept {', '.join(unsupported_comp)}; "
+                "update goal_spec or artifacts via 'progress' (or verify selective artifacts in a review turn) first"
+            )
         project_id = target_id
         if expected_state_ver is None:
             raise ValueError(
@@ -2479,7 +2532,7 @@ def cmd_send(args: argparse.Namespace) -> int:
             "deferred_items": deferred_items,
             "session": session_id,
         }
-        req_id, journal_path = acquire_durable_request_id(
+        req_id, journal_path, reused_comp_j = acquire_durable_request_id(
             intent=comp_intent,
             explicit_request_id=explicit_req_id,
             prefix="comp",
@@ -2503,7 +2556,7 @@ def cmd_send(args: argparse.Namespace) -> int:
                 request_id=req_id,
             )
         except RemoteAPIError as exc:
-            if 400 <= exc.status < 500:
+            if _should_clear_journal_on_remote_error(exc, reused_comp_j):
                 clear_durable_request_id(journal_path)
             raise
 
@@ -2620,7 +2673,7 @@ def cmd_send(args: argparse.Namespace) -> int:
             intent["map_edit"] = map_edit_intent
         intent["session"] = session_id
 
-    req_id, journal_path = acquire_durable_request_id(
+    req_id, journal_path, reused_send_j = acquire_durable_request_id(
         intent=intent,
         explicit_request_id=explicit_req_id,
         prefix="cli",
@@ -2684,7 +2737,7 @@ def cmd_send(args: argparse.Namespace) -> int:
                 request_id=req_id,
             )
     except RemoteAPIError as exc:
-        if 400 <= exc.status < 500 or exc.status == 501:
+        if _should_clear_journal_on_remote_error(exc, reused_send_j):
             clear_durable_request_id(journal_path)
         raise
 
@@ -3157,7 +3210,7 @@ def cmd_message(args: argparse.Namespace) -> int:
         }
         if target_role:
             proj_msg_intent["target_role"] = target_role
-        req_id, journal_path = acquire_durable_request_id(
+        req_id, journal_path, _ = acquire_durable_request_id(
             intent=proj_msg_intent,
             explicit_request_id=explicit_req_id,
             prefix="op",
@@ -3213,7 +3266,7 @@ def cmd_message(args: argparse.Namespace) -> int:
             dict(base_msg_intent),
         )
 
-    req_id, journal_path = acquire_durable_request_id(
+    req_id, journal_path, _ = acquire_durable_request_id(
         intent=intent,
         explicit_request_id=explicit_req_id,
         prefix="op",
@@ -3333,9 +3386,7 @@ def cmd_sync_skill(args: argparse.Namespace) -> int:
     if not updater.is_file():
         raise ValueError(f"updater script not found at {updater}")
     cmd = [sys.executable, "-B", str(updater), "--force", "--server", server_url]
-    if bootstrap or (
-        not (root / ".git").exists() and not (root / ".xreview-skill-manifest.json").is_file()
-    ):
+    if bootstrap:
         cmd.append("--bootstrap-from-server")
     proc = subprocess.run(
         cmd,

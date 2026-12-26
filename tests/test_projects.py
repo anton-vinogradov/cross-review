@@ -8606,6 +8606,399 @@ vm.runInNewContext(uiCode, {
             finally:
                 harness.close()
 
+    def test_interrupted_start_preserves_request_id_across_transient_501_and_prevents_duplicate_project(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            harness = SwappableServerHarness(tmp / "dup_guard.db")
+            cfg_dir = tmp / "dup-cfg"
+            cfg_dir.mkdir()
+            pf = tmp / "start-proj.json"
+            pf.write_text(
+                json.dumps(
+                    {
+                        "server": "http://127.0.0.1:8765",
+                        "title": "No Duplicate After Transient 501",
+                        "goal": "Preserve request_id journal",
+                        "goal_spec": "## Formal Goal\nMust create only one project",
+                        "remaining_items": ["Stage 1"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            try:
+                mode = ["drop_after_post"]
+
+                def _make_flaky_client(base_url: str = "http://127.0.0.1:8765", token: str | None = None) -> ReviewClient:
+                    real_c = harness.client(token=token)
+                    real_c.base_url = base_url.rstrip("/")
+                    real_transport = real_c._transport
+
+                    def _flaky_transport(
+                        method: str,
+                        path: str,
+                        headers: dict[str, str],
+                        body: bytes | None,
+                        timeout: float,
+                    ) -> tuple[int, bytes]:
+                        if mode[0] == "drop_after_post":
+                            st, raw = real_transport(method, path, headers, body, timeout)
+                            if method == "POST" and path == "/api/projects":
+                                from xreview.client import NetworkTransportError
+
+                                raise NetworkTransportError("simulated dropped HTTP response after commit")
+                            return st, raw
+                        if mode[0] == "old_server_501":
+                            real_c._capture_response_headers({"X-XReview-Version": "1" * 40})
+                            return 200, b'{"status":"ok","version":"old"}'
+                        return real_transport(method, path, headers, body, timeout)
+
+                    real_c._transport = _flaky_transport
+                    return real_c
+
+                # 1. Run 1 commits project on server, then drops network response -> journal saved on disk.
+                from xreview.client import NetworkTransportError
+
+                with (
+                    patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir)}, clear=False),
+                    patch.object(cli, "ReviewClient", side_effect=_make_flaky_client),
+                ):
+                    with self.assertRaises(NetworkTransportError):
+                        cli.main(["start", "--payload-file", str(pf)])
+                self.assertEqual(len(harness.client().list_projects()), 1)
+                journals_after_run1 = list((cfg_dir / "state").glob("pending-*.json"))
+                self.assertEqual(len(journals_after_run1), 1)
+
+                # 2. Run 2 hits a temporarily downgraded node (`501`) -> existing journal MUST NOT be deleted!
+                mode[0] = "old_server_501"
+                with (
+                    patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir)}, clear=False),
+                    patch.object(cli, "ReviewClient", side_effect=_make_flaky_client),
+                ):
+                    with self.assertRaises(RemoteAPIError) as err501:
+                        cli.main(["start", "--payload-file", str(pf)])
+                self.assertEqual(err501.exception.status, 501)
+                self.assertEqual(list((cfg_dir / "state").glob("pending-*.json")), journals_after_run1)
+
+                # 3. Run 3 hits recovered V2 server -> replays original `request_id`, returns same 1 project, clears journal!
+                mode[0] = "healthy"
+                out_ok = io.StringIO()
+                with (
+                    patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir)}, clear=False),
+                    patch.object(cli, "ReviewClient", side_effect=_make_flaky_client),
+                    patch("sys.stdout", out_ok),
+                ):
+                    rc = cli.main(["start", "--payload-file", str(pf)])
+                self.assertEqual(rc, 0)
+                self.assertEqual(len(harness.client().list_projects()), 1)
+                self.assertEqual(list((cfg_dir / "state").glob("pending-*.json")), [])
+            finally:
+                harness.close()
+
+    def test_post_response_capability_check_catches_mid_session_server_downgrade_and_headerless_transport(
+        self,
+    ) -> None:
+        # Long-lived client sees capabilities on GET /api/health, then POST hits an old backend without goal_spec/artifacts.
+        client = ReviewClient(base_url="http://127.0.0.1:8765")
+
+        def _mixed_transport(
+            method: str,
+            path: str,
+            headers: dict[str, str],
+            body: bytes | None,
+            timeout: float,
+        ) -> tuple[int, bytes]:
+            if method == "GET" and path == "/api/health":
+                client._capture_response_headers(
+                    {"X-XReview-Capabilities": "goal_spec,artifacts,project_pause,site_skill"}
+                )
+                return 200, b'{"status":"ok","version":"v2"}'
+            # Downgraded backend omits X-XReview-Capabilities and returns stripped project JSON:
+            client._capture_response_headers({"X-XReview-Version": "old"})
+            return (
+                201,
+                json.dumps(
+                    {
+                        "project": {
+                            "project_id": "p-downgraded",
+                            "title": "T",
+                            "goal": "G",
+                            "phase": "developing",
+                            "state_version": 1,
+                        }
+                    }
+                ).encode("utf-8"),
+            )
+
+        client._transport = _mixed_transport
+        client.health()
+        with self.assertRaises(RemoteAPIError) as err_down:
+            client.create_project(
+                title="T",
+                goal="G",
+                remaining_items=["S1"],
+                goal_spec="Detailed spec",
+            )
+        self.assertEqual(err_down.exception.status, 501)
+        self.assertTrue(getattr(err_down.exception, "after_mutation", False))
+        self.assertIn("p-downgraded", str(err_down.exception))
+        self.assertIn("status http://127.0.0.1:8765/p/p-downgraded", str(err_down.exception))
+
+        # Headerless transport returning room-only response (missing `project` completely) also raises 501 on `send_turn`:
+        headerless = ReviewClient(base_url="http://127.0.0.1:8765")
+        headerless._transport = lambda method, path, headers, body, timeout: (
+            200,
+            json.dumps({"room": {"room_id": "r-only"}, "turn": {"seq": 1, "action": "review"}}).encode("utf-8"),
+        )
+        with self.assertRaises(RemoteAPIError) as err_room_only:
+            headerless.send_turn("r-only", "author", 0, "S", "N", goal_spec="Spec")
+        self.assertEqual(err_room_only.exception.status, 501)
+        self.assertIn("status http://127.0.0.1:8765/r/r-only", str(err_room_only.exception))
+
+    def test_complete_project_rejects_unapplied_fields_and_client_preserves_positional_signatures(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            harness = SwappableServerHarness(tmp / "pos_and_comp.db")
+            state_dir = tmp / "cli-state"
+            try:
+                client = harness.client()
+                # 1. Legacy positional call signatures from `accc70b` preserve `current_stage` position!
+                proj = client.create_project(
+                    "Positional Project",
+                    "Original Goal",
+                    ["Stage 1", "Stage 2"],
+                    [],
+                    [],
+                    "Positional Stage 1",
+                )
+                self.assertEqual(proj["goal"], "Original Goal")
+                self.assertEqual(proj["goal_spec"], "")
+                self.assertEqual(proj["current_stage"], "Positional Stage 1")
+
+                rev1 = client.start_project_review(
+                    proj["project_id"],
+                    proj["state_version"],
+                    ["Stage 1"],
+                    ["Stage 2"],
+                    "Stage 1 done",
+                    "Review Stage 1",
+                    "Details",
+                    "review",
+                    [],
+                    "Positional Stage 2",
+                )
+                self.assertEqual(rev1["project"]["goal"], "Original Goal")
+                self.assertEqual(rev1["project"]["current_stage"], "Positional Stage 2")
+
+                client.send_project_turn(
+                    proj["project_id"],
+                    rev1["room"]["room_id"],
+                    "reviewer",
+                    1,
+                    "Approved",
+                    "Finish Stage 2",
+                    "",
+                    "done",
+                )
+                p_dev = client.get_project(proj["project_id"])
+                p_ready = client.update_project_progress(
+                    proj["project_id"],
+                    "author",
+                    p_dev["state_version"],
+                    None,
+                    None,
+                    None,
+                    "Ready to close",
+                    ["Stage 1", "Stage 2"],
+                    [],
+                    [],
+                    artifacts=[
+                        {"key": "a1", "title": "A1", "status": "ready", "summary": "S1"},
+                        {"key": "a2", "title": "A2", "status": "ready", "summary": "S2"},
+                    ],
+                )["project"]
+
+                # 2. Both CLI `send --action complete_project` and direct `POST /complete` reject `goal_spec`,
+                #    `artifacts`, and `verified_artifact_keys` instead of silently ignoring them!
+                with self.assertRaises(ValueError):
+                    self._run_cli(
+                        harness,
+                        state_dir,
+                        ["send"],
+                        payload={
+                            "project": f"http://127.0.0.1:8765/p/{proj['project_id']}",
+                            "role": "author",
+                            "action": "complete_project",
+                            "expected_state_version": p_ready["state_version"],
+                            "seen_operator_msg_id": 0,
+                            "summary": "Bad close with unapplied goal_spec",
+                            "goal_spec": "Unapplied spec",
+                        },
+                    )
+                with self.assertRaises(RemoteAPIError) as bad_api_comp:
+                    client._request(
+                        "POST",
+                        f"/api/projects/{proj['project_id']}/complete",
+                        payload={
+                            "actor": "reviewer",
+                            "expected_state_version": p_ready["state_version"],
+                            "summary_primary": "Bad selective verify on complete",
+                            "verified_artifact_keys": ["a1"],
+                        },
+                    )
+                self.assertEqual(bad_api_comp.exception.status, 400)
+                self.assertEqual(client.get_project(proj["project_id"])["status"], "active")
+            finally:
+                harness.close()
+
+    def test_linked_room_listen_and_join_wait_for_resume_validate_room_id_check_reviewer_done_version_and_keep_sse_compact(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            harness = SwappableServerHarness(tmp / "linked_pause.db")
+            state_dir = tmp / "cli-state"
+            try:
+                client = harness.client()
+                other_proj = client.create_project(
+                    project_id="p-other",
+                    room_id="r-other-1",
+                    title="Other Project",
+                    goal="Other",
+                    remaining_items=["S1"],
+                    initial_turn={"summary_primary": "S", "summary_next": "N"},
+                )
+                self.assertEqual(other_proj["project_id"], "p-other")
+
+                big_content = "Я" * 16_000
+                proj = client.create_project(
+                    project_id="p-lnk",
+                    room_id="r-lnk-1",
+                    title="Linked Room Pause & Compact SSE",
+                    goal="Consistent pause across /p/ and /r/",
+                    remaining_items=["Stage 1"],
+                    final_review=False,
+                    artifacts=[
+                        {
+                            "key": f"doc-{i}",
+                            "title": f"Doc {i}",
+                            "status": "ready",
+                            "summary": f"Summary {i}",
+                            "content": big_content,
+                        }
+                        for i in range(5)
+                    ],
+                    initial_turn={"summary_primary": "Opened R1", "summary_next": "Review"},
+                )
+
+                # 1. Project SSE initial `snapshot` and `history_reset` omit `content` while keeping `has_content=True`:
+                with client.stream_events(project_id="p-lnk", max_events=1) as frames:
+                    snap_ev = next(frames)
+                self.assertEqual(snap_ev.event, "snapshot")
+                for art in snap_ev.data["project"]["artifacts"]:
+                    self.assertNotIn("content", art)
+                    self.assertTrue(art["has_content"])
+
+                # Force a legacy row without `project_snapshot_json` to trigger `history_reset` on `/api/projects/p-lnk/events`:
+                conn = harness.store._connect()
+                conn.execute(
+                    "INSERT INTO room_events (room_id, project_id, event_type, created_at) VALUES (NULL, 'p-lnk', 'legacy', 1.0)"
+                )
+                conn.close()
+                with client.stream_events(project_id="p-lnk", after_seq=0, max_events=1) as reset_frames:
+                    reset_ev = next(reset_frames)
+                self.assertTrue(reset_ev.data.get("history_reset"))
+                for art in reset_ev.data["project"]["artifacts"]:
+                    self.assertNotIn("content", art)
+                    self.assertTrue(art["has_content"])
+
+                # 2. Reviewer passing stale `expected_state_version` on `done` WITHOUT `verified_artifact_keys` gets 409!
+                with self.assertRaises(RemoteAPIError) as stale_done:
+                    client.send_project_turn(
+                        "p-lnk",
+                        "r-lnk-1",
+                        "reviewer",
+                        1,
+                        "Done",
+                        "Next",
+                        action="done",
+                        expected_state_version=999,
+                    )
+                self.assertEqual(stale_done.exception.status, 409)
+                self.assertEqual(stale_done.exception.code, "project_version_mismatch")
+
+                # 3. Pause project during open Review #1, then close Review #1 (`done`):
+                client.pause_project("p-lnk", reason="Hold after Review 1")
+                client.send_project_turn(
+                    "p-lnk",
+                    "r-lnk-1",
+                    "reviewer",
+                    1,
+                    "Approved R1",
+                    "Parked",
+                    action="done",
+                    expected_state_version=proj["state_version"],
+                )
+
+                # 4. Explicit `--room-id` validation runs BEFORE parking on pause (`404` for missing, `409` for wrong project):
+                with self.assertRaises(RemoteAPIError) as err404:
+                    client.listen_for_project("p-lnk", role="author", watched_room_id="no-such-room", overall_timeout_sec=1.0)
+                self.assertEqual(err404.exception.status, 404)
+                with self.assertRaises(RemoteAPIError) as err409:
+                    client.listen_for_project("p-lnk", role="author", watched_room_id="r-other-1", overall_timeout_sec=1.0)
+                self.assertEqual(err409.exception.status, 409)
+
+                # 5. Short `--timeout` on `/p/p-lnk` while paused reports fresh closed room (`ball='done', turn_count=2`):
+                rc_tmo, docs_tmo = self._run_cli(
+                    harness,
+                    state_dir,
+                    ["listen", "--room", "http://127.0.0.1:8765/p/p-lnk", "--role", "author", "--timeout", "0.05"],
+                )
+                self.assertEqual(rc_tmo, 2)
+                self.assertEqual(docs_tmo[0]["phase"], "paused")
+                self.assertEqual(docs_tmo[0]["ball"], "done")
+                self.assertEqual(docs_tmo[0]["turn_count"], 2)
+
+                # 6. Both `listen --room /r/r-lnk-1 --role author` AND `join /r/r-lnk-1 --role author --listen`
+                #    stay parked while paused and wake ONLY when resumed!
+                rc_lnk_tmo, _ = self._run_cli(
+                    harness,
+                    state_dir,
+                    ["listen", "--room", "http://127.0.0.1:8765/r/r-lnk-1", "--role", "author", "--no-claim", "--timeout", "0.05"],
+                )
+                self.assertEqual(rc_lnk_tmo, 2)
+
+                def _delayed_resume() -> None:
+                    time.sleep(0.12)
+                    client.resume_project("p-lnk")
+
+                resumer = threading.Thread(target=_delayed_resume, daemon=True)
+                resumer.start()
+                rc_join_lnk, docs_join_lnk = self._run_cli(
+                    harness,
+                    state_dir,
+                    [
+                        "join",
+                        "http://127.0.0.1:8765/r/r-lnk-1",
+                        "--role",
+                        "author",
+                        "--no-claim",
+                        "--listen",
+                        "--timeout",
+                        "3.0",
+                    ],
+                )
+                resumer.join(timeout=2.0)
+                self.assertEqual(rc_join_lnk, 0)
+                self.assertEqual([d["event"] for d in docs_join_lnk], ["joined_waiting_sse", "ball_ready"])
+                self.assertEqual(docs_join_lnk[1]["phase"], "developing")
+                self.assertEqual(docs_join_lnk[1]["room"]["ball"], "done")
+            finally:
+                harness.close()
+
 
 if __name__ == "__main__":
     unittest.main()

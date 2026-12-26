@@ -594,11 +594,11 @@ class ReviewClient:
             return
         self._saw_response_headers = True
         ver = getter("X-XReview-Version") or getter("x-xreview-version")
-        if isinstance(ver, str) and ver.strip():
-            self.last_server_version = ver.strip()
+        self.last_server_version = ver.strip() if isinstance(ver, str) and ver.strip() else None
         sk_hash = getter("X-XReview-Skill-Hash") or getter("x-xreview-skill-hash")
-        if isinstance(sk_hash, str) and sk_hash.strip():
-            self.last_server_skill_hash = sk_hash.strip()
+        self.last_server_skill_hash = (
+            sk_hash.strip() if isinstance(sk_hash, str) and sk_hash.strip() else None
+        )
         caps = getter("X-XReview-Capabilities") or getter("x-xreview-capabilities")
         if isinstance(caps, str):
             self.last_server_capabilities = {
@@ -634,24 +634,54 @@ class ReviewClient:
     def _verify_post_response_features(
         self,
         required_features: set[str],
-        checked_headers: bool,
         project_obj: dict[str, Any] | None,
+        room_obj: dict[str, Any] | None = None,
     ) -> None:
-        if not required_features or checked_headers or not isinstance(project_obj, dict):
+        if not required_features:
             return
         missing: list[str] = []
-        if "goal_spec" in required_features and "goal_spec" not in project_obj:
+        if self._saw_response_headers:
+            for feat in sorted(required_features - self.last_server_capabilities):
+                if feat not in missing:
+                    missing.append(feat)
+        pdict = project_obj if isinstance(project_obj, dict) else {}
+        if "goal_spec" in required_features and "goal_spec" not in pdict and "goal_spec" not in missing:
             missing.append("goal_spec")
-        if "artifacts" in required_features and "artifacts" not in project_obj:
+        if "artifacts" in required_features and "artifacts" not in pdict and "artifacts" not in missing:
             missing.append("artifacts")
-        if "project_pause" in required_features and "operator_paused" not in project_obj:
+        if "project_pause" in required_features and "operator_paused" not in pdict and "project_pause" not in missing:
             missing.append("project_pause")
         if missing:
-            raise RemoteAPIError(
+            rdict = room_obj if isinstance(room_obj, dict) else {}
+            pid = pdict.get("project_id") or rdict.get("project_id")
+            rid = (
+                (pdict.get("active_room") or {}).get("room_id")
+                if isinstance(pdict.get("active_room"), dict)
+                else rdict.get("room_id")
+            )
+            ref_hint = ""
+            if isinstance(pid, str) and pid:
+                proj_url = f"{self.base_url}/p/{pid}"
+                room_part = f" (room_id={rid})" if isinstance(rid, str) and rid else ""
+                ref_hint = (
+                    f" after writing project_id={pid}{room_part}; "
+                    f"check 'status {proj_url}' instead of retrying creation to avoid duplicates"
+                )
+            elif isinstance(rid, str) and rid:
+                room_url = f"{self.base_url}/r/{rid}"
+                ref_hint = (
+                    f" after writing room_id={rid}; "
+                    f"check 'status {room_url}' instead of retrying to avoid duplicates"
+                )
+            err = RemoteAPIError(
                 501,
                 "feature_not_supported",
-                f"server {self.base_url} does not support {', '.join(missing)}",
+                f"server {self.base_url} does not support {', '.join(missing)}{ref_hint}",
             )
+            err.after_mutation = True  # type: ignore[attr-defined]
+            err.created_project_id = pid  # type: ignore[attr-defined]
+            err.created_room_id = rid  # type: ignore[attr-defined]
+            raise err
 
     def _request(
         self,
@@ -782,7 +812,7 @@ class ReviewClient:
             req_caps.add("goal_spec")
         if artifacts is not None:
             req_caps.add("artifacts")
-        checked = self.ensure_server_supports_features(req_caps, timeout=min(10.0, timeout))
+        self.ensure_server_supports_features(req_caps, timeout=min(10.0, timeout))
 
         payload: dict[str, Any] = {
             "actor": actor,
@@ -817,7 +847,7 @@ class ReviewClient:
             payload=payload,
             timeout=timeout,
         )
-        self._verify_post_response_features(req_caps, checked, res.get("project"))
+        self._verify_post_response_features(req_caps, res.get("project"), res.get("room"))
         return res
 
     def send_turn(
@@ -850,7 +880,7 @@ class ReviewClient:
             req_caps.add("goal_spec")
         if artifacts is not None or verified_artifact_keys is not None:
             req_caps.add("artifacts")
-        checked = self.ensure_server_supports_features(req_caps)
+        self.ensure_server_supports_features(req_caps)
 
         payload: dict[str, Any] = {
             "actor": actor,
@@ -889,7 +919,7 @@ class ReviewClient:
         if final_review is not None:
             payload["final_review"] = final_review
         res = self._request("POST", f"/api/rooms/{room_id}/turns", payload=payload)
-        self._verify_post_response_features(req_caps, checked, res.get("project"))
+        self._verify_post_response_features(req_caps, res.get("project"), res.get("room"))
         return res
 
     def send_operator_message(
@@ -922,8 +952,6 @@ class ReviewClient:
         remaining_items: list[str],
         done_items: list[str] | None = None,
         deferred_items: list[dict[str, str]] | None = None,
-        goal_spec: str | None = None,
-        artifacts: list[dict[str, Any]] | None = None,
         current_stage: str | None = None,
         subtask: str | None = None,
         developer_client: str = "Antigravity",
@@ -934,13 +962,16 @@ class ReviewClient:
         final_review: bool = False,
         initial_turn: dict[str, Any] | None = None,
         request_id: str | None = None,
+        *,
+        goal_spec: str | None = None,
+        artifacts: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         req_caps: set[str] = set()
         if goal_spec is not None:
             req_caps.add("goal_spec")
         if artifacts is not None:
             req_caps.add("artifacts")
-        checked = self.ensure_server_supports_features(req_caps)
+        self.ensure_server_supports_features(req_caps)
 
         payload: dict[str, Any] = {
             "title": title,
@@ -974,7 +1005,7 @@ class ReviewClient:
         if request_id is not None:
             payload["request_id"] = request_id
         proj = self._request("POST", "/api/projects", payload=payload)["project"]
-        self._verify_post_response_features(req_caps, checked, proj)
+        self._verify_post_response_features(req_caps, proj)
         return proj
 
     def join_project(
@@ -1005,9 +1036,6 @@ class ReviewClient:
         details: str = "",
         action: str = "review",
         deferred_items: list[dict[str, str]] | None = None,
-        goal: str | None = None,
-        goal_spec: str | None = None,
-        artifacts: list[dict[str, Any]] | None = None,
         current_stage: str | None = None,
         subtask: str | None = None,
         title: str | None = None,
@@ -1015,13 +1043,17 @@ class ReviewClient:
         client_name: str | None = None,
         room_id: str | None = None,
         request_id: str | None = None,
+        *,
+        goal: str | None = None,
+        goal_spec: str | None = None,
+        artifacts: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         req_caps: set[str] = set()
         if goal is not None or goal_spec is not None:
             req_caps.add("goal_spec")
         if artifacts is not None:
             req_caps.add("artifacts")
-        checked = self.ensure_server_supports_features(req_caps)
+        self.ensure_server_supports_features(req_caps)
 
         req_id = request_id or f"rev-{uuid.uuid4().hex}"
         payload: dict[str, Any] = {
@@ -1057,7 +1089,7 @@ class ReviewClient:
         if room_id is not None:
             payload["room_id"] = room_id
         res = self._request("POST", f"/api/projects/{project_id}/reviews", payload=payload)
-        self._verify_post_response_features(req_caps, checked, res.get("project"))
+        self._verify_post_response_features(req_caps, res.get("project"), res.get("room"))
         return res
 
     def update_project_progress(
@@ -1069,9 +1101,6 @@ class ReviewClient:
         expected_turn_seq: int | None = None,
         subtask: str | None = None,
         current_stage: str | None = None,
-        goal: str | None = None,
-        goal_spec: str | None = None,
-        artifacts: list[dict[str, Any]] | None = None,
         done_items: list[str] | None = None,
         remaining_items: list[str] | None = None,
         deferred_items: list[dict[str, str]] | None = None,
@@ -1079,13 +1108,17 @@ class ReviewClient:
         claim: bool = True,
         client_name: str | None = None,
         timeout: float = 30.0,
+        *,
+        goal: str | None = None,
+        goal_spec: str | None = None,
+        artifacts: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         req_caps: set[str] = set()
         if goal is not None or goal_spec is not None:
             req_caps.add("goal_spec")
         if artifacts is not None:
             req_caps.add("artifacts")
-        checked = self.ensure_server_supports_features(req_caps, timeout=min(10.0, timeout))
+        self.ensure_server_supports_features(req_caps, timeout=min(10.0, timeout))
 
         payload: dict[str, Any] = {
             "actor": actor,
@@ -1123,7 +1156,7 @@ class ReviewClient:
             payload=payload,
             timeout=timeout,
         )
-        self._verify_post_response_features(req_caps, checked, res.get("project"))
+        self._verify_post_response_features(req_caps, res.get("project"), res.get("room"))
         return res
 
     def send_project_turn(
@@ -1140,23 +1173,24 @@ class ReviewClient:
         subtask: str | None = None,
         seen_operator_msg_id: int | None = None,
         expected_state_version: int | None = None,
-        goal: str | None = None,
-        goal_spec: str | None = None,
-        artifacts: list[dict[str, Any]] | None = None,
-        verified_artifact_keys: list[str] | None = None,
         done_items: list[str] | None = None,
         remaining_items: list[str] | None = None,
         deferred_items: list[dict[str, str]] | None = None,
         current_stage: str | None = None,
         final_review: bool | None = None,
         request_id: str | None = None,
+        *,
+        goal: str | None = None,
+        goal_spec: str | None = None,
+        artifacts: list[dict[str, Any]] | None = None,
+        verified_artifact_keys: list[str] | None = None,
     ) -> dict[str, Any]:
         req_caps: set[str] = set()
         if goal is not None or goal_spec is not None:
             req_caps.add("goal_spec")
         if artifacts is not None or verified_artifact_keys is not None:
             req_caps.add("artifacts")
-        checked = self.ensure_server_supports_features(req_caps)
+        self.ensure_server_supports_features(req_caps)
 
         payload: dict[str, Any] = {
             "room_id": room_id,
@@ -1196,7 +1230,7 @@ class ReviewClient:
         if final_review is not None:
             payload["final_review"] = final_review
         res = self._request("POST", f"/api/projects/{project_id}/turns", payload=payload)
-        self._verify_post_response_features(req_caps, checked, res.get("project"))
+        self._verify_post_response_features(req_caps, res.get("project"), res.get("room"))
         return res
 
     def complete_project(
@@ -1252,12 +1286,12 @@ class ReviewClient:
         reason: str | None = None,
         timeout: float = 30.0,
     ) -> dict[str, Any]:
-        checked = self.ensure_server_supports_features({"project_pause"}, timeout=min(10.0, timeout))
+        self.ensure_server_supports_features({"project_pause"}, timeout=min(10.0, timeout))
         payload: dict[str, Any] = {"paused": True}
         if reason is not None:
             payload["reason"] = reason
         res = self._request("POST", f"/api/projects/{project_id}/pause", payload=payload, timeout=timeout)
-        self._verify_post_response_features({"project_pause"}, checked, res.get("project"))
+        self._verify_post_response_features({"project_pause"}, res.get("project"))
         return res
 
     def resume_project(
@@ -1265,14 +1299,14 @@ class ReviewClient:
         project_id: str,
         timeout: float = 30.0,
     ) -> dict[str, Any]:
-        checked = self.ensure_server_supports_features({"project_pause"}, timeout=min(10.0, timeout))
+        self.ensure_server_supports_features({"project_pause"}, timeout=min(10.0, timeout))
         res = self._request(
             "POST",
             f"/api/projects/{project_id}/resume",
             payload={"paused": False},
             timeout=timeout,
         )
-        self._verify_post_response_features({"project_pause"}, checked, res.get("project"))
+        self._verify_post_response_features({"project_pause"}, res.get("project"))
         return res
 
     @contextmanager
@@ -1392,6 +1426,46 @@ class ReviewClient:
             raise ListenTimeoutError("listen timeout elapsed", room=final_room)
         return (final_room.get("ball") in target_balls), final_room
 
+    def _await_project_resume_if_linked_room_paused(
+        self,
+        verified_room: dict[str, Any],
+        canonical_role: str,
+        *,
+        deadline: float | None,
+        zero_timeout_probe: bool,
+        read_timeout_sec: float,
+        reconnect_delay_sec: float,
+        claim_on_ready: bool,
+        stop_on_opponent_timeout: bool,
+        ignore_timeout_msg_id: int,
+    ) -> dict[str, Any]:
+        if (
+            canonical_role != "developer"
+            or not verified_room.get("project_id")
+            or verified_room.get("ball") != "done"
+        ):
+            return verified_room
+        proj_id = str(verified_room["project_id"])
+        rem_tmo: float | None = None
+        if zero_timeout_probe:
+            rem_tmo = 0.0
+        elif deadline is not None:
+            rem_tmo = deadline - time.monotonic()
+            if rem_tmo <= 0:
+                raise ListenTimeoutError("listen timeout elapsed", room=verified_room)
+        outcome = self.listen_for_project(
+            proj_id,
+            role="developer",
+            watched_room_id=str(verified_room["room_id"]),
+            overall_timeout_sec=rem_tmo,
+            read_timeout_sec=read_timeout_sec,
+            reconnect_delay_sec=reconnect_delay_sec,
+            claim_on_ready=claim_on_ready,
+            stop_on_opponent_timeout=stop_on_opponent_timeout,
+            ignore_timeout_msg_id=ignore_timeout_msg_id,
+        )
+        return outcome.get("room") or verified_room
+
     def listen_for_ball(
         self,
         room_id: str,
@@ -1419,7 +1493,17 @@ class ReviewClient:
                 deadline=None,
             )
             if ok:
-                return snap
+                return self._await_project_resume_if_linked_room_paused(
+                    snap,
+                    canonical_role,
+                    deadline=None,
+                    zero_timeout_probe=True,
+                    read_timeout_sec=read_timeout_sec,
+                    reconnect_delay_sec=reconnect_delay_sec,
+                    claim_on_ready=claim_on_ready,
+                    stop_on_opponent_timeout=stop_on_opponent_timeout,
+                    ignore_timeout_msg_id=ignore_timeout_msg_id,
+                )
             if stop_on_opponent_timeout:
                 tmo = _extract_opponent_timeout_for_role(snap, canonical_role, ignore_timeout_msg_id)
                 if tmo is not None:
@@ -1458,7 +1542,17 @@ class ReviewClient:
                     last_seen_room = probed
                     need_fresh_probe = False
                     if ok:
-                        return probed
+                        return self._await_project_resume_if_linked_room_paused(
+                            probed,
+                            canonical_role,
+                            deadline=deadline,
+                            zero_timeout_probe=False,
+                            read_timeout_sec=read_timeout_sec,
+                            reconnect_delay_sec=reconnect_delay_sec,
+                            claim_on_ready=claim_on_ready,
+                            stop_on_opponent_timeout=stop_on_opponent_timeout,
+                            ignore_timeout_msg_id=ignore_timeout_msg_id,
+                        )
                     if stop_on_opponent_timeout:
                         tmo = _extract_opponent_timeout_for_role(
                             probed, canonical_role, ignore_timeout_msg_id
@@ -1504,7 +1598,17 @@ class ReviewClient:
                                 need_fresh_probe = False
                                 last_seen_room = verified
                                 if ok:
-                                    return verified
+                                    return self._await_project_resume_if_linked_room_paused(
+                                        verified,
+                                        canonical_role,
+                                        deadline=deadline,
+                                        zero_timeout_probe=False,
+                                        read_timeout_sec=read_timeout_sec,
+                                        reconnect_delay_sec=reconnect_delay_sec,
+                                        claim_on_ready=claim_on_ready,
+                                        stop_on_opponent_timeout=stop_on_opponent_timeout,
+                                        ignore_timeout_msg_id=ignore_timeout_msg_id,
+                                    )
                                 if stop_on_opponent_timeout:
                                     tmo = _extract_opponent_timeout_for_role(
                                         verified, canonical_role, ignore_timeout_msg_id
@@ -1706,6 +1810,20 @@ class ReviewClient:
                 return None, fresh_proj, None
 
             # Author (`developer`):
+            watched: dict[str, Any] | None = None
+            if eff_watched_rid is not None:
+                watched = self._find_project_room_view(fresh_proj, eff_watched_rid)
+                if watched is None:
+                    r_timeout = self._remaining_request_timeout(deadline, last_seen_room=seen_room)
+                    watched = self.get_room(eff_watched_rid, timeout=r_timeout)
+                    if watched.get("project_id") != project_id:
+                        raise RemoteAPIError(
+                            409,
+                            "room_project_mismatch",
+                            f"room {eff_watched_rid!r} does not belong to project {project_id!r}",
+                        )
+                seen_room = watched
+
             if (
                 fresh_proj.get("status") != "completed"
                 and fresh_proj.get("operator_paused")
@@ -1736,18 +1854,10 @@ class ReviewClient:
                         None,
                     )
                 eff_watched_rid = str(active["room_id"])
+                watched = active
+                seen_room = watched
 
-            watched = self._find_project_room_view(fresh_proj, eff_watched_rid)
-            if watched is None:
-                r_timeout = self._remaining_request_timeout(deadline, last_seen_room=seen_room)
-                watched = self.get_room(eff_watched_rid, timeout=r_timeout)
-                if watched.get("project_id") != project_id:
-                    raise RemoteAPIError(
-                        409,
-                        "room_project_mismatch",
-                        f"room {eff_watched_rid!r} does not belong to project {project_id!r}",
-                    )
-            seen_room = watched
+            assert watched is not None
 
             if watched.get("ball") in ("developer", "operator_dev", "done"):
                 if (
@@ -1826,6 +1936,22 @@ class ReviewClient:
         assert seen_proj is not None
         return None, seen_proj, eff_watched_rid
 
+    @classmethod
+    def _pick_project_tracked_room(
+        cls,
+        project: dict[str, Any],
+        watched_room_id: str | None,
+    ) -> dict[str, Any] | None:
+        if isinstance(project.get("active_room"), dict):
+            return project["active_room"]
+        if watched_room_id:
+            found = cls._find_project_room_view(project, watched_room_id)
+            if isinstance(found, dict):
+                return found
+        if isinstance(project.get("latest_room"), dict):
+            return project["latest_room"]
+        return None
+
     def listen_for_project(
         self,
         project_id: str,
@@ -1861,7 +1987,7 @@ class ReviewClient:
                 return outcome
             raise ListenTimeoutError(
                 f"project {project_id!r} phase={snap_proj.get('phase')!r} is not actionable for {canonical_role}",
-                room=snap_proj.get("active_room"),
+                room=self._pick_project_tracked_room(snap_proj, bound_watched_rid),
                 project=snap_proj,
             )
 
@@ -1897,8 +2023,9 @@ class ReviewClient:
                         ignore_timeout_msg_id=ignore_timeout_msg_id,
                     )
                     last_seen_proj = probed_proj
-                    if isinstance(probed_proj.get("active_room"), dict):
-                        last_seen_room = probed_proj["active_room"]
+                    tracked_probed = self._pick_project_tracked_room(probed_proj, bound_watched_rid)
+                    if tracked_probed is not None:
+                        last_seen_room = tracked_probed
                     need_fresh_probe = False
                     if outcome is not None:
                         return outcome
@@ -1919,14 +2046,15 @@ class ReviewClient:
                         proj = ev.data.get("project")
                         if isinstance(proj, dict):
                             last_seen_proj = proj
-                            if isinstance(proj.get("active_room"), dict):
-                                last_seen_room = proj["active_room"]
                             if (
                                 canonical_role == "developer"
                                 and bound_watched_rid is None
                                 and isinstance(proj.get("active_room"), dict)
                             ):
                                 bound_watched_rid = str(proj["active_room"]["room_id"])
+                            tracked_ev = self._pick_project_tracked_room(proj, bound_watched_rid)
+                            if tracked_ev is not None:
+                                last_seen_room = tracked_ev
 
                             if self._project_event_may_wake(
                                 proj,
@@ -1949,8 +2077,9 @@ class ReviewClient:
                                 )
                                 need_fresh_probe = False
                                 last_seen_proj = ver_proj
-                                if isinstance(ver_proj.get("active_room"), dict):
-                                    last_seen_room = ver_proj["active_room"]
+                                tracked_ver = self._pick_project_tracked_room(ver_proj, bound_watched_rid)
+                                if tracked_ver is not None:
+                                    last_seen_room = tracked_ver
                                 if outcome is not None:
                                     return outcome
                                 ver_seq = int(ver_proj.get("event_seq", 0))

@@ -1771,7 +1771,12 @@ class ReviewStore:
         conn: sqlite3.Connection,
         proj_row: sqlite3.Row,
         include_details: bool,
+        *,
+        include_artifact_content: bool | None = None,
     ) -> dict[str, Any]:
+        eff_inc_art_content = (
+            include_details if include_artifact_content is None else include_artifact_content
+        )
         project_id = str(proj_row["project_id"])
         status = str(proj_row["status"] or "active")
         completed_by: str | None = proj_row["completed_by"]
@@ -1836,7 +1841,7 @@ class ReviewStore:
             else []
         )
         artifacts_view = [
-            _format_artifact_view(a, include_content=include_details) for a in stored_artifacts
+            _format_artifact_view(a, include_content=eff_inc_art_content) for a in stored_artifacts
         ]
         done_items = [str(x) for x in _safe_json_list(proj_row["done_items_json"])]
         remaining_items = [str(x) for x in _safe_json_list(proj_row["remaining_items_json"])]
@@ -2857,6 +2862,8 @@ class ReviewStore:
                 "expected_state_version": exp_state_ver,
                 "verified_artifact_keys": cleaned_verified_keys,
             }
+        elif exp_state_ver is not None and not has_map_edit:
+            hash_input["expected_state_version"] = exp_state_ver
         p_hash = _payload_digest(hash_input)
 
         if action == "done":
@@ -2885,7 +2892,7 @@ class ReviewStore:
                         "room_project_mismatch",
                         f"room {room_id!r} does not belong to project {expected_proj_id!r}",
                     )
-                if (has_map_edit or has_verified_keys) and not room_proj_id:
+                if (has_map_edit or has_verified_keys or exp_state_ver is not None) and not room_proj_id:
                     raise ValidationError("project map and artifact fields can only be updated on a project review room")
 
                 # 1. Idempotency check BEFORE checking current ball ownership; must match payload AND original expected_turn_seq.
@@ -2950,10 +2957,10 @@ class ReviewStore:
                         "SELECT * FROM projects WHERE project_id = ?",
                         (room_proj_id,),
                     ).fetchone()
-                    if proj_row is not None and (has_map_edit or has_verified_keys):
+                    if proj_row is not None and (has_map_edit or has_verified_keys or exp_state_ver is not None):
                         if proj_row["status"] == "completed":
                             raise ConflictError("project_closed", "project is already completed")
-                        if int(proj_row["state_version"]) != exp_state_ver:
+                        if exp_state_ver is not None and int(proj_row["state_version"]) != exp_state_ver:
                             raise ConflictError(
                                 "project_version_mismatch",
                                 (
@@ -5169,6 +5176,24 @@ class ReviewStore:
         """Explicitly complete a project between reviews (`action: complete_project`)."""
         if require_auth:
             self.verify_token(token)
+        forbidden_fields = [
+            k
+            for k in (
+                "goal",
+                "goal_spec",
+                "artifacts",
+                "verified_artifact_keys",
+                "current_stage",
+                "subtask",
+                "final_review",
+            )
+            if k in payload and payload.get(k) is not None
+        ]
+        if forbidden_fields:
+            raise ValidationError(
+                f"complete_project does not accept {', '.join(forbidden_fields)}; "
+                "save goal_spec or artifacts via 'progress' (or verify selective artifacts in a review turn) first"
+            )
         actor = normalize_role(payload.get("actor"), "actor")
         raw_exp_ver = payload.get("expected_state_version")
         if raw_exp_ver is None:
@@ -5205,21 +5230,6 @@ class ReviewStore:
         def_in = (
             _clean_deferred_items(payload["deferred_items"])
             if "deferred_items" in payload and payload.get("deferred_items") is not None
-            else None
-        )
-        goal_in: str | None = (
-            _clean_required_line(payload["goal"], "goal", MAX_GOAL_CHARS)
-            if "goal" in payload and payload.get("goal") is not None
-            else None
-        )
-        goal_spec_in: str | None = (
-            _clean_goal_spec(payload["goal_spec"])
-            if "goal_spec" in payload and payload.get("goal_spec") is not None
-            else None
-        )
-        parsed_artifacts_in: list[dict[str, Any]] | None = (
-            _parse_artifacts_input(payload["artifacts"])
-            if "artifacts" in payload and payload.get("artifacts") is not None
             else None
         )
         req_id = _clean_request_id(payload.get("request_id"))
@@ -5751,7 +5761,12 @@ class ReviewStore:
             ).fetchone()
             if row is None:
                 raise NotFoundError(f"project not found: {project_id}")
-            pview = self._build_project_view(conn, row, include_details=True)
+            pview = self._build_project_view(
+                conn,
+                row,
+                include_details=True,
+                include_artifact_content=False,
+            )
             return max(seq, int(pview["event_seq"])), pview
 
     def list_rooms(
@@ -5895,7 +5910,12 @@ class ReviewStore:
                     ).fetchone()
                     if p_row is None:
                         raise NotFoundError(f"project not found: {project_id}")
-                    p_snap = self._build_project_view(conn, p_row, include_details=True)
+                    p_snap = self._build_project_view(
+                        conn,
+                        p_row,
+                        include_details=True,
+                        include_artifact_content=False,
+                    )
                     return True, max(latest_seq, int(p_snap["event_seq"])), p_snap, []
                 if room_id is not None:
                     r_row = conn.execute(

@@ -909,6 +909,402 @@ class SkillAndConfigTest(unittest.TestCase):
             finally:
                 harness.close()
 
+    def test_sync_skill_without_bootstrap_and_bootstrap_preserve_modified_files_in_manual_copy(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            srv_skill_root = tmp / "srv-src"
+            srv_skill_root.mkdir()
+            for rel in (
+                "SKILL.md",
+                "SKILL.ru.md",
+                "scripts/update.py",
+                "bin/xreview",
+                "xreview/__init__.py",
+                "xreview/cli.py",
+                "xreview/client.py",
+                "xreview/store.py",
+                "xreview/server.py",
+                "xreview/ui.py",
+            ):
+                dst = srv_skill_root / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(REPO_ROOT / rel, dst)
+
+            manual_copy = tmp / "manual-skill-copy"
+            shutil.copytree(srv_skill_root, manual_copy)
+            (manual_copy / "SKILL.md").write_text("# User edited SKILL.md\n", encoding="utf-8")
+
+            harness = SwappableServerHarness(tmp / "manual_copy.db", version="a" * 40)
+            harness.app = type(harness.app)(
+                harness.store,
+                version="a" * 40,
+                skill_root=srv_skill_root,
+            )
+            try:
+                spec = importlib.util.spec_from_file_location(
+                    "manual_update_mod",
+                    manual_copy / "scripts" / "update.py",
+                )
+                assert spec is not None and spec.loader is not None
+                manual_update_mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(manual_update_mod)
+
+                class _FakeResp(io.BytesIO):
+                    def __init__(self, status: int, raw: bytes) -> None:
+                        super().__init__(raw)
+                        self.status = status
+
+                    def __enter__(self) -> "_FakeResp":
+                        return self
+
+                    def __exit__(self, *exc_info: object) -> None:
+                        self.close()
+
+                def _fake_urlopen(req: object, timeout: float = 10.0) -> _FakeResp:
+                    full_url = getattr(req, "full_url", "")
+                    path_and_q = full_url.split("http://127.0.0.1:8765", 1)[1]
+                    st, body = harness.transport(
+                        "GET",
+                        path_and_q,
+                        {"Accept": "application/json"},
+                        None,
+                        timeout,
+                    )
+                    return _FakeResp(st, body)
+
+                real_subproc_run = subprocess.run
+                updater_str = str(manual_copy / "scripts" / "update.py")
+
+                def _fake_subproc_run(cmd: list[str], **kwargs: Any):
+                    if updater_str not in cmd:
+                        return real_subproc_run(cmd, **kwargs)
+                    argv_start = cmd.index(updater_str) + 1
+                    sub_buf = io.StringIO()
+                    with (
+                        patch.object(manual_update_mod, "urlopen", side_effect=_fake_urlopen),
+                        patch("sys.stdout", sub_buf),
+                    ):
+                        manual_update_mod.main(cmd[argv_start:])
+                    return subprocess.CompletedProcess(cmd, 0, stdout=sub_buf.getvalue(), stderr="")
+
+                cfg_dir = tmp / "manual-cfg"
+                cfg_dir.mkdir()
+
+                # 1. Plain `sync-skill` without `--bootstrap` skips without touching modified SKILL.md.
+                out_plain = io.StringIO()
+                with (
+                    patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir)}, clear=False),
+                    patch.object(cli, "SKILL_REPO_ROOT", manual_copy),
+                    patch.object(cli.subprocess, "run", side_effect=_fake_subproc_run),
+                    patch("sys.stdout", out_plain),
+                ):
+                    self.assertEqual(cli.main(["sync-skill", "--server", "http://127.0.0.1:8765"]), 0)
+                plain_doc = json.loads(out_plain.getvalue())
+                self.assertEqual(plain_doc["status"], "skipped")
+                self.assertEqual(
+                    (manual_copy / "SKILL.md").read_text(encoding="utf-8"),
+                    "# User edited SKILL.md\n",
+                )
+
+                # 2. Even `sync-skill --bootstrap` refuses to overwrite modified SKILL.md!
+                out_boot_dirty = io.StringIO()
+                with (
+                    patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir)}, clear=False),
+                    patch.object(cli, "SKILL_REPO_ROOT", manual_copy),
+                    patch.object(cli.subprocess, "run", side_effect=_fake_subproc_run),
+                    patch("sys.stdout", out_boot_dirty),
+                ):
+                    self.assertEqual(
+                        cli.main(["sync-skill", "--bootstrap", "--server", "http://127.0.0.1:8765"]),
+                        0,
+                    )
+                boot_dirty_doc = json.loads(out_boot_dirty.getvalue())
+                self.assertEqual(boot_dirty_doc["status"], "skipped")
+                self.assertIn("differs from server", boot_dirty_doc["reason"])
+                self.assertEqual(
+                    (manual_copy / "SKILL.md").read_text(encoding="utf-8"),
+                    "# User edited SKILL.md\n",
+                )
+
+                # 3. Once SKILL.md matches the server's clean copy, `sync-skill --bootstrap` initializes the manifest.
+                shutil.copy2(srv_skill_root / "SKILL.md", manual_copy / "SKILL.md")
+                out_boot_clean = io.StringIO()
+                with (
+                    patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir)}, clear=False),
+                    patch.object(cli, "SKILL_REPO_ROOT", manual_copy),
+                    patch.object(cli.subprocess, "run", side_effect=_fake_subproc_run),
+                    patch("sys.stdout", out_boot_clean),
+                ):
+                    self.assertEqual(
+                        cli.main(["sync-skill", "--bootstrap", "--server", "http://127.0.0.1:8765"]),
+                        0,
+                    )
+                boot_clean_doc = json.loads(out_boot_clean.getvalue())
+                self.assertEqual(boot_clean_doc["status"], "updated")
+                self.assertTrue((manual_copy / ".xreview-skill-manifest.json").is_file())
+            finally:
+                harness.close()
+
+    def test_interrupted_site_update_rolls_back_and_recovers_from_crash_journal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            srv_skill_root = tmp / "srv-rb"
+            srv_skill_root.mkdir()
+            for rel in (
+                "SKILL.md",
+                "SKILL.ru.md",
+                "scripts/update.py",
+                "bin/xreview",
+                "xreview/__init__.py",
+                "xreview/cli.py",
+                "xreview/client.py",
+                "xreview/store.py",
+                "xreview/server.py",
+                "xreview/ui.py",
+            ):
+                dst = srv_skill_root / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(REPO_ROOT / rel, dst)
+
+            site_dir = tmp / "site-rb-install"
+            site_dir.mkdir()
+            (site_dir / "scripts").mkdir()
+            shutil.copy2(REPO_ROOT / "scripts" / "update.py", site_dir / "scripts" / "update.py")
+
+            harness = SwappableServerHarness(tmp / "rb.db", version="1" * 40)
+            harness.app = type(harness.app)(harness.store, version="1" * 40, skill_root=srv_skill_root)
+            try:
+                spec = importlib.util.spec_from_file_location(
+                    "rb_update_mod",
+                    site_dir / "scripts" / "update.py",
+                )
+                assert spec is not None and spec.loader is not None
+                rb_mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(rb_mod)
+
+                class _FakeResp(io.BytesIO):
+                    def __init__(self, status: int, raw: bytes) -> None:
+                        super().__init__(raw)
+                        self.status = status
+
+                    def __enter__(self) -> "_FakeResp":
+                        return self
+
+                    def __exit__(self, *exc_info: object) -> None:
+                        self.close()
+
+                def _fake_urlopen(req: object, timeout: float = 10.0) -> _FakeResp:
+                    full_url = getattr(req, "full_url", "")
+                    path_and_q = full_url.split("http://127.0.0.1:8765", 1)[1]
+                    st, body = harness.transport("GET", path_and_q, {"Accept": "application/json"}, None, timeout)
+                    return _FakeResp(st, body)
+
+                # Bootstrap V1:
+                buf1 = io.StringIO()
+                with patch.object(rb_mod, "urlopen", side_effect=_fake_urlopen), patch("sys.stdout", buf1):
+                    rb_mod.main(["--bootstrap-from-server", "--force", "--server", "http://127.0.0.1:8765"])
+                self.assertEqual(json.loads(buf1.getvalue())["status"], "updated")
+                v1_skill_md = (site_dir / "SKILL.md").read_text(encoding="utf-8")
+                v1_manifest = json.loads((site_dir / ".xreview-skill-manifest.json").read_text(encoding="utf-8"))
+
+                # Prepare V2 on server:
+                v2_skill_md = v1_skill_md + "\n<!-- v2-marker -->\n"
+                (srv_skill_root / "SKILL.md").write_text(v2_skill_md, encoding="utf-8")
+                (srv_skill_root / "xreview" / "cli.py").write_text(
+                    (srv_skill_root / "xreview" / "cli.py").read_text(encoding="utf-8") + "\n# v2-cli\n",
+                    encoding="utf-8",
+                )
+                harness.app = type(harness.app)(harness.store, version="2" * 40, skill_root=srv_skill_root)
+
+                # 1. Make `xreview/` directory read-only (0555) -> pre-flight / rollback keeps V1 completely intact!
+                (site_dir / "xreview").chmod(0o555)
+                try:
+                    buf_fail = io.StringIO()
+                    with patch.object(rb_mod, "urlopen", side_effect=_fake_urlopen), patch("sys.stdout", buf_fail):
+                        rb_mod.main(["--force", "--server", "http://127.0.0.1:8765"])
+                    self.assertEqual(json.loads(buf_fail.getvalue())["status"], "skipped")
+                    self.assertEqual((site_dir / "SKILL.md").read_text(encoding="utf-8"), v1_skill_md)
+                finally:
+                    (site_dir / "xreview").chmod(0o755)
+
+                # 2. Simulate a hard SIGKILL crash mid-swap (SKILL.md already V2, xreview/cli.py still V1, journal present):
+                v2_bundle = harness.client().get_skill_bundle(include_files=True)
+                (site_dir / ".xreview-update-journal.json").write_text(
+                    json.dumps(
+                        {
+                            "old_manifest": v1_manifest,
+                            "target_manifest": {
+                                "skill_hash": v2_bundle["skill_hash"],
+                                "files": v2_bundle["files"],
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                (site_dir / "SKILL.md").write_text(v2_skill_md, encoding="utf-8")
+
+                buf_rec = io.StringIO()
+                with patch.object(rb_mod, "urlopen", side_effect=_fake_urlopen), patch("sys.stdout", buf_rec):
+                    rb_mod.main(["--force", "--server", "http://127.0.0.1:8765"])
+                rec_res = json.loads(buf_rec.getvalue())
+                self.assertEqual(rec_res["status"], "updated")
+                self.assertEqual(rec_res["old"], v1_manifest["skill_hash"])
+                self.assertEqual(rec_res["skill_hash"], v2_bundle["skill_hash"])
+                self.assertFalse((site_dir / ".xreview-update-journal.json").exists())
+                self.assertIn("# v2-cli", (site_dir / "xreview" / "cli.py").read_text(encoding="utf-8"))
+            finally:
+                (site_dir / "xreview").chmod(0o755)
+                harness.close()
+
+    def test_incomplete_server_bundle_and_mid_download_disable_and_mid_sync_version_race(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            srv_skill_root = tmp / "srv-inc"
+            srv_skill_root.mkdir()
+            for rel in (
+                "SKILL.md",
+                "SKILL.ru.md",
+                "scripts/update.py",
+                "bin/xreview",
+                "xreview/__init__.py",
+                "xreview/cli.py",
+                "xreview/client.py",
+                "xreview/store.py",
+                "xreview/server.py",
+                "xreview/ui.py",
+            ):
+                dst = srv_skill_root / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(REPO_ROOT / rel, dst)
+
+            site_dir = tmp / "site-inc-install"
+            site_dir.mkdir()
+            (site_dir / "scripts").mkdir()
+            shutil.copy2(REPO_ROOT / "scripts" / "update.py", site_dir / "scripts" / "update.py")
+
+            harness = SwappableServerHarness(tmp / "inc.db", version="1" * 40)
+            harness.app = type(harness.app)(harness.store, version="1" * 40, skill_root=srv_skill_root)
+            try:
+                spec = importlib.util.spec_from_file_location(
+                    "inc_update_mod",
+                    site_dir / "scripts" / "update.py",
+                )
+                assert spec is not None and spec.loader is not None
+                inc_mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(inc_mod)
+
+                class _FakeResp(io.BytesIO):
+                    def __init__(self, status: int, raw: bytes) -> None:
+                        super().__init__(raw)
+                        self.status = status
+
+                    def __enter__(self) -> "_FakeResp":
+                        return self
+
+                    def __exit__(self, *exc_info: object) -> None:
+                        self.close()
+
+                on_fetch_hook: list[Any] = []
+
+                def _fake_urlopen(req: object, timeout: float = 10.0) -> _FakeResp:
+                    full_url = getattr(req, "full_url", "")
+                    path_and_q = full_url.split("http://127.0.0.1:8765", 1)[1]
+                    if "include_files=1" in path_and_q and on_fetch_hook:
+                        on_fetch_hook[0]()
+                    st, body = harness.transport("GET", path_and_q, {"Accept": "application/json"}, None, timeout)
+                    return _FakeResp(st, body)
+
+                # Bootstrap clean V1:
+                buf1 = io.StringIO()
+                with patch.object(inc_mod, "urlopen", side_effect=_fake_urlopen), patch("sys.stdout", buf1):
+                    inc_mod.main(["--bootstrap-from-server", "--force", "--server", "http://127.0.0.1:8765"])
+                self.assertEqual(json.loads(buf1.getvalue())["status"], "updated")
+
+                # 1. Server missing `xreview/client.py` returns 503 and updater preserves working `xreview/client.py`!
+                saved_client_py = (srv_skill_root / "xreview" / "client.py").read_bytes()
+                (srv_skill_root / "xreview" / "client.py").unlink()
+                harness.app = type(harness.app)(harness.store, version="2" * 40, skill_root=srv_skill_root)
+                resp_503 = harness.app.dispatch("GET", "/api/skill?include_files=1", headers={})
+                self.assertEqual(resp_503.status, 503)
+
+                buf_inc = io.StringIO()
+                with patch.object(inc_mod, "urlopen", side_effect=_fake_urlopen), patch("sys.stdout", buf_inc):
+                    inc_mod.main(["--force", "--server", "http://127.0.0.1:8765"])
+                self.assertEqual(json.loads(buf_inc.getvalue())["status"], "skipped")
+                self.assertTrue((site_dir / "xreview" / "client.py").is_file())
+                help_proc = subprocess.run(
+                    [sys.executable, "-B", str(site_dir / "bin" / "xreview"), "--help"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(help_proc.returncode, 0)
+
+                # Restore `client.py` and prepare V2:
+                (srv_skill_root / "xreview" / "client.py").write_bytes(saved_client_py)
+                v1_md = (site_dir / "SKILL.md").read_text(encoding="utf-8")
+                (srv_skill_root / "SKILL.md").write_text(v1_md + "\n<!-- v2 -->\n", encoding="utf-8")
+                harness.app = type(harness.app)(harness.store, version="2" * 40, skill_root=srv_skill_root)
+
+                # 2. User runs `--disable` mid-download -> update aborts without replacing files!
+                on_fetch_hook.append(
+                    lambda: (site_dir / ".xreview-skill-config.json").write_text(
+                        '{"auto_update": false}\n', encoding="utf-8"
+                    )
+                )
+                buf_dis = io.StringIO()
+                with patch.object(inc_mod, "urlopen", side_effect=_fake_urlopen), patch("sys.stdout", buf_dis):
+                    inc_mod.main(["--force", "--server", "http://127.0.0.1:8765"])
+                self.assertEqual(json.loads(buf_dis.getvalue())["status"], "disabled")
+                self.assertEqual((site_dir / "SKILL.md").read_text(encoding="utf-8"), v1_md)
+                on_fetch_hook.clear()
+                (site_dir / ".xreview-skill-config.json").write_text(
+                    '{"auto_update": true}\n', encoding="utf-8"
+                )
+
+                # 3. Server switches from V2 to V3 between `status` headers and `update.py` bundle fetch ->
+                #    `skill_updated` reports actual V3 `skill_hash` and `server_version` ("3" * 40)!
+                real_subproc_run = subprocess.run
+                updater_str = str(site_dir / "scripts" / "update.py")
+
+                def _upgrade_to_v3_and_run_updater(cmd: list[str], **kwargs: Any):
+                    if updater_str not in cmd:
+                        return real_subproc_run(cmd, **kwargs)
+                    (srv_skill_root / "SKILL.md").write_text(v1_md + "\n<!-- v3 -->\n", encoding="utf-8")
+                    harness.app = type(harness.app)(harness.store, version="3" * 40, skill_root=srv_skill_root)
+                    argv_start = cmd.index(updater_str) + 1
+                    sub_buf = io.StringIO()
+                    with patch.object(inc_mod, "urlopen", side_effect=_fake_urlopen), patch("sys.stdout", sub_buf):
+                        inc_mod.main(cmd[argv_start:])
+                    return subprocess.CompletedProcess(cmd, 0, stdout=sub_buf.getvalue(), stderr="")
+
+                cfg_dir = tmp / "v3-race-cfg"
+                cfg_dir.mkdir()
+
+                def _make_harness_client(base_url: str = "http://127.0.0.1:8765", token: str | None = None):
+                    c = harness.client(token=token)
+                    c.base_url = base_url.rstrip("/")
+                    return c
+
+                out_v3 = io.StringIO()
+                with (
+                    patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir)}, clear=False),
+                    patch.object(cli, "SKILL_REPO_ROOT", site_dir),
+                    patch.object(cli, "ReviewClient", side_effect=_make_harness_client),
+                    patch.object(cli.subprocess, "run", side_effect=_upgrade_to_v3_and_run_updater),
+                    patch("sys.stdout", out_v3),
+                ):
+                    self.assertEqual(cli.main(["status", "--server", "http://127.0.0.1:8765"]), 0)
+                doc_v3 = json.loads(out_v3.getvalue())
+                v3_expected_hash = harness.app.skill_hash
+                self.assertEqual(doc_v3["skill_updated"]["new"], v3_expected_hash)
+                self.assertEqual(doc_v3["skill_updated"]["skill_hash"], v3_expected_hash)
+                self.assertEqual(doc_v3["skill_updated"]["server_version"], "3" * 40)
+            finally:
+                harness.close()
+
 
 if __name__ == "__main__":
     unittest.main()

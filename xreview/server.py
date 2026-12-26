@@ -46,6 +46,18 @@ SKILL_BUNDLE_REL_PATHS = (
     "xreview/server.py",
     "xreview/ui.py",
 )
+REQUIRED_SKILL_BUNDLE_REL_PATHS = (
+    "SKILL.md",
+    "SKILL.ru.md",
+    "bin/xreview",
+    "scripts/update.py",
+    "xreview/__init__.py",
+    "xreview/cli.py",
+    "xreview/client.py",
+    "xreview/store.py",
+    "xreview/server.py",
+    "xreview/ui.py",
+)
 SKILL_EXECUTABLE_REL_PATHS = ("bin/xreview", "scripts/update.py")
 
 
@@ -62,11 +74,13 @@ def build_skill_bundle(skill_root: Path) -> dict[str, Any]:
         overall.update(f"{rel_path}:{f_hash}\n".encode("utf-8"))
         files_meta[rel_path] = {"sha256": f_hash, "size": len(raw)}
         contents[rel_path] = raw.decode("utf-8")
+    missing_required = [p for p in REQUIRED_SKILL_BUNDLE_REL_PATHS if p not in files_meta]
     return {
         "skill_hash": overall.hexdigest(),
         "files": files_meta,
         "contents": contents,
         "executable": [p for p in SKILL_EXECUTABLE_REL_PATHS if p in files_meta],
+        "missing_required": missing_required,
     }
 
 
@@ -259,6 +273,15 @@ class ReviewHTTPApp:
             if path == "/api/skill":
                 if method != "GET":
                     return _json_response(405, {"code": "method_not_allowed", "error": "Method not allowed"})
+                missing_req = self._skill_bundle.get("missing_required") or []
+                if missing_req:
+                    return _json_response(
+                        503,
+                        {
+                            "code": "incomplete_skill_bundle",
+                            "error": f"server skill bundle is missing required files: {', '.join(missing_req)}",
+                        },
+                    )
                 inc_raw = (query.get("include_files") or ["0"])[0].strip().lower()
                 include_files = inc_raw in ("1", "true", "yes")
                 skill_payload: dict[str, Any] = {
