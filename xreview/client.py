@@ -678,13 +678,14 @@ class ReviewClient:
         client_name: str | None = None,
         subtask: str | None = None,
         seen_operator_msg_id: int | None = None,
+        request_id: str | None = None,
+        *,
         expected_state_version: int | None = None,
         done_items: list[str] | None = None,
         remaining_items: list[str] | None = None,
         deferred_items: list[dict[str, str]] | None = None,
         current_stage: str | None = None,
         final_review: bool | None = None,
-        request_id: str | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "actor": actor,
@@ -1002,11 +1003,12 @@ class ReviewClient:
     def stream_events(
         self,
         room_id: str | None = None,
-        project_id: str | None = None,
         after_seq: int | None = None,
         max_events: int | None = None,
         read_timeout: float = 45.0,
         deadline: float | None = None,
+        *,
+        project_id: str | None = None,
         role: str | None = None,
         client_kind: str | None = None,
     ) -> Iterator[Iterator[SseEvent]]:

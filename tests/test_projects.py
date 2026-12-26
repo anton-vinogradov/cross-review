@@ -1570,7 +1570,7 @@ vm.runInContext(uiCode, sandbox);
 
   const projText = byId.appRoot.textContent;
   assert(projText.includes("Проверить карту прогресса и изоляцию архивных вкладок"), "project goal visible");
-  assert(projText.includes("Выполнено 1 из 3 (33%) · версия v5"), "roadmap progress & version visible");
+  assert(projText.includes("Выполнено 1 из 3 (33%) · отложено: 1 · версия v5"), "roadmap progress & version visible");
   assert(projText.includes("Экспорт CSV · Причина: Не входит в MVP"), "deferred item with reason visible");
   assert(projText.includes("Второе ревью открыто"), "active Review #2 shown by default");
 
@@ -1606,7 +1606,7 @@ vm.runInContext(uiCode, sandbox);
   const afterTabSwitchText = byId.appRoot.textContent;
   assert(afterTabSwitchText.includes("Просмотр архива Ревью № 1"), "archive banner must appear");
   assert(afterTabSwitchText.includes("История первого ревью одобрена"), "Review #1 history must render");
-  assert(afterTabSwitchText.includes("Выполнено 1 из 3 (33%) · версия v5"), "live project map must stay bound to project");
+  assert(afterTabSwitchText.includes("Выполнено 1 из 3 (33%) · отложено: 1 · версия v5"), "live project map must stay bound to project");
 
   const taOnArch = documentObj.getElementById("operatorMsgInput");
   assert.strictEqual(taOnArch.value, "@Codex проверь индекс", "draft text must survive archive tab switch");
@@ -1665,6 +1665,1203 @@ vm.runInContext(uiCode, sandbox);
                 proc.returncode,
                 0,
                 f"Node project UI test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+            )
+
+    def test_project_progress_during_open_review_requires_room_id_and_matching_turn_seq(
+        self,
+    ) -> None:
+        """Turn 6 P1 #1: roomless project progress cannot mutate roadmap during an open review or drop expected_seq."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            harness = SwappableServerHarness(tmp_path / "p1_prog.sqlite3")
+            state_dir = tmp_path / "cli"
+            c = harness.client()
+            try:
+                c.create_project(
+                    title="Progress Guard Project",
+                    goal="Prevent stale roomless progress from mutating map on a later turn",
+                    remaining_items=["Task 1", "Task 2", "Task 3"],
+                    project_id="p-prog",
+                )
+                c.start_project_review(
+                    "p-prog",
+                    room_id="p-prog-r1",
+                    expected_state_version=1,
+                    done_items=["Task 1"],
+                    remaining_items=["Task 2", "Task 3"],
+                    summary_primary="Turn 1 review",
+                    summary_next="Task 2",
+                )
+                # Advance to Turn 2 (ball='developer'), Turn 3 (ball='reviewer'), Turn 4 (ball='developer'),
+                # keeping `state_version == 2` across Turns 1..4.
+                c.send_turn("p-prog-r1", "reviewer", 1, "Return T2", "Fix T2", action="return")
+                c.send_turn("p-prog-r1", "author", 2, "Review T3", "Check T3", action="review")
+                c.send_turn("p-prog-r1", "reviewer", 3, "Return T4", "Fix T4", action="return")
+                self.assertEqual(c.get_project("p-prog")["state_version"], 2)
+                self.assertEqual(c.get_room("p-prog-r1")["turn_count"], 4)
+
+                # 1. CLI `progress` on `/p/p-prog` with `expected_seq=2` and omitted `room_id` must reject locally.
+                with self.assertRaises(ValueError) as cli_err:
+                    self._run_cli(
+                        harness,
+                        state_dir,
+                        ["progress"],
+                        payload={
+                            "project": "http://127.0.0.1:8765/p/p-prog",
+                            "role": "author",
+                            "expected_seq": 2,
+                            "expected_state_version": 2,
+                            "done_items": ["Task 1", "Task 2"],
+                            "remaining_items": ["Task 3"],
+                        },
+                    )
+                self.assertIn("--room-id", str(cli_err.exception))
+
+                # 2. HTTP/store `POST /api/projects/p-prog/progress` without `room_id` fails 409 even when ball=='developer'.
+                with self.assertRaises(RemoteAPIError) as api_no_room:
+                    c.update_project_progress(
+                        "p-prog",
+                        actor="author",
+                        expected_state_version=2,
+                        done_items=["Task 1", "Task 2"],
+                        remaining_items=["Task 3"],
+                    )
+                self.assertEqual(api_no_room.exception.status, 409)
+                self.assertEqual(api_no_room.exception.code, "active_review_in_progress")
+
+                # 3. Passing `expected_turn_seq` without `room_id` to HTTP endpoint fails 400.
+                with self.assertRaises(RemoteAPIError) as api_bad_req:
+                    c.update_project_progress(
+                        "p-prog",
+                        actor="author",
+                        expected_turn_seq=2,
+                        expected_state_version=2,
+                        done_items=["Task 1", "Task 2"],
+                        remaining_items=["Task 3"],
+                    )
+                self.assertEqual(api_bad_req.exception.status, 400)
+
+                # 4. Stale `(room_id="p-prog-r1", expected_turn_seq=2)` fails 409 `turn_seq_mismatch` without map mutation.
+                with self.assertRaises(RemoteAPIError) as stale_turn:
+                    c.update_project_progress(
+                        "p-prog",
+                        actor="author",
+                        room_id="p-prog-r1",
+                        expected_turn_seq=2,
+                        expected_state_version=2,
+                        done_items=["Task 1", "Task 2"],
+                        remaining_items=["Task 3"],
+                    )
+                self.assertEqual(stale_turn.exception.status, 409)
+                self.assertEqual(stale_turn.exception.code, "turn_seq_mismatch")
+                self.assertEqual(c.get_project("p-prog")["done_items"], ["Task 1"])
+                self.assertEqual(c.get_project("p-prog")["state_version"], 2)
+
+                # 5. Matching `(room_id="p-prog-r1", expected_turn_seq=4, expected_state_version=2)` succeeds atomically.
+                ok_res = c.update_project_progress(
+                    "p-prog",
+                    actor="author",
+                    room_id="p-prog-r1",
+                    expected_turn_seq=4,
+                    expected_state_version=2,
+                    subtask="Updating roadmap on Turn 4",
+                    done_items=["Task 1", "Task 2"],
+                    remaining_items=["Task 3"],
+                )
+                self.assertEqual(ok_res["project"]["state_version"], 3)
+                self.assertEqual(ok_res["project"]["done_items"], ["Task 1", "Task 2"])
+            finally:
+                harness.close()
+
+    def test_concurrent_timeout_scan_during_review_start_preserves_pickup_timeout_deadline(
+        self,
+    ) -> None:
+        """Turn 6 P1 #2: empty timeout scan racing with `start_project_review` never overwrites new deadline with None."""
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [1_000.0]
+            scan_paused = threading.Event()
+            writer_committed = threading.Event()
+            hook_armed = [False]
+
+            class _HookedStore(ReviewStore):
+                def _on_empty_timeout_scan(self) -> None:
+                    if hook_armed[0]:
+                        hook_armed[0] = False
+                        scan_paused.set()
+                        writer_committed.wait(timeout=3.0)
+
+            store = _HookedStore(
+                Path(tmp) / "p1_race.sqlite3",
+                clock=lambda: now[0],
+                opponent_timeout_sec=14400.0,
+                pickup_timeout_sec=900.0,
+            )
+            try:
+                store.create_project(
+                    {
+                        "project_id": "p-race",
+                        "title": "Deadline Race Project",
+                        "goal": "Ensure concurrent write during empty scan keeps 15m pickup deadline",
+                        "remaining_items": ["Stage 1"],
+                    }
+                )
+                # Force `_deadline_db_sig` invalidation so Thread 1 runs an SQL scan while `p-race` is in `developing`.
+                store._deadline_db_sig = (0, 0, 0, 0)
+                hook_armed[0] = True
+
+                scan_errs: list[BaseException] = []
+
+                def _run_scan() -> None:
+                    try:
+                        store.check_expired_opponent_timeouts()
+                    except BaseException as exc:  # noqa: BLE001
+                        scan_errs.append(exc)
+
+                t_scan = threading.Thread(target=_run_scan, daemon=True)
+                t_scan.start()
+                self.assertTrue(scan_paused.wait(timeout=2.0))
+
+                # While Thread 1 holds `computed_next_dl = None`, Thread 2 commits Review #1 (`deadline = 1900.0`).
+                store.start_project_review(
+                    "p-race",
+                    {
+                        "room_id": "p-race-r1",
+                        "expected_state_version": 1,
+                        "done_items": ["Stage 1"],
+                        "remaining_items": [],
+                        "initial_turn": {
+                            "action": "review",
+                            "summary_primary": "Ready",
+                            "summary_next": "Check",
+                        },
+                    },
+                )
+                writer_committed.set()
+                t_scan.join(timeout=3.0)
+                self.assertFalse(t_scan.is_alive())
+                self.assertEqual(scan_errs, [])
+
+                # Advance fake clock past 900s with ZERO new database writes: `pickup_timeout` must fire!
+                now[0] = 1_901.0
+                fired = store.check_expired_opponent_timeouts()
+                self.assertEqual(len(fired), 1)
+                self.assertEqual(fired[0]["room_id"], "p-race-r1")
+                self.assertEqual(fired[0]["timeout_kind"], "pickup_timeout")
+            finally:
+                store.close()
+
+    def test_no_claim_join_and_progress_never_postpone_or_clear_pickup_timeout(
+        self,
+    ) -> None:
+        """Turn 6 P2 #1: `claim=False` on `join` or `progress` neither delays 15m pickup_timeout nor erases it after firing."""
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [10_000.0]
+            store = ReviewStore(
+                Path(tmp) / "p2_noclaim.sqlite3",
+                clock=lambda: now[0],
+                opponent_timeout_sec=14400.0,
+                pickup_timeout_sec=900.0,
+            )
+            try:
+                store.create_project(
+                    {
+                        "project_id": "p-nc",
+                        "room_id": "p-nc-r1",
+                        "title": "No-Claim Pickup Project",
+                        "goal": "Keep pickup_timeout anchored strictly to hand-off until claimed",
+                        "remaining_items": ["Step 1"],
+                        "initial_turn": {
+                            "action": "review",
+                            "summary_primary": "Handed off at t=10000",
+                            "summary_next": "Await claim",
+                        },
+                    }
+                )
+
+                # At t=10899 (1s before 15m deadline), reviewer runs `--no-claim` join and `--no-claim` progress.
+                now[0] = 10_899.0
+                store.join_project("p-nc", {"client_name": "Codex", "role": "reviewer", "claim": False})
+                store.update_progress(
+                    "p-nc-r1",
+                    {
+                        "actor": "reviewer",
+                        "expected_turn_seq": 1,
+                        "claim": False,
+                        "subtask": "Passive inspection without claim",
+                    },
+                )
+                self.assertEqual(store.check_expired_opponent_timeouts(), [])
+
+                # At t=10900 (exact 900s from hand-off), `pickup_timeout` STILL fires on schedule!
+                now[0] = 10_900.0
+                fired = store.check_expired_opponent_timeouts()
+                self.assertEqual(len(fired), 1)
+                self.assertEqual(fired[0]["timeout_kind"], "pickup_timeout")
+
+                # At t=10905, `--no-claim` join/progress must NOT erase active `pickup_timeout`!
+                now[0] = 10_905.0
+                j_proj = store.join_project("p-nc", {"client_name": "Codex", "role": "reviewer", "claim": False})
+                self.assertTrue(j_proj["room"]["opponent_timed_out"])
+                self.assertEqual(j_proj["room"]["timeout_kind"], "pickup_timeout")
+
+                j_room = store.join_room("p-nc-r1", {"client_name": "Codex", "role": "reviewer", "claim": False})
+                self.assertTrue(j_room["room"]["opponent_timed_out"])
+                self.assertEqual(j_room["room"]["timeout_kind"], "pickup_timeout")
+
+                p_noclaim = store.update_progress(
+                    "p-nc-r1",
+                    {"actor": "reviewer", "expected_turn_seq": 1, "claim": False},
+                )
+                self.assertTrue(p_noclaim["room"]["opponent_timed_out"])
+                self.assertEqual(p_noclaim["room"]["timeout_kind"], "pickup_timeout")
+
+                # Explicit `claim=True` progress clears `pickup_timeout` and switches `work_state` to `in_progress`.
+                p_claimed = store.update_progress(
+                    "p-nc-r1",
+                    {
+                        "actor": "reviewer",
+                        "expected_turn_seq": 1,
+                        "claim": True,
+                        "subtask": "Claimed and reviewing",
+                    },
+                )
+                self.assertFalse(p_claimed["room"]["opponent_timed_out"])
+                self.assertIsNone(p_claimed["room"]["timeout_kind"])
+                self.assertEqual(p_claimed["room"]["work_state"], "in_progress")
+            finally:
+                store.close()
+
+    def test_joining_archived_review_or_completed_project_does_not_overwrite_participants_or_presence(
+        self,
+    ) -> None:
+        """Turn 6 P2 #2: `join` or CLI SSE on closed Review #1 or completed project never mutates participant names."""
+        with tempfile.TemporaryDirectory() as tmp:
+            harness = SwappableServerHarness(Path(tmp) / "p2_arch.sqlite3")
+            c = harness.client()
+            try:
+                c.create_project(
+                    title="Archive Join Isolation",
+                    goal="Protect active project participants from joins on archived reviews",
+                    remaining_items=["Part 1", "Part 2"],
+                    project_id="p-arch",
+                    room_id="p-arch-r1",
+                    developer_client="Antigravity",
+                    reviewer_client="Codex",
+                    initial_turn={
+                        "action": "review",
+                        "summary_primary": "Part 1 ready",
+                        "summary_next": "Part 2",
+                    },
+                )
+                c.send_turn("p-arch-r1", "reviewer", 1, "Approved Part 1", "Next", action="done", client_name="Codex")
+                c.start_project_review(
+                    "p-arch",
+                    room_id="p-arch-r2",
+                    expected_state_version=2,
+                    done_items=["Part 1", "Part 2"],
+                    remaining_items=[],
+                    final_review=True,
+                    summary_primary="Part 2 ready",
+                    summary_next="Close project",
+                )
+
+                # Join archived Review #1 under a different client name -> read-only, zero participant overwrite!
+                arch_join = c.join_room("p-arch-r1", client_name="OtherReviewer", role="reviewer")
+                self.assertEqual(arch_join["room"]["reviewer_client"], "Codex")
+                self.assertEqual(c.get_project("p-arch")["reviewer_client"], "Codex")
+
+                # `@Codex` mention on `/p/p-arch` must still resolve to `"reviewer"`!
+                msg_res = c.send_project_operator_message("p-arch", text="@Codex проверь финал")
+                self.assertEqual(msg_res["message"]["target_role"], "reviewer")
+
+                # CLI SSE stream on archived `/api/rooms/p-arch-r1/events` must NOT light up `cli_reviewer_connected` on `p-arch`.
+                with c.stream_events("p-arch-r1", max_events=1, role="reviewer", client_kind="cli") as arch_evs:
+                    _ = next(arch_evs)
+                    self.assertFalse(c.get_project("p-arch")["cli_reviewer_connected"])
+
+                # Complete project and verify `join_project` under another name leaves completed `reviewer_client` intact.
+                c.send_turn(
+                    "p-arch-r2",
+                    "reviewer",
+                    1,
+                    "All approved",
+                    "Done",
+                    action="done",
+                    seen_operator_msg_id=msg_res["message"]["id"],
+                )
+                done_join = c.join_project("p-arch", client_name="LateVisitor", role="reviewer")
+                self.assertEqual(done_join["project"]["status"], "completed")
+                self.assertEqual(done_join["project"]["reviewer_client"], "Codex")
+            finally:
+                harness.close()
+
+    def test_cli_sse_disconnect_before_body_releases_presence_and_pushes_live_browser_update_without_version_bump(
+        self,
+    ) -> None:
+        """Turn 6 P2 #3: pre-body BrokenPipeError releases CLI SSE presence, and live browser SSE updates without version bump."""
+        from xreview.server import make_handler_class
+
+        with tempfile.TemporaryDirectory() as tmp:
+            now = [50_000.0]
+            harness = SwappableServerHarness(
+                Path(tmp) / "p2_sse_pres.sqlite3",
+                clock=lambda: now[0],
+                sse_keepalive_sec=0.2,
+            )
+            c = harness.client()
+            try:
+                c.create_project(
+                    title="CLI Presence Project",
+                    goal="Verify pre-body disconnect cleanup and live cli_presence SSE push",
+                    remaining_items=["Stage 1"],
+                    project_id="p-pres",
+                    reviewer_client="Codex",
+                )
+                p_initial = c.get_project("p-pres")
+                init_ver = p_initial["state_version"]
+                init_updated_at = p_initial["updated_at"]
+                self.assertFalse(p_initial["cli_reviewer_connected"])
+
+                # 1. Pre-body `BrokenPipeError` during `wfile.flush()` inside `make_handler_class._handle`
+                #    (before `result.chunks` is ever iterated) must still invoke `result.close()`!
+                class _BrokenFlushWFile(io.BytesIO):
+                    def flush(self) -> None:
+                        raise BrokenPipeError("client dropped socket during response header flush")
+
+                handler_cls = make_handler_class(harness.app)
+
+                class _InMemoryBrokenHandler(handler_cls):  # type: ignore[valid-type,misc]
+                    def __init__(self, raw_req: bytes) -> None:
+                        self.rfile = io.BytesIO(raw_req)
+                        self.wfile = _BrokenFlushWFile()
+                        self.client_address = ("127.0.0.1", 55123)
+                        self.server = None  # type: ignore[assignment]
+                        self.close_connection = False
+                        try:
+                            self.handle_one_request()
+                        except BrokenPipeError:
+                            # `BaseHTTPRequestHandler.handle_one_request` flushes `wfile` once more on exit.
+                            pass
+
+                    def log_message(self, fmt: str, *args: Any) -> None:
+                        pass
+
+                raw_get = (
+                    b"GET /api/projects/p-pres/events HTTP/1.1\r\n"
+                    b"Host: 127.0.0.1:8765\r\n"
+                    b"X-XReview-Client-Kind: cli\r\n"
+                    b"X-XReview-Role: reviewer\r\n\r\n"
+                )
+                _InMemoryBrokenHandler(raw_get)
+                self.assertFalse(c.get_project("p-pres")["cli_reviewer_connected"])
+
+                # Already-aborted socket (`abort_check() == True`) must not register presence either.
+                aborted_res = harness.app.dispatch(
+                    "GET",
+                    "/api/projects/p-pres/events",
+                    headers={"X-XReview-Client-Kind": "cli", "X-XReview-Role": "reviewer"},
+                    abort_check=lambda: True,
+                )
+                try:
+                    self.assertFalse(c.get_project("p-pres")["cli_reviewer_connected"])
+                finally:
+                    if hasattr(aborted_res, "close"):
+                        aborted_res.close()
+
+                # 2. Live browser SSE `/api/events` receives `cli_presence` on connect (0->1) and disconnect (1->0)
+                #    during `developing`, WITHOUT changing `state_version` or `updated_at`!
+                now[0] = 50_123.0
+                with c.stream_events(read_timeout=2.0) as browser_evs:
+                    b_snap = next(browser_evs)
+                    self.assertEqual(b_snap.event, "snapshot")
+                    self.assertFalse(b_snap.data["projects"][0]["cli_reviewer_connected"])
+
+                    with harness.client().stream_events(
+                        project_id="p-pres",
+                        role="reviewer",
+                        client_kind="cli",
+                        read_timeout=2.0,
+                    ) as cli_evs:
+                        _ = next(cli_evs)  # initial CLI snapshot
+                        ev_on = next(browser_evs)
+                        self.assertEqual(ev_on.event, "room_update")
+                        self.assertEqual(ev_on.data["event_type"], "cli_presence")
+                        self.assertTrue(ev_on.data["project"]["cli_reviewer_connected"])
+                        self.assertEqual(ev_on.data["project"]["state_version"], init_ver)
+                        self.assertEqual(ev_on.data["project"]["updated_at"], init_updated_at)
+
+                    # Exiting `with ... cli_evs` closes the CLI stream -> browser immediately receives `False`!
+                    ev_off = next(browser_evs)
+                    self.assertEqual(ev_off.event, "room_update")
+                    self.assertEqual(ev_off.data["event_type"], "cli_presence")
+                    self.assertFalse(ev_off.data["project"]["cli_reviewer_connected"])
+                    self.assertEqual(ev_off.data["project"]["state_version"], init_ver)
+                    self.assertEqual(ev_off.data["project"]["updated_at"], init_updated_at)
+            finally:
+                harness.close()
+
+    def test_legacy_positional_client_and_store_calls_remain_compatible(
+        self,
+    ) -> None:
+        """Turn 6 P2 #6: pre-project positional calls on `ReviewClient` and `ReviewStore` keep exact parameter order."""
+        with tempfile.TemporaryDirectory() as tmp:
+            harness = SwappableServerHarness(Path(tmp) / "p2_pos.sqlite3")
+            c = harness.client()
+            try:
+                room = c.create_room("Positional Compatibility Room")
+                rid = room["room_id"]
+
+                # Pre-project positional `send_turn` (11 positional args ending with `request_id`):
+                sent = c.send_turn(
+                    rid,
+                    "author",
+                    0,
+                    "Positional summary",
+                    "Positional next",
+                    "Positional details",
+                    "review",
+                    "Antigravity",
+                    "Positional subtask",
+                    0,
+                    "req-pos-1",
+                )
+                self.assertFalse(sent["replayed"])
+                self.assertEqual(sent["turn"]["seq"], 1)
+
+                # Exact positional retry replays via `req-pos-1`:
+                sent_rep = c.send_turn(
+                    rid,
+                    "author",
+                    0,
+                    "Positional summary",
+                    "Positional next",
+                    "Positional details",
+                    "review",
+                    "Antigravity",
+                    "Positional subtask",
+                    0,
+                    "req-pos-1",
+                )
+                self.assertTrue(sent_rep["replayed"])
+
+                # Pre-project positional `stream_events(room_id, after_seq, max_events, read_timeout, deadline)`:
+                with c.stream_events(rid, 0, 1, 1.0, None) as evs:
+                    ev = next(evs)
+                    self.assertEqual(ev.data["room"]["room_id"], rid)
+
+                # Pre-project positional `events_since`, `events_since_or_reset`, and `wait_for_events`:
+                evs_list = harness.store.events_since(0, rid, True)
+                self.assertTrue(len(evs_list) >= 1)
+                self.assertIn("turns", evs_list[-1]["room"])
+
+                need_reset, _, _, reset_evs = harness.store.events_since_or_reset(0, rid, True)
+                self.assertFalse(need_reset)
+                self.assertIn("turns", reset_evs[-1]["room"])
+
+                waited = harness.store.wait_for_events(0, 0.05, rid, True)
+                self.assertIn("turns", waited[-1]["room"])
+            finally:
+                harness.close()
+
+    def test_historical_project_replay_clamps_archived_review_operator_messages(
+        self,
+    ) -> None:
+        """Turn 6 Additional #1: replaying Review #2 start event after a later message keeps archived Review #1 at point-in-time."""
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ReviewStore(Path(tmp) / "add1_hist.sqlite3")
+            try:
+                store.create_project(
+                    {
+                        "project_id": "p-hist",
+                        "room_id": "p-hist-r1",
+                        "title": "Historical Replay Clamp",
+                        "goal": "Keep archived review snapshots point-in-time during SSE replay",
+                        "remaining_items": ["Step 1", "Step 2"],
+                        "initial_turn": {
+                            "action": "review",
+                            "summary_primary": "Step 1",
+                            "summary_next": "Step 2",
+                        },
+                    }
+                )
+                store.add_turn(
+                    "p-hist-r1",
+                    {
+                        "actor": "reviewer",
+                        "expected_turn_seq": 1,
+                        "action": "done",
+                        "summary_primary": "Step 1 ok",
+                        "summary_next": "Step 2",
+                        "request_id": "r1-done",
+                    },
+                )
+                r2_res = store.start_project_review(
+                    "p-hist",
+                    {
+                        "room_id": "p-hist-r2",
+                        "expected_state_version": 2,
+                        "done_items": ["Step 1", "Step 2"],
+                        "remaining_items": [],
+                        "initial_turn": {
+                            "action": "review",
+                            "summary_primary": "Step 2",
+                            "summary_next": "Finish",
+                        },
+                    },
+                )
+                seq_r2_started = r2_res["project"]["event_seq"]
+
+                # Later operator message arrives during Review #2 (`message_id >= 1`).
+                msg = store.add_project_operator_message(
+                    "p-hist",
+                    {"text": "Message sent during Review 2", "request_id": "msg-in-r2"},
+                )
+                self.assertGreater(msg["message"]["id"], 0)
+
+                # Replay starting right before `seq_r2_started` with `include_turns=True`:
+                replayed_events = store.events_since(
+                    seq_r2_started - 1,
+                    include_turns=True,
+                    project_id="p-hist",
+                )
+                r2_start_ev = next(e for e in replayed_events if e["event_seq"] == seq_r2_started)
+                self.assertEqual(r2_start_ev["project"]["last_operator_msg_id"], 0)
+                arch_r1 = next(
+                    r for r in r2_start_ev["project"]["reviews"] if r["room_id"] == "p-hist-r1"
+                )
+                self.assertEqual(arch_r1["last_operator_msg_id"], 0)
+                self.assertEqual(arch_r1["operator_messages"], [])
+            finally:
+                store.close()
+
+    def test_cli_start_rejects_project_only_fields_without_goal_or_project(
+        self,
+    ) -> None:
+        """Turn 6 Additional #2: `start` with project-only fields and missing `goal`/`project` fails fast instead of creating a room."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            harness = SwappableServerHarness(tmp_path / "add2_start.sqlite3")
+            state_dir = tmp_path / "cli"
+            try:
+                with self.assertRaises(ValueError) as missing_goal:
+                    self._run_cli(
+                        harness,
+                        state_dir,
+                        ["start"],
+                        payload={
+                            "title": "Accidental Project",
+                            "project_id": "p-accidental",
+                            "remaining_items": ["Stage 1"],
+                        },
+                    )
+                self.assertIn("--goal", str(missing_goal.exception))
+
+                with self.assertRaises(ValueError) as missing_proj:
+                    self._run_cli(
+                        harness,
+                        state_dir,
+                        ["start"],
+                        payload={
+                            "title": "Accidental Review",
+                            "expected_state_version": 1,
+                            "done_items": ["Stage 1"],
+                            "remaining_items": [],
+                            "summary": "Done",
+                            "next": "Check",
+                        },
+                    )
+                self.assertIn("--project", str(missing_proj.exception))
+
+                self.assertEqual(harness.store.list_rooms(), [])
+                self.assertEqual(harness.store.list_projects(), [])
+            finally:
+                harness.close()
+
+    def test_cli_working_output_deduplicates_turn_details_while_status_preserves_full_history(
+        self,
+    ) -> None:
+        """Turn 6 Additional #3: working CLI commands emit `latest_turn.details` once, while `status` keeps full archive details."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            harness = SwappableServerHarness(tmp_path / "add3_compact.sqlite3")
+            state_dir = tmp_path / "cli"
+            c = harness.client()
+            try:
+                arch_marker = "ARCHIVED_R1_DETAIL_" + ("A" * 4980)
+                r2_t1_marker = "R2_TURN1_DETAIL_" + ("B" * 4980)
+                latest_marker = "R2_LATEST_DETAIL_" + ("C" * 4980)
+
+                c.create_project(
+                    title="Compact CLI Output Project",
+                    goal="Avoid 12x duplication of 5 KB details in working CLI responses",
+                    remaining_items=["Item 1", "Item 2"],
+                    project_id="p-comp",
+                    room_id="p-comp-r1",
+                    initial_turn={
+                        "action": "review",
+                        "summary_primary": "R1 T1",
+                        "summary_next": "Next",
+                        "details": arch_marker,
+                    },
+                )
+                c.send_turn(
+                    "p-comp-r1",
+                    "reviewer",
+                    1,
+                    "R1 approved",
+                    "Proceed",
+                    details=arch_marker,
+                    action="done",
+                )
+                c.start_project_review(
+                    "p-comp",
+                    room_id="p-comp-r2",
+                    expected_state_version=2,
+                    done_items=["Item 1", "Item 2"],
+                    remaining_items=[],
+                    summary_primary="R2 T1",
+                    summary_next="Check",
+                    details=r2_t1_marker,
+                )
+                c.send_turn(
+                    "p-comp-r2",
+                    "reviewer",
+                    1,
+                    "R2 return",
+                    "Fix",
+                    details="Reviewer note",
+                    action="return",
+                )
+                c.send_turn(
+                    "p-comp-r2",
+                    "author",
+                    2,
+                    "R2 T3 ready",
+                    "Final check",
+                    details=latest_marker,
+                    action="review",
+                )
+
+                proj_url = "http://127.0.0.1:8765/p/p-comp"
+                rc_j, docs_j = self._run_cli(
+                    harness,
+                    state_dir,
+                    ["join", proj_url, "--client", "Codex", "--role", "reviewer", "--no-claim"],
+                )
+                self.assertEqual(rc_j, 0)
+                raw_join_json = json.dumps(docs_j[0], ensure_ascii=False)
+                self.assertEqual(raw_join_json.count(latest_marker), 1)
+                self.assertEqual(raw_join_json.count(r2_t1_marker), 0)
+                self.assertEqual(raw_join_json.count(arch_marker), 0)
+                self.assertLess(len(raw_join_json), 15_000)
+                self.assertEqual(docs_j[0]["room"]["latest_turn"]["details"], latest_marker)
+                self.assertTrue(docs_j[0]["room"]["turns"][0]["has_details"])
+
+                # `status` on `/p/p-comp` preserves full uncompacted history for diagnostics!
+                rc_st, docs_st = self._run_cli(harness, state_dir, ["status", proj_url])
+                self.assertEqual(rc_st, 0)
+                raw_status_json = json.dumps(docs_st[0], ensure_ascii=False)
+                self.assertGreaterEqual(raw_status_json.count(arch_marker), 1)
+                self.assertGreaterEqual(raw_status_json.count(r2_t1_marker), 1)
+                self.assertGreaterEqual(raw_status_json.count(latest_marker), 1)
+            finally:
+                harness.close()
+
+    def test_dashboard_ui_pre_join_mention_retry_cross_route_409_isolation_and_deferred_only_completion(
+        self,
+    ) -> None:
+        """Turn 6 P1 #3, P2 #4, P2 #5: pre-join @Codex retry idempotency, cross-route 409 counter isolation, 409+503 neutral badge, deferred-only close."""
+        node_bin = shutil.which("node")
+        if node_bin is None:
+            self.skipTest("node is not installed")
+
+        script_start = DASHBOARD_HTML.index("<script>") + len("<script>")
+        script_end = DASHBOARD_HTML.rindex("</script>")
+        ui_js = DASHBOARD_HTML[script_start:script_end]
+
+        harness_js = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const uiCode = fs.readFileSync(process.argv[2], "utf8");
+
+class Element {
+  constructor(tag) {
+    this.tagName = tag.toUpperCase();
+    this.className = "";
+    this._text = "";
+    this.children = [];
+    this.dataset = {};
+    this.style = {};
+    this.listeners = {};
+    this.open = false;
+    this.value = "";
+    this.id = "";
+    this.disabled = false;
+    this.readOnly = false;
+    this.selectionStart = 0;
+    this.selectionEnd = 0;
+    const self = this;
+    this.classList = {
+      add(c) {
+        const parts = new Set(self.className.split(/\s+/).filter(Boolean));
+        parts.add(c);
+        self.className = Array.from(parts).join(" ");
+      },
+      remove(c) {
+        self.className = self.className.split(/\s+/).filter(x => x && x !== c).join(" ");
+      }
+    };
+  }
+  set textContent(v) { this._text = String(v ?? ""); this.children = []; }
+  get textContent() {
+    if (this.children.length === 0) return this._text;
+    return this._text + this.children.map(c => c.textContent).join(" ");
+  }
+  append(...nodes) { for (const n of nodes) this.children.push(n); }
+  appendChild(n) { this.children.push(n); return n; }
+  replaceChildren(...nodes) { this.children = [...nodes]; this._text = ""; }
+  addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); }
+  trigger(ev, payload) {
+    for (const fn of (this.listeners[ev] || [])) fn(Object.assign({ preventDefault() {} }, payload || {}));
+  }
+  click() { this.trigger("click"); }
+  focus() { documentObj.activeElement = this; }
+  setSelectionRange(s, e) { this.selectionStart = s; this.selectionEnd = e; }
+  select() {}
+}
+
+const byId = {
+  homeBtn: new Element("button"),
+  topCountTag: new Element("span"),
+  topRoomRoles: new Element("span"),
+  ssePill: new Element("span"),
+  sseText: new Element("span"),
+  appRoot: new Element("main"),
+};
+
+let activeES = null;
+class FakeEventSource {
+  constructor(url) { this.url = url; this.handlers = {}; activeES = this; }
+  addEventListener(type, fn) { (this.handlers[type] = this.handlers[type] || []).push(fn); }
+  emit(type, obj) { for (const fn of (this.handlers[type] || [])) fn({ data: JSON.stringify(obj) }); }
+  close() {}
+}
+
+const windowObj = {
+  location: { pathname: "/", origin: "http://example.test:8765" },
+  history: { pushState(_s, _t, url) { windowObj.location.pathname = url; } },
+  listeners: {},
+  addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); }
+};
+
+const documentObj = {
+  title: "",
+  body: new Element("body"),
+  activeElement: null,
+  createElement(tag) { return new Element(tag); },
+  getElementById(id) {
+    if (byId[id]) return byId[id];
+    const stack = [byId.appRoot];
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      if (cur && cur.id === id) return cur;
+      for (const ch of (cur && cur.children || [])) stack.push(ch);
+    }
+    return null;
+  },
+  querySelectorAll() { return []; },
+  execCommand() {}
+};
+documentObj.body.removeChild = function() {};
+
+function makeProj(id, overrides) {
+  return Object.assign({
+    project_id: id,
+    title: "Project " + id,
+    goal: "Goal " + id,
+    current_stage: "Stage 1",
+    developer_client: "Antigravity",
+    reviewer_client: "",
+    status: "active",
+    phase: "developing",
+    completed_by: null,
+    approved_by_reviewer: false,
+    completion_summary: "",
+    done_items: [],
+    remaining_items: ["Stage 1"],
+    deferred_items: [],
+    review_count: 0,
+    active_room_id: null,
+    state_version: 1,
+    event_seq: 10,
+    last_operator_msg_id: 0,
+    latest_operator_message: null,
+    cli_author_connected: false,
+    cli_reviewer_connected: false,
+    created_at: 100,
+    updated_at: 100,
+    completed_at: null,
+    active_room: null,
+    latest_room: null,
+    reviews: [],
+    operator_messages: []
+  }, overrides || {});
+}
+
+function makeRoom(id, overrides) {
+  return Object.assign({
+    room_id: id,
+    project_id: null,
+    title: "Room " + id,
+    subtask: "Subtask " + id,
+    developer_client: "Antigravity",
+    reviewer_client: "",
+    ball: "reviewer",
+    work_state: "handed_off",
+    turn_count: 1,
+    event_seq: 10,
+    updated_at: 100,
+    ball_updated_at: 100,
+    latest_turn: {
+      seq: 1, actor: "developer", client_name: "Antigravity", action: "review",
+      ball_after: "reviewer", summary_primary: "Turn 1 in " + id, summary_next: "Next", created_at: 100
+    },
+    turns: [{
+      seq: 1, actor: "developer", client_name: "Antigravity", action: "review",
+      ball_after: "reviewer", summary_primary: "Turn 1 in " + id, summary_next: "Next", details: "FULL_DETAIL_" + id, created_at: 100
+    }],
+    operator_messages: []
+  }, overrides || {});
+}
+
+const pPrejoin = makeProj("p-prejoin");
+const rPrejoin = makeRoom("r-prejoin");
+const pA = makeProj("p-a", { reviewer_client: "Codex" });
+const pB = makeProj("p-b", {
+  reviewer_client: "Codex",
+  event_seq: 30,
+  reviews: [makeRoom("p-b-r1", { project_id: "p-b", review_number: 1, reviewer_client: "Codex" })],
+  active_room_id: "p-b-r1",
+  active_room: makeRoom("p-b-r1", { project_id: "p-b", review_number: 1, reviewer_client: "Codex" }),
+  phase: "in_review",
+  review_count: 1
+});
+const rA = makeRoom("r-a", { reviewer_client: "Codex" });
+const rB = makeRoom("r-b", { reviewer_client: "Codex", event_seq: 35 });
+const pDefOnly = makeProj("p-def-only", {
+  title: "Deferred Only Project",
+  status: "completed",
+  phase: "completed",
+  completed_by: "developer",
+  approved_by_reviewer: false,
+  completion_summary: "Все задачи перенесены на следующий квартал",
+  done_items: [],
+  remaining_items: [],
+  deferred_items: [{ item: "Миграция аналитики", reason: "Отложено до Q3" }],
+  review_count: 0,
+  reviews: []
+});
+
+// Server-side idempotency simulation: key = scope + ":" + request_id -> { target_role, text, id }
+const serverStoredMsgs = new Map();
+let nextMsgId = 1;
+const postCalls = [];
+let dropFirstResponseForScope = new Set(["p:p-prejoin", "r:r-prejoin"]);
+
+// Deferred promises for P2 #4 cross-route race testing:
+let resolvePostPA = null;
+let resolveGetPB = null;
+let resolvePostRA = null;
+let resolveGetRB = null;
+let pAGetMode = "ok";
+
+let fetchHandler = async (url, opts) => {
+  if (url === "/api/auth") {
+    return { ok: true, status: 200, async json() { return { require_read_auth: false, authenticated: true }; } };
+  }
+  if (url === "/api/projects/p-prejoin") {
+    return { ok: true, status: 200, async json() { return { project: pPrejoin }; } };
+  }
+  if (url === "/api/rooms/r-prejoin") {
+    return { ok: true, status: 200, async json() { return { room: rPrejoin }; } };
+  }
+  if (url === "/api/projects/p-def-only") {
+    return { ok: true, status: 200, async json() { return { project: pDefOnly }; } };
+  }
+  if (url === "/api/projects/p-a") {
+    if (pAGetMode === "503") {
+      return { ok: false, status: 503, async json() { return { error: "temporarily unavailable" }; } };
+    }
+    return { ok: true, status: 200, async json() { return { project: pA }; } };
+  }
+  if (url === "/api/projects/p-b") {
+    if (resolveGetPB === "hold") {
+      await new Promise((res) => { resolveGetPB = res; });
+    }
+    return { ok: true, status: 200, async json() { return { project: pB }; } };
+  }
+  if (url === "/api/rooms/r-a") {
+    return { ok: true, status: 200, async json() { return { room: rA }; } };
+  }
+  if (url === "/api/rooms/r-b") {
+    if (resolveGetRB === "hold") {
+      await new Promise((res) => { resolveGetRB = res; });
+    }
+    return { ok: true, status: 200, async json() { return { room: rB }; } };
+  }
+  if (url === "/api/projects/p-a/messages") {
+    if (resolvePostPA === "hold") {
+      await new Promise((res) => { resolvePostPA = res; });
+    }
+    return {
+      ok: false,
+      status: 409,
+      async json() { return { code: "project_closed", error: "project is already completed" }; }
+    };
+  }
+  if (url === "/api/rooms/r-a/messages") {
+    if (resolvePostRA === "hold") {
+      await new Promise((res) => { resolvePostRA = res; });
+    }
+    return {
+      ok: false,
+      status: 409,
+      async json() { return { code: "room_closed", error: "room is closed" }; }
+    };
+  }
+  if (url === "/api/projects/p-prejoin/messages" || url === "/api/rooms/r-prejoin/messages") {
+    const isProj = url.includes("/projects/");
+    const scope = isProj ? "p:p-prejoin" : "r:r-prejoin";
+    const body = JSON.parse(opts.body);
+    postCalls.push({ scope, body });
+    const storeKey = scope + ":" + body.request_id;
+    let saved = serverStoredMsgs.get(storeKey);
+    let replayed = false;
+    if (saved) {
+      if (saved.target_role !== body.target_role || saved.text !== body.text) {
+        return {
+          ok: false,
+          status: 409,
+          async json() { return { code: "idempotency_key_mismatch", error: "payload mismatch" }; }
+        };
+      }
+      replayed = true;
+    } else {
+      saved = { id: nextMsgId++, target_role: body.target_role, text: body.text, kind: "operator", created_at: 110 };
+      serverStoredMsgs.set(storeKey, saved);
+    }
+    if (dropFirstResponseForScope.has(scope)) {
+      dropFirstResponseForScope.delete(scope);
+      throw new Error("network response lost after server commit");
+    }
+    if (isProj) {
+      const nextP = Object.assign({}, pPrejoin, {
+        event_seq: pPrejoin.event_seq + 1,
+        last_operator_msg_id: saved.id,
+        operator_messages: [saved]
+      });
+      return { ok: true, status: 200, async json() { return { message: saved, project: nextP, replayed }; } };
+    }
+    const nextR = Object.assign({}, rPrejoin, {
+      event_seq: rPrejoin.event_seq + 1,
+      last_operator_msg_id: saved.id,
+      operator_messages: [saved]
+    });
+    return { ok: true, status: 200, async json() { return { message: saved, room: nextR, replayed }; } };
+  }
+  throw new Error("unexpected fetch: " + url);
+};
+
+const sandbox = {
+  window: windowObj,
+  document: documentObj,
+  navigator: { clipboard: { async writeText() {} } },
+  EventSource: FakeEventSource,
+  fetch: (url, opts) => fetchHandler(url, opts),
+  setInterval: () => 1,
+  setTimeout: () => 1,
+  Date, Number, String, Boolean, Object, Array, Set, Map, Math, JSON, encodeURIComponent,
+};
+
+vm.createContext(sandbox);
+vm.runInContext(uiCode, sandbox);
+
+(async () => {
+  await new Promise(r => setTimeout(r, 10));
+  const pbSummary = Object.assign({}, pB, { reviews: undefined });
+  const rbSummary = Object.assign({}, rB, { turns: undefined });
+  activeES.emit("snapshot", {
+    event_seq: 20,
+    rooms: [rPrejoin, rA, rbSummary],
+    projects: [pPrejoin, pA, pbSummary, pDefOnly]
+  });
+
+  // --- P1 #3 (Project `/p/p-prejoin`): retry unchanged `@Codex` draft after `Codex` joins reuses reqId & target_role ---
+  windowObj.location.pathname = "/p/p-prejoin";
+  windowObj.listeners.popstate[0]();
+  await new Promise(r => setTimeout(r, 10));
+
+  let ta = documentObj.getElementById("operatorMsgInput");
+  ta.value = "@Codex проверь схему";
+  ta.trigger("input");
+  assert.strictEqual(documentObj.getElementById("composerTargetTag").textContent, "Адресат: обе модели");
+
+  ta.trigger("keydown", { metaKey: true, key: "Enter" });
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(postCalls.length, 1);
+  assert.strictEqual(postCalls[0].body.target_role, "both");
+  const projReq1 = postCalls[0].body.request_id;
+
+  // Reviewer `Codex` joins via SSE before user clicks retry!
+  pPrejoin.reviewer_client = "Codex";
+  pPrejoin.event_seq = 12;
+  activeES.emit("room_update", { event_seq: 12, project: pPrejoin });
+  await new Promise(r => setTimeout(r, 10));
+
+  // Unchanged pending draft keeps original targetRole ("both") and request_id -> replays without duplicate!
+  assert.strictEqual(documentObj.getElementById("composerTargetTag").textContent, "Адресат: обе модели");
+  ta = documentObj.getElementById("operatorMsgInput");
+  ta.trigger("keydown", { metaKey: true, key: "Enter" });
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(postCalls.length, 2);
+  assert.strictEqual(postCalls[1].body.request_id, projReq1);
+  assert.strictEqual(postCalls[1].body.target_role, "both");
+
+  // New text after Codex joined infers `reviewer` and mints a fresh request_id!
+  ta = documentObj.getElementById("operatorMsgInput");
+  ta.value = "@Codex второй вопрос";
+  ta.trigger("input");
+  assert.strictEqual(documentObj.getElementById("composerTargetTag").textContent, "Адресат: Ревьюер (Codex)");
+  ta.trigger("keydown", { metaKey: true, key: "Enter" });
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(postCalls.length, 3);
+  assert.notStrictEqual(postCalls[2].body.request_id, projReq1);
+  assert.strictEqual(postCalls[2].body.target_role, "reviewer");
+
+  // --- P1 #3 (Standalone room `/r/r-prejoin`): same pre-join retry guarantee ---
+  windowObj.location.pathname = "/r/r-prejoin";
+  windowObj.listeners.popstate[0]();
+  await new Promise(r => setTimeout(r, 10));
+
+  ta = documentObj.getElementById("operatorMsgInput");
+  ta.value = "@Codex проверь комнату";
+  ta.trigger("input");
+  ta.trigger("keydown", { metaKey: true, key: "Enter" });
+  await new Promise(r => setTimeout(r, 10));
+  const roomReq1 = postCalls[3].body.request_id;
+  assert.strictEqual(postCalls[3].body.target_role, "both");
+
+  rPrejoin.reviewer_client = "Codex";
+  rPrejoin.event_seq = 14;
+  activeES.emit("room_update", { event_seq: 14, room: rPrejoin });
+  await new Promise(r => setTimeout(r, 10));
+
+  ta = documentObj.getElementById("operatorMsgInput");
+  ta.trigger("keydown", { metaKey: true, key: "Enter" });
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(postCalls[4].body.request_id, roomReq1);
+  assert.strictEqual(postCalls[4].body.target_role, "both");
+  // Exactly 3 distinct messages stored on server across all 5 POSTs (2 project + 1 room):
+  assert.strictEqual(serverStoredMsgs.size, 3);
+
+  // --- P2 #4 Part A: Late `409 project_closed` on `/p/p-a` after navigating to `/p/p-b` never drops `GET /api/projects/p-b` ---
+  windowObj.location.pathname = "/p/p-a";
+  windowObj.listeners.popstate[0]();
+  await new Promise(r => setTimeout(r, 10));
+
+  resolvePostPA = "hold";
+  ta = documentObj.getElementById("operatorMsgInput");
+  ta.value = "Черновик в проект A";
+  ta.trigger("input");
+  ta.trigger("keydown", { metaKey: true, key: "Enter" });
+  await new Promise(r => setTimeout(r, 5));
+
+  // Navigate to `/p/p-b` while POST to `p-a` is still in flight; hold `GET /api/projects/p-b`.
+  resolveGetPB = "hold";
+  windowObj.location.pathname = "/p/p-b";
+  windowObj.listeners.popstate[0]();
+  await new Promise(r => setTimeout(r, 5));
+
+  // Let `POST /api/projects/p-a/messages` return 409 FIRST, then resolve `GET /api/projects/p-b`.
+  resolvePostPA();
+  await new Promise(r => setTimeout(r, 10));
+  resolveGetPB();
+  await new Promise(r => setTimeout(r, 15));
+
+  // Full details (`FULL_DETAIL_p-b-r1`) from `GET /api/projects/p-b` MUST be rendered (not dropped by counter bump!).
+  assert(byId.appRoot.textContent.includes("FULL_DETAIL_p-b-r1"), "GET /api/projects/p-b must not be dropped by p-a 409");
+
+  // Same cross-room check (`/r/r-a` -> `/r/r-b`):
+  windowObj.location.pathname = "/r/r-a";
+  windowObj.listeners.popstate[0]();
+  await new Promise(r => setTimeout(r, 10));
+  resolvePostRA = "hold";
+  ta = documentObj.getElementById("operatorMsgInput");
+  ta.value = "Черновик в комнату A";
+  ta.trigger("input");
+  ta.trigger("keydown", { metaKey: true, key: "Enter" });
+  await new Promise(r => setTimeout(r, 5));
+
+  resolveGetRB = "hold";
+  windowObj.location.pathname = "/r/r-b";
+  windowObj.listeners.popstate[0]();
+  await new Promise(r => setTimeout(r, 5));
+  resolvePostRA();
+  await new Promise(r => setTimeout(r, 10));
+  resolveGetRB();
+  await new Promise(r => setTimeout(r, 15));
+  assert(byId.appRoot.textContent.includes("FULL_DETAIL_r-b"), "GET /api/rooms/r-b must not be dropped by r-a 409");
+
+  // --- P2 #4 Part B: `409 project_closed` + `503` on reload shows neutral "Проект завершён" (NOT false author-close!) ---
+  pAGetMode = "503";
+  windowObj.location.pathname = "/p/p-a";
+  windowObj.listeners.popstate[0]();
+  await new Promise(r => setTimeout(r, 15));
+  const pAText = byId.appRoot.textContent;
+  assert(pAText.includes("Проект завершён"), "neutral closed banner must appear when completed_by is unknown");
+  assert(!pAText.includes("Проект закрыт автором"), "must NOT falsely accuse author when reload returned 503");
+  const roPA = documentObj.getElementById("operatorMsgInput");
+  assert(roPA && roPA.readOnly === true && roPA.value === "Черновик в проект A", "unsent draft preserved on p-a");
+
+  // --- P2 #5: Completed project before Review #1 with all tasks deferred shows consistent copy ---
+  windowObj.location.pathname = "/";
+  windowObj.listeners.popstate[0]();
+  await new Promise(r => setTimeout(r, 10));
+  documentObj.getElementById("filterAllBtn").click();
+  const overviewAllText = byId.appRoot.textContent;
+  assert(!overviewAllText.includes("Все пункты карты проекта выполнены"), "deferred-only project must not claim all items completed on overview");
+
+  windowObj.location.pathname = "/p/p-def-only";
+  windowObj.listeners.popstate[0]();
+  await new Promise(r => setTimeout(r, 10));
+  const defOnlyText = byId.appRoot.textContent;
+  assert(defOnlyText.includes("Проект завершён до открытия первого ревью."), "closed-before-review message shown");
+  assert(defOnlyText.includes("Миграция аналитики · Причина: Отложено до Q3"), "deferred item and reason shown");
+  assert(!defOnlyText.includes("Все запланированные пункты выполнены"), "must not claim all items completed");
+  assert(!defOnlyText.includes("автор ведёт разработку"), "must not say author is developing on completed project");
+  assert(!defOnlyText.includes("готова для передачи ревьюеру"), "must not invite sharing link on completed project");
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            ui_path = Path(tmp) / "ui.js"
+            harness_path = Path(tmp) / "harness_turn6.js"
+            ui_path.write_text(ui_js, encoding="utf-8")
+            harness_path.write_text(harness_js, encoding="utf-8")
+            proc = subprocess.run(
+                [node_bin, str(harness_path), str(ui_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"Node Turn 6 UI test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
             )
 
 

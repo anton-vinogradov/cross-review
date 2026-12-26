@@ -64,19 +64,20 @@ python3 -B "$HOME/.agents/skills/cross-review/scripts/update.py" --disable
 # Создать комнату (/r/<id>), новый проект (/p/<id>) или очередное ревью в проекте
 /путь/к/cross-review/bin/xreview start --payload-file /путь/к/start.json
 
-# Подключиться к комнате или проекту ревьюером и ждать ход через SSE push
-/путь/к/cross-review/bin/xreview join http://<адрес-сервера>:8765/p/<id> --client Codex --role reviewer --listen
+# Подключиться к комнате или проекту ревьюером в Codex Desktop (--no-claim оставляет подтверждение за progress)
+/путь/к/cross-review/bin/xreview join http://<адрес-сервера>:8765/p/<id> --client Codex --role reviewer --no-claim --listen
 
 # Подтвердить начало работы, обновить подзадачу или карту проекта «Сделано / Осталось»
 /путь/к/cross-review/bin/xreview progress --payload-file /путь/к/progress.json
 
-# Отправить переход мяча или завершить проект между ревью (action: complete_project)
+# Отправить переход мяча или завершить проект между ревью
+# (для complete_project укажите project, role, expected_state_version, seen_operator_msg_id, action: "complete_project" и summary)
 /путь/к/cross-review/bin/xreview send --payload-file /путь/к/send.json
 
-# Ждать переход мяча или следующее ревью проекта через push-поток SSE
-/путь/к/cross-review/bin/xreview listen --room http://<адрес-сервера>:8765/p/<id> --role reviewer
+# Ждать переход мяча или следующее ревью проекта через push-поток SSE (в Codex Desktop сохраняйте --no-claim)
+/путь/к/cross-review/bin/xreview listen --room http://<адрес-сервера>:8765/p/<id> --role reviewer --no-claim
 
-# Только чтение списка проектов и чатов либо конкретной ссылки
+# Только чтение списка проектов и чатов либо полной истории конкретной ссылки
 /путь/к/cross-review/bin/xreview status
 /путь/к/cross-review/bin/xreview status http://<адрес-сервера>:8765/p/<id>
 ```

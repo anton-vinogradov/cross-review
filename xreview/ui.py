@@ -1338,11 +1338,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     let activeRoomDetail = null;
     let activeRoomMissing = false;
     let historyLoadError = "";
-    let detailReqCounter = 0;
+    const roomReqCounterById = new Map();
     let activeProjectDetail = null;
     let activeProjectMissing = false;
     let projectLoadError = "";
-    let projectReqCounter = 0;
+    const projectReqCounterById = new Map();
     let needsLogin = false;
     let eventSource = null;
     let overviewFilter = "active";
@@ -1605,8 +1605,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
 
     function applyRouteChange(roomId, projectId) {
-      detailReqCounter += 1;
-      projectReqCounter += 1;
       activeRoomMissing = false;
       historyLoadError = "";
       activeProjectMissing = false;
@@ -1782,13 +1780,24 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             hint: ""
           };
         }
+        const lt = room && room.latest_turn;
+        if (lt && lt.action === "done" && lt.actor === "developer") {
+          return {
+            tone: "tone-op",
+            hollowDot: false,
+            since: room.ball_updated_at || room.updated_at,
+            badge: "Закрыто автором без подтверждения ревьюера",
+            bannerTitle: "Закрыто автором без подтверждения ревьюера",
+            hint: "Автор закрыл комнату самостоятельно без итогового подтверждения ревьюера."
+          };
+        }
         return {
-          tone: "tone-op",
+          tone: "tone-wait",
           hollowDot: false,
           since: room.ball_updated_at || room.updated_at,
-          badge: "Закрыто автором без подтверждения ревьюера",
-          bannerTitle: "Закрыто автором без подтверждения ревьюера",
-          hint: "Автор закрыл комнату самостоятельно без итогового подтверждения ревьюера."
+          badge: "Комната закрыта",
+          bannerTitle: "Комната закрыта",
+          hint: ""
         };
       }
       if (ws === "in_progress") {
@@ -1903,7 +1912,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const rev = proj.reviewer_client || "";
       const revCount = Number(proj.review_count || 0);
       if (proj.status === "completed" || proj.phase === "completed") {
-        if (proj.approved_by_reviewer) {
+        if (proj.completed_by === "reviewer" || proj.approved_by_reviewer === true) {
           return {
             tone: "tone-done",
             hollowDot: false,
@@ -1913,13 +1922,23 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             hint: proj.completion_summary || ""
           };
         }
+        if (proj.completed_by === "developer") {
+          return {
+            tone: "tone-op",
+            hollowDot: false,
+            since: proj.completed_at || proj.updated_at,
+            badge: "Проект закрыт автором без финального одобрения ревьюера",
+            bannerTitle: "Проект закрыт автором без финального одобрения ревьюера",
+            hint: proj.completion_summary || "Автор закрыл проект между ревью без финального подтверждения ревьюера."
+          };
+        }
         return {
-          tone: "tone-op",
+          tone: "tone-wait",
           hollowDot: false,
           since: proj.completed_at || proj.updated_at,
-          badge: "Проект закрыт автором без финального одобрения ревьюера",
-          bannerTitle: "Проект закрыт автором без финального одобрения ревьюера",
-          hint: proj.completion_summary || "Автор закрыл проект между ревью без финального подтверждения ревьюера."
+          badge: "Проект завершён",
+          bannerTitle: "Проект завершён",
+          hint: proj.completion_summary || ""
         };
       }
 
@@ -1943,7 +1962,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       if (!rev) {
         devHint = "Передай постоянную ссылку /p/" + proj.project_id + " во второй чат — она действует на все ревью проекта.";
       } else if (proj.cli_reviewer_connected) {
-        devHint = "Ревьюер " + rev + " слушает SSE проекта и автоматически подхватит следующее ревью.";
+        devHint = "Открыто SSE-соединение CLI (" + rev + "). После старта нового ревью сервер проверит подтверждение начала работы через progress.";
       } else {
         devHint = "Пауза на разработку без тайм-аута. Когда автор откроет следующее ревью, " + rev + " продолжит по этой же ссылке.";
       }
@@ -2080,10 +2099,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
       const prevPending = pendingMessageReqIds.get(draftKey);
       const projObj = mergeProjectForDetailView(projectId);
-      const targetRole = inferDraftTargetRole(projObj, trimmed);
-      const reqId = (prevPending && prevPending.text === trimmed && prevPending.targetRole === targetRole)
-        ? prevPending.reqId
-        : makeClientRequestId();
+      const isExactRetry = Boolean(prevPending && prevPending.text === trimmed);
+      const targetRole = isExactRetry ? prevPending.targetRole : inferDraftTargetRole(projObj, trimmed);
+      const reqId = isExactRetry ? prevPending.reqId : makeClientRequestId();
       pendingMessageReqIds.set(draftKey, { text: trimmed, targetRole: targetRole, reqId: reqId });
       sendingMessageRooms.add(draftKey);
       messageErrorByRoom.delete(draftKey);
@@ -2134,7 +2152,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
                 active_room: null
               });
             }
-            loadProjectDetail(projectId);
+            if (currentRouteProjectId() === projectId) {
+              loadProjectDetail(projectId);
+            }
           }
           messageErrorByRoom.set(
             draftKey,
@@ -2289,10 +2309,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
       const prevPending = pendingMessageReqIds.get(roomId);
       const roomObj = mergeRoomForDetailView(roomId);
-      const targetRole = inferDraftTargetRole(roomObj, trimmed);
-      const reqId = (prevPending && prevPending.text === trimmed && prevPending.targetRole === targetRole)
-        ? prevPending.reqId
-        : makeClientRequestId();
+      const isExactRetry = Boolean(prevPending && prevPending.text === trimmed);
+      const targetRole = isExactRetry ? prevPending.targetRole : inferDraftTargetRole(roomObj, trimmed);
+      const reqId = isExactRetry ? prevPending.reqId : makeClientRequestId();
       pendingMessageReqIds.set(roomId, { text: trimmed, targetRole: targetRole, reqId: reqId });
       sendingMessageRooms.add(roomId);
       messageErrorByRoom.delete(roomId);
@@ -2333,7 +2352,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             if (activeRoomDetail && activeRoomDetail.room_id === roomId) {
               activeRoomDetail = Object.assign({}, activeRoomDetail, { ball: "done", work_state: "done" });
             }
-            loadRoomDetail(roomId);
+            if (currentRouteRoomId() === roomId) {
+              loadRoomDetail(roomId);
+            }
           }
           messageErrorByRoom.set(
             roomId,
@@ -2666,20 +2687,37 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const doneItems = proj.done_items || [];
       const remItems = proj.remaining_items || [];
       const defItems = proj.deferred_items || [];
-      const doneText = doneItems.length > 0
-        ? doneItems.slice(-2).map((x) => "✓ " + x).join(" · ")
-        : "Пока нет закрытых пунктов карты — первый этап в работе.";
+      const isCompleted = proj.status === "completed" || proj.phase === "completed";
+      let doneText = "";
+      if (doneItems.length > 0) {
+        doneText = doneItems.slice(-2).map((x) => "✓ " + x).join(" · ");
+      } else if (isCompleted) {
+        doneText = defItems.length > 0
+          ? ("Выполненных пунктов нет · отложено с причиной: " + defItems.length)
+          : "Выполненных пунктов нет.";
+      } else {
+        doneText = "Пока нет закрытых пунктов карты — первый этап в работе.";
+      }
+
       let remText = "";
       if (remItems.length > 0) {
         remText = remItems.slice(0, 2).map((x) => "○ " + x).join(" · ");
         if (remItems.length > 2) remText += " (и ещё " + (remItems.length - 2) + ")";
-      } else if (defItems.length > 0) {
-        remText = "Обязательные пункты выполнены · отложено с причиной: " + defItems.length;
-      } else {
+      } else if (doneItems.length > 0 && defItems.length > 0) {
+        remText = "Оставшихся задач нет · отложено с причиной: " + defItems.length;
+      } else if (doneItems.length > 0) {
         remText = "Все пункты карты проекта выполнены ✓";
+      } else if (defItems.length > 0) {
+        remText = "Оставшихся задач нет · перенесено в отложенные: " + defItems.length;
+      } else {
+        remText = "Оставшихся задач нет.";
       }
+      const activeTotal = doneItems.length + remItems.length;
+      const leftLabel = activeTotal > 0
+        ? ("Сделано по проекту (" + doneItems.length + " из " + activeTotal + ")")
+        : ("Сделано по проекту (" + doneItems.length + ")");
       return {
-        leftLabel: "Сделано по проекту (" + doneItems.length + " из " + (doneItems.length + remItems.length) + ")",
+        leftLabel: leftLabel,
         leftText: doneText,
         rightLabel: "Осталось сделать (" + remItems.length + ")",
         rightText: remText
@@ -3200,11 +3238,15 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
         function syncComposerTargetAndButton() {
           const currentlySending = sendingMessageRooms.has(room.room_id);
-          const tRole = inferDraftTargetRole(room, ta.value);
+          const pendingNow = pendingMessageReqIds.get(room.room_id);
+          const trimmedNow = ta.value.trim();
+          const tRole = (pendingNow && pendingNow.text === trimmedNow)
+            ? pendingNow.targetRole
+            : inferDraftTargetRole(room, ta.value);
           const labels = describeTargetFooter(tRole);
           targetTag.textContent = labels.tag;
           sendBtn.textContent = currentlySending ? "Отправка..." : labels.btn;
-          sendBtn.disabled = currentlySending || !ta.value.trim();
+          sendBtn.disabled = currentlySending || !trimmedNow;
         }
 
         let currentMatches = [];
@@ -3237,6 +3279,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           currentTokenRange = null;
           menu.replaceChildren();
           menu.classList.add("hidden");
+          const prevP = pendingMessageReqIds.get(room.room_id);
+          if (prevP && prevP.text !== ta.value.trim()) {
+            pendingMessageReqIds.delete(room.room_id);
+          }
           syncComposerTargetAndButton();
         }
 
@@ -3309,6 +3355,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         ta.addEventListener("input", () => {
           if (ta.disabled || sendingMessageRooms.has(room.room_id)) return;
           draftMessages.set(room.room_id, ta.value);
+          const prevP = pendingMessageReqIds.get(room.room_id);
+          if (prevP && prevP.text !== ta.value.trim()) {
+            pendingMessageReqIds.delete(room.room_id);
+          }
           mentionMenuIndex = 0;
           syncComposerTargetAndButton();
           refreshMentionMenu();
@@ -3618,6 +3668,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const doneItems = proj.done_items || [];
       const remItems = proj.remaining_items || [];
       const defItems = proj.deferred_items || [];
+      const isCompleted = proj.status === "completed" || proj.phase === "completed";
       const total = doneItems.length + remItems.length;
       const pct = total > 0 ? Math.round((doneItems.length / total) * 100) : (doneItems.length > 0 ? 100 : 0);
 
@@ -3643,7 +3694,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       h2.textContent = "Карта проекта · Сделано и осталось";
       const progTag = document.createElement("span");
       progTag.className = "stat-pill";
-      progTag.textContent = "Выполнено " + doneItems.length + " из " + total + " (" + pct + "%) · версия v" + (proj.state_version || 1);
+      const defSuffix = defItems.length > 0 ? (" · отложено: " + defItems.length) : "";
+      progTag.textContent = total > 0
+        ? ("Выполнено " + doneItems.length + " из " + total + " (" + pct + "%)" + defSuffix + " · версия v" + (proj.state_version || 1))
+        : ("Выполнено 0" + defSuffix + " · версия v" + (proj.state_version || 1));
       head.append(h2, progTag);
       card.appendChild(head);
 
@@ -3669,7 +3723,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       if (doneItems.length === 0) {
         const emptyD = document.createElement("div");
         emptyD.className = "section-sub";
-        emptyD.textContent = "Пока нет завершённых этапов — автор ведёт разработку первого пункта.";
+        emptyD.textContent = isCompleted
+          ? (defItems.length > 0 ? "Выполненных пунктов нет — задачи перенесены в отложенные." : "Выполненных пунктов нет.")
+          : "Пока нет завершённых этапов — автор ведёт разработку первого пункта.";
         doneList.appendChild(emptyD);
       } else {
         doneItems.forEach((itemTxt) => {
@@ -3697,7 +3753,15 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       if (remItems.length === 0) {
         const emptyR = document.createElement("div");
         emptyR.className = "section-sub";
-        emptyR.textContent = "Все запланированные пункты выполнены ✓";
+        if (doneItems.length > 0 && defItems.length === 0) {
+          emptyR.textContent = "Все запланированные пункты выполнены ✓";
+        } else if (doneItems.length > 0 && defItems.length > 0) {
+          emptyR.textContent = "Оставшихся задач нет (часть перенесена в отложенные)";
+        } else if (defItems.length > 0) {
+          emptyR.textContent = "Оставшихся задач нет — пункты перенесены в отложенные с причиной";
+        } else {
+          emptyR.textContent = "Оставшихся задач нет";
+        }
         remList.appendChild(emptyR);
       } else {
         const curStage = String(proj.current_stage || "").trim();
@@ -3807,7 +3871,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
 
       const draftKey = "p:" + proj.project_id;
-      const isCompleted = proj.status === "completed";
+      const isCompleted = proj.status === "completed" || proj.phase === "completed";
       const curDraft = draftMessages.get(draftKey) || "";
       const isSending = sendingMessageRooms.has(draftKey);
       const curErr = messageErrorByRoom.get(draftKey) || "";
@@ -3986,11 +4050,15 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
         function syncProjComposerTarget() {
           const currentlySending = sendingMessageRooms.has(draftKey);
-          const tRole = inferDraftTargetRole(proj, ta.value);
+          const pendingNow = pendingMessageReqIds.get(draftKey);
+          const trimmedNow = ta.value.trim();
+          const tRole = (pendingNow && pendingNow.text === trimmedNow)
+            ? pendingNow.targetRole
+            : inferDraftTargetRole(proj, ta.value);
           const labels = describeProjTargetFooter(tRole);
           targetTag.textContent = labels.tag;
           sendBtn.textContent = currentlySending ? "Отправка..." : labels.btn;
-          sendBtn.disabled = currentlySending || !ta.value.trim();
+          sendBtn.disabled = currentlySending || !trimmedNow;
         }
 
         let currentMatches = [];
@@ -4023,6 +4091,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           currentTokenRange = null;
           menu.replaceChildren();
           menu.classList.add("hidden");
+          const prevP = pendingMessageReqIds.get(draftKey);
+          if (prevP && prevP.text !== ta.value.trim()) {
+            pendingMessageReqIds.delete(draftKey);
+          }
           syncProjComposerTarget();
         }
 
@@ -4095,6 +4167,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         ta.addEventListener("input", () => {
           if (ta.disabled || sendingMessageRooms.has(draftKey)) return;
           draftMessages.set(draftKey, ta.value);
+          const prevP = pendingMessageReqIds.get(draftKey);
+          if (prevP && prevP.text !== ta.value.trim()) {
+            pendingMessageReqIds.delete(draftKey);
+          }
           mentionMenuIndex = 0;
           syncProjComposerTarget();
           refreshProjMentionMenu();
@@ -4297,7 +4373,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       if (!selRoom) {
         const waitCard = document.createElement("div");
         waitCard.className = "empty-card";
-        waitCard.textContent = "Ревью в проекте пока не открывались — автор ведёт разработку по карте проекта выше. Ссылка /p/" + proj.project_id + " уже готова для передачи ревьюеру.";
+        waitCard.textContent = isCompleted
+          ? ("Проект завершён до открытия первого ревью." + (proj.completion_summary ? (" Итог: " + proj.completion_summary) : ""))
+          : ("Ревью в проекте пока не открывались — автор ведёт разработку по карте проекта выше. Ссылка /p/" + proj.project_id + " уже готова для передачи ревьюеру.");
         feedArea.appendChild(waitCard);
         if (!showSideCol) workspace.append(headerArea, feedArea);
         else workspace.append(headerArea, sideCol, feedArea);
@@ -4527,10 +4605,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
 
     async function loadRoomDetail(roomId) {
-      const reqId = ++detailReqCounter;
+      const reqId = (roomReqCounterById.get(roomId) || 0) + 1;
+      roomReqCounterById.set(roomId, reqId);
       try {
         const resp = await fetch("/api/rooms/" + encodeURIComponent(roomId));
-        if (currentRouteRoomId() !== roomId || reqId !== detailReqCounter) {
+        if (currentRouteRoomId() !== roomId || reqId !== roomReqCounterById.get(roomId)) {
           return;
         }
         if (resp.status === 401) {
@@ -4553,7 +4632,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           return;
         }
         const data = await resp.json();
-        if (currentRouteRoomId() !== roomId || reqId !== detailReqCounter) {
+        if (currentRouteRoomId() !== roomId || reqId !== roomReqCounterById.get(roomId)) {
           return;
         }
         if (data && data.room) {
@@ -4573,7 +4652,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           render();
         }
       } catch (e) {
-        if (currentRouteRoomId() !== roomId || reqId !== detailReqCounter) {
+        if (currentRouteRoomId() !== roomId || reqId !== roomReqCounterById.get(roomId)) {
           return;
         }
         historyLoadError = "ошибка сети";
@@ -4582,10 +4661,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
 
     async function loadProjectDetail(projectId) {
-      const reqId = ++projectReqCounter;
+      const reqId = (projectReqCounterById.get(projectId) || 0) + 1;
+      projectReqCounterById.set(projectId, reqId);
       try {
         const resp = await fetch("/api/projects/" + encodeURIComponent(projectId));
-        if (currentRouteProjectId() !== projectId || reqId !== projectReqCounter) {
+        if (currentRouteProjectId() !== projectId || reqId !== projectReqCounterById.get(projectId)) {
           return;
         }
         if (resp.status === 401) {
@@ -4608,7 +4688,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           return;
         }
         const data = await resp.json();
-        if (currentRouteProjectId() !== projectId || reqId !== projectReqCounter) {
+        if (currentRouteProjectId() !== projectId || reqId !== projectReqCounterById.get(projectId)) {
           return;
         }
         if (data && data.project) {
@@ -4628,7 +4708,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           render();
         }
       } catch (e) {
-        if (currentRouteProjectId() !== projectId || reqId !== projectReqCounter) {
+        if (currentRouteProjectId() !== projectId || reqId !== projectReqCounterById.get(projectId)) {
           return;
         }
         projectLoadError = "ошибка сети";
@@ -4690,7 +4770,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             const pid = currentRouteProjectId();
             const rid = currentRouteRoomId();
             if (pid && payload.project && pid === payload.project.project_id) {
-              loadProjectDetail(pid);
+              if (!(payload.event_type === "cli_presence" && activeProjectDetail && activeProjectDetail.project_id === pid)) {
+                loadProjectDetail(pid);
+              }
             } else if (rid && payload.room && rid === payload.room.room_id) {
               loadRoomDetail(rid);
             }

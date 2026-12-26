@@ -748,27 +748,69 @@ def _pick_target_and_default_kind(
     return None, "room"
 
 
+def _compact_room_summary(room: Any) -> dict[str, Any] | None:
+    if not isinstance(room, dict):
+        return None
+    out = {k: v for k, v in room.items() if k not in ("turns", "operator_messages")}
+    lt = out.get("latest_turn")
+    if isinstance(lt, dict) and "details" in lt:
+        lt_slim = {k: v for k, v in lt.items() if k != "details"}
+        lt_slim["has_details"] = bool(lt.get("details"))
+        out["latest_turn"] = lt_slim
+    return out
+
+
+def _compact_primary_room(room: dict[str, Any]) -> dict[str, Any]:
+    out = dict(room)
+    turns = out.get("turns")
+    if isinstance(turns, list):
+        slim_turns: list[dict[str, Any]] = []
+        for t in turns:
+            if isinstance(t, dict) and "details" in t:
+                t_slim = {k: v for k, v in t.items() if k != "details"}
+                t_slim["has_details"] = bool(t.get("details"))
+                slim_turns.append(t_slim)
+            else:
+                slim_turns.append(t)
+        out["turns"] = slim_turns
+    return out
+
+
+def _compact_project_view(project: dict[str, Any]) -> dict[str, Any]:
+    out = dict(project)
+    out["active_room"] = _compact_room_summary(project.get("active_room"))
+    out["latest_room"] = _compact_room_summary(project.get("latest_room"))
+    if isinstance(project.get("reviews"), list):
+        out["reviews"] = [
+            s for r in project["reviews"] if (s := _compact_room_summary(r)) is not None
+        ]
+    return out
+
+
 def _project_view_fields(
     server_url: str,
     project: dict[str, Any],
     explicit_room: dict[str, Any] | None = None,
+    *,
+    compact: bool = True,
 ) -> dict[str, Any]:
     project_id = str(project["project_id"])
+    proj_out = _compact_project_view(project) if compact else project
     fields: dict[str, Any] = {
         "project_id": project_id,
         "project_url": f"{server_url}/p/{project_id}",
         "state_version": project["state_version"],
         "phase": project["phase"],
-        "project": project,
-        "active_room": project.get("active_room"),
-        "latest_room": project.get("latest_room"),
+        "project": proj_out,
+        "active_room": proj_out.get("active_room"),
+        "latest_room": proj_out.get("latest_room"),
     }
-    eff_room = explicit_room if isinstance(explicit_room, dict) else project.get("active_room")
-    if isinstance(eff_room, dict):
-        rid = str(eff_room["room_id"])
+    raw_room = explicit_room if isinstance(explicit_room, dict) else project.get("active_room")
+    if isinstance(raw_room, dict):
+        rid = str(raw_room["room_id"])
         fields["room_id"] = rid
         fields["room_url"] = f"{server_url}/r/{rid}"
-        fields["room"] = eff_room
+        fields["room"] = _compact_primary_room(raw_room) if compact else raw_room
     return fields
 
 
@@ -856,7 +898,7 @@ def _print_opponent_timeout(
             f"bin/xreview listen --room {target_url} --role {role_flag}"
             f"{room_id_part}{no_claim_part} --after-timeout-id {exc.timeout_message_id}"
         ),
-        "room": exc.room,
+        "room": _compact_primary_room(exc.room),
     }
     proj = exc.project
     proj_id = (
@@ -870,9 +912,10 @@ def _print_opponent_timeout(
     elif is_project:
         payload["project_url"] = target_url
     if isinstance(proj, dict):
-        payload["project"] = proj
-        payload["active_room"] = proj.get("active_room")
-        payload["latest_room"] = proj.get("latest_room")
+        proj_c = _compact_project_view(proj)
+        payload["project"] = proj_c
+        payload["active_room"] = proj_c.get("active_room")
+        payload["latest_room"] = proj_c.get("latest_room")
     print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
     return 0
 
@@ -1290,6 +1333,32 @@ def cmd_start(args: argparse.Namespace) -> int:
             server_url, "developer", outcome, cfg_dir, session_id
         )
 
+    # Guard against project-only fields passed without `project` or `goal`.
+    has_explicit_final_rev = (
+        getattr(args, "final_review", None) is not None
+        or ("final_review" in payload and payload["final_review"] is not None)
+    )
+    has_project_only_fields = any(
+        val is not None
+        for val in (
+            project_id_opt,
+            current_stage,
+            review_title,
+            done_items,
+            remaining_items,
+            deferred_items,
+            expected_state_ver,
+        )
+    ) or has_explicit_final_rev
+    if has_project_only_fields:
+        if expected_state_ver is not None:
+            raise ValueError(
+                "--project (project) is required when --expected-state-version is provided to open a project review"
+            )
+        raise ValueError(
+            "--goal (goal) is required when starting a new project (or pass --project to open a review in an existing project)"
+        )
+
     # Branch 3: Standalone room (`create_room`).
     title = _pick_req_str(args.title, payload, ("title",), "--title")
     eff_client = client_name or "Antigravity"
@@ -1375,7 +1444,7 @@ def cmd_start(args: argparse.Namespace) -> int:
                 "work_state": room.get("work_state"),
                 "subtask": room.get("subtask", ""),
                 "request_id": req_id,
-                "room": room,
+                "room": _compact_primary_room(room),
             },
             ensure_ascii=False,
             indent=2,
@@ -1414,7 +1483,7 @@ def cmd_start(args: argparse.Namespace) -> int:
 
     print(
         json.dumps(
-            {"event": "ball_ready", "room_url": room_url, "room": ready_room},
+            {"event": "ball_ready", "room_url": room_url, "room": _compact_primary_room(ready_room)},
             ensure_ascii=False,
             indent=2,
         ),
@@ -1582,7 +1651,7 @@ def cmd_join(args: argparse.Namespace) -> int:
                     "ball": room["ball"],
                     "work_state": room.get("work_state"),
                     "subtask": room.get("subtask", ""),
-                    "room": room,
+                    "room": _compact_primary_room(room),
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -1628,7 +1697,12 @@ def cmd_join(args: argparse.Namespace) -> int:
 
     print(
         json.dumps(
-            {"event": "ball_ready", "role": role, "room_url": room_url, "room": ready_room},
+            {
+                "event": "ball_ready",
+                "role": role,
+                "room_url": room_url,
+                "room": _compact_primary_room(ready_room),
+            },
             ensure_ascii=False,
             indent=2,
         ),
@@ -1713,10 +1787,15 @@ def cmd_progress(args: argparse.Namespace) -> int:
                 raise ValueError(
                     "--expected-seq is required when updating turn progress for a project review room"
                 )
-        elif expected_state_ver is None:
-            raise ValueError(
-                "--expected-state-version (or --room-id with --expected-seq) is required for project progress"
-            )
+        else:
+            if expected_seq is not None:
+                raise ValueError(
+                    "--room-id (room_id) is required alongside --expected-seq when updating turn progress on a project"
+                )
+            if expected_state_ver is None:
+                raise ValueError(
+                    "--expected-state-version (or --room-id with --expected-seq) is required for project progress"
+                )
 
         res_p = client.update_project_progress(
             project_id=project_id,
@@ -1806,7 +1885,7 @@ def cmd_progress(args: argparse.Namespace) -> int:
         "work_state": room["work_state"],
         "subtask": room["subtask"],
         "changed": bool(res.get("changed", False)),
-        "room": room,
+        "room": _compact_primary_room(room),
     }
     if isinstance(res.get("project"), dict):
         proj_r = res["project"]
@@ -2279,7 +2358,11 @@ def cmd_send(args: argparse.Namespace) -> int:
         if ok:
             print(
                 json.dumps(
-                    {"event": "ball_ready", "room_url": room_url, "room": verified_room},
+                    {
+                        "event": "ball_ready",
+                        "room_url": room_url,
+                        "room": _compact_primary_room(verified_room),
+                    },
                     ensure_ascii=False,
                     indent=2,
                 ),
@@ -2310,7 +2393,7 @@ def cmd_send(args: argparse.Namespace) -> int:
 
     print(
         json.dumps(
-            {"event": "ball_ready", "room_url": room_url, "room": ready_room},
+            {"event": "ball_ready", "room_url": room_url, "room": _compact_primary_room(ready_room)},
             ensure_ascii=False,
             indent=2,
         ),
@@ -2412,7 +2495,7 @@ def cmd_listen(args: argparse.Namespace) -> int:
     out_ready: dict[str, Any] = {
         "event": "ball_ready",
         "room_url": room_url,
-        "room": ready_room,
+        "room": _compact_primary_room(ready_room),
     }
     if ready_room.get("project_id"):
         proj_l = client.get_project(str(ready_room["project_id"]))
@@ -2453,7 +2536,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         client = ReviewClient(base_url=server_url, token=token)
         if target_kind == "project":
             proj = client.get_project(target_id)
-            out_sp = _project_view_fields(server_url, proj, proj.get("active_room"))
+            out_sp = _project_view_fields(server_url, proj, proj.get("active_room"), compact=False)
             print(json.dumps(out_sp, ensure_ascii=False, indent=2), flush=True)
             if role_raw is not None and session_id and isinstance(proj.get("active_room"), dict):
                 canonical_role = normalize_role(role_raw, "role")
@@ -2474,7 +2557,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         out_sr: dict[str, Any] = {"room_url": f"{server_url}/r/{room_id}", "room": room}
         if room.get("project_id"):
             proj_r = client.get_project(str(room["project_id"]))
-            out_sr.update(_project_view_fields(server_url, proj_r, room))
+            out_sr.update(_project_view_fields(server_url, proj_r, room, compact=False))
         print(json.dumps(out_sr, ensure_ascii=False, indent=2), flush=True)
         if role_raw is not None and session_id:
             canonical_role = normalize_role(role_raw, "role")

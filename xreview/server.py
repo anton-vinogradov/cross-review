@@ -42,6 +42,7 @@ class HttpResponse:
 class SseStreamResponse:
     headers: dict[str, str]
     chunks: Iterator[bytes]
+    close: Callable[[], None] = lambda: None
 
 
 def _json_response(
@@ -529,6 +530,8 @@ class ReviewHTTPApp:
         raw_role = _get_header(headers, "X-XReview-Role") or query.get("role", [""])[0]
         is_cli = raw_ck.strip().lower() == "cli"
         cli_role = raw_role.strip() if is_cli else ""
+        if is_cli and cli_role and abort_check and abort_check():
+            is_cli = False
         unregister_cli = (
             self.store.register_cli_listener(
                 project_id=project_id,
@@ -689,6 +692,7 @@ class ReviewHTTPApp:
                 "X-Accel-Buffering": "no",
             },
             chunks=_generate(),
+            close=unregister_cli,
         )
 
     def _parse_json_body(self, headers: Mapping[str, str], body: bytes) -> dict[str, Any]:
@@ -806,19 +810,20 @@ def make_handler_class(app: ReviewHTTPApp) -> type[BaseHTTPRequestHandler]:
                 )
 
             if isinstance(result, SseStreamResponse):
-                self.send_response(200)
-                self.send_header("Connection", "close")
-                for key, value in result.headers.items():
-                    self.send_header(key, value)
-                self.end_headers()
-                self.wfile.flush()
                 try:
+                    self.send_response(200)
+                    self.send_header("Connection", "close")
+                    for key, value in result.headers.items():
+                        self.send_header(key, value)
+                    self.end_headers()
+                    self.wfile.flush()
                     for chunk in result.chunks:
                         self.wfile.write(chunk)
                         self.wfile.flush()
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     pass
                 finally:
+                    result.close()
                     self.close_connection = True
                 return
 

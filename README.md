@@ -64,19 +64,20 @@ Invoke `bin/xreview` directly and pass `--payload-file` for `start`, `progress`,
 # Create a room (/r/<id>), a new project (/p/<id>), or the next review in a project
 /path/to/cross-review/bin/xreview start --payload-file /path/to/start.json
 
-# Join a room or project by URL as reviewer and wait via SSE push
-/path/to/cross-review/bin/xreview join http://<server-host>:8765/p/<id> --client Codex --role reviewer --listen
+# Join a room or project as reviewer in Codex Desktop (--no-claim leaves work claim to explicit progress)
+/path/to/cross-review/bin/xreview join http://<server-host>:8765/p/<id> --client Codex --role reviewer --no-claim --listen
 
 # Claim work, update the concrete subtask, or update the project Done / Remaining roadmap
 /path/to/cross-review/bin/xreview progress --payload-file /path/to/progress.json
 
-# Send a review turn or complete a project between reviews (action: complete_project)
+# Send a review turn or complete a project between reviews
+# (complete_project requires project, role, expected_state_version, seen_operator_msg_id, action: "complete_project", and summary)
 /path/to/cross-review/bin/xreview send --payload-file /path/to/send.json
 
-# Listen on the SSE push stream for your turn or the next project review
-/path/to/cross-review/bin/xreview listen --room http://<server-host>:8765/p/<id> --role reviewer
+# Listen on the SSE push stream for your turn or the next project review (keep --no-claim in Codex Desktop)
+/path/to/cross-review/bin/xreview listen --room http://<server-host>:8765/p/<id> --role reviewer --no-claim
 
-# Read-only status inspection of all projects and rooms or a single link
+# Read-only status inspection of all projects and rooms or full history of a single link
 /path/to/cross-review/bin/xreview status
 /path/to/cross-review/bin/xreview status http://<server-host>:8765/p/<id>
 ```
