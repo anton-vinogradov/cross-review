@@ -3726,11 +3726,20 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       return panel;
     }
 
-    function describeLinkedSessionChip(sess) {
+    function describeLinkedSessionChip(sess, proj) {
       const rNum = Number(sess.review_number || 1);
       const baseLabel = "Сессия № " + rNum + (sess.is_final_review ? " (финал)" : "");
       const turnsSuffix = " · " + Number(sess.turn_count || 0) + " пер.";
-      if (sess.ball === "done") {
+      const isLiveInProj = Boolean(
+        !proj
+        || (
+          proj.status !== "completed"
+          && proj.phase !== "completed"
+          && proj.active_room_id
+          && sess.room_id === proj.active_room_id
+        )
+      ) && sess.ball !== "done";
+      if (!isLiveInProj) {
         if (isReviewerApprovedDone(sess)) {
           return {
             cls: "is-done-approved",
@@ -3738,7 +3747,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           };
         }
         const lt = sess.latest_turn;
-        if (lt && lt.actor === "developer" && lt.action === "done") {
+        if (sess.ball === "done" && lt && lt.actor === "developer" && lt.action === "done") {
           return {
             cls: "is-done-author",
             text: baseLabel + " · Закрыто автором" + turnsSuffix
@@ -4136,7 +4145,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             const chipsRow = document.createElement("div");
             chipsRow.className = "linked-sessions-list";
             linkedSessions.forEach((sess) => {
-              const chipMeta = describeLinkedSessionChip(sess);
+              const chipMeta = describeLinkedSessionChip(sess, proj);
               const chipBtn = document.createElement("button");
               chipBtn.type = "button";
               chipBtn.id = "linkedSessionChip_" + proj.project_id + "_" + (sess.review_number || sess.room_id);
@@ -5173,6 +5182,45 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     function renderProject(root, projectId) {
       activeMentionRefreshFn = null;
       const proj = mergeProjectForDetailView(projectId);
+      const hasFullDetailLoaded = Boolean(proj && activeProjectDetail && activeProjectDetail.project_id === proj.project_id);
+      const isHistoryComplete = Boolean(hasFullDetailLoaded && !projectLoadError);
+      const reviews = proj ? (proj.reviews || []) : [];
+      const sortedAscReviews = reviews.slice().sort(
+        (a, b) => (Number(a.review_number || 0) - Number(b.review_number || 0))
+          || (Number(a.created_at || 0) - Number(b.created_at || 0))
+          || String(a.room_id || "").localeCompare(String(b.room_id || ""))
+      );
+      const reviewsByRoomId = new Map();
+      sortedAscReviews.forEach((r) => {
+        if (r && r.room_id) reviewsByRoomId.set(r.room_id, r);
+      });
+
+      // Merge all operator messages across project and sessions by id once so header and feed share one source of truth.
+      const allUnifiedOpsMap = new Map();
+      function collectUnifiedOp(m) {
+        if (!m || m.id === undefined || m.id === null) return;
+        const id = Number(m.id);
+        const prev = allUnifiedOpsMap.get(id);
+        allUnifiedOpsMap.set(id, prev ? Object.assign({}, prev, m) : m);
+      }
+      if (proj) {
+        (proj.operator_messages || []).forEach(collectUnifiedOp);
+        collectUnifiedOp(proj.latest_operator_message);
+        if (proj.active_room) {
+          (proj.active_room.operator_messages || []).forEach(collectUnifiedOp);
+          collectUnifiedOp(proj.active_room.latest_operator_message);
+        }
+        if (proj.latest_room) {
+          (proj.latest_room.operator_messages || []).forEach(collectUnifiedOp);
+          collectUnifiedOp(proj.latest_room.latest_operator_message);
+        }
+        sortedAscReviews.forEach((r) => {
+          (r.operator_messages || []).forEach(collectUnifiedOp);
+          collectUnifiedOp(r.latest_operator_message);
+        });
+      }
+      const allUnifiedOps = Array.from(allUnifiedOpsMap.values());
+      const humanOperatorMsgsCount = allUnifiedOps.filter((m) => m.kind !== "opponent_timeout").length;
 
       const backRow = document.createElement("div");
       backRow.className = "back-row";
@@ -5187,10 +5235,17 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       backLeft.appendChild(backBtn);
 
       if (proj) {
-        const opTotal = (proj.operator_messages || []).filter((m) => m.kind !== "opponent_timeout").length;
         const statsTag = document.createElement("span");
         statsTag.className = "stat-pill";
-        statsTag.textContent = "Ревью: " + proj.review_count + (opTotal > 0 ? (" · сообщений оператора: " + opTotal) : "");
+        if (isHistoryComplete) {
+          statsTag.textContent = "Ревью: " + proj.review_count
+            + (humanOperatorMsgsCount > 0 ? (" · сообщений оператора: " + humanOperatorMsgsCount) : "");
+        } else {
+          statsTag.textContent = "Ревью: " + proj.review_count
+            + (humanOperatorMsgsCount > 0
+              ? (" · сообщений оператора: ≥" + humanOperatorMsgsCount + " (неполная история)")
+              : " · неполная история");
+        }
         backLeft.appendChild(statsTag);
       }
 
@@ -5663,36 +5718,20 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         sideCol.appendChild(closedCard);
       }
 
-      const reviews = proj.reviews || [];
       const orderDir = projectFeedOrderByProject.get(proj.project_id) === "asc" ? "asc" : "desc";
-      const sortedAscReviews = reviews.slice().sort(
-        (a, b) => (Number(a.review_number || 0) - Number(b.review_number || 0))
-          || (Number(a.created_at || 0) - Number(b.created_at || 0))
-          || String(a.room_id || "").localeCompare(String(b.room_id || ""))
-      );
-      const reviewsByRoomId = new Map();
-      sortedAscReviews.forEach((r) => {
-        if (r && r.room_id) reviewsByRoomId.set(r.room_id, r);
-      });
-
-      // Merge all operator messages across project and sessions by id once so no message is ever duplicated.
-      const allUnifiedOpsMap = new Map();
-      function collectUnifiedOp(m) {
-        if (!m || m.id === undefined || m.id === null) return;
-        const id = Number(m.id);
-        const prev = allUnifiedOpsMap.get(id);
-        allUnifiedOpsMap.set(id, prev ? Object.assign({}, prev, m) : m);
+      function isLiveActiveProjectRoom(revRoom) {
+        return Boolean(
+          revRoom
+          && !isCompleted
+          && proj.active_room_id
+          && revRoom.room_id === proj.active_room_id
+          && revRoom.ball !== "done"
+        );
       }
-      (proj.operator_messages || []).forEach(collectUnifiedOp);
-      collectUnifiedOp(proj.latest_operator_message);
-      sortedAscReviews.forEach((r) => {
-        (r.operator_messages || []).forEach(collectUnifiedOp);
-        collectUnifiedOp(r.latest_operator_message);
-      });
 
       const inRoomOpsByRoomId = new Map();
       const boundaryOpsByAfterRev = new Map();
-      Array.from(allUnifiedOpsMap.values()).forEach((m) => {
+      allUnifiedOps.forEach((m) => {
         if (m.room_id && reviewsByRoomId.has(m.room_id)) {
           const arr = inRoomOpsByRoomId.get(m.room_id) || [];
           arr.push(m);
@@ -5706,17 +5745,21 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       });
 
       const lastRev = sortedAscReviews.length > 0 ? sortedAscReviews[sortedAscReviews.length - 1] : null;
-      const closedViaFinalReviewTurn = Boolean(
+      const hasConfirmedCompletion = Boolean(
         isCompleted
-        && proj.completed_by === "reviewer"
+        && (proj.completed_by || proj.approved_by_reviewer === true || proj.completed_at || proj.completion_summary)
+        && (!lastRev || lastRev.ball === "done")
+      );
+      const closedViaFinalReviewTurn = Boolean(
+        hasConfirmedCompletion
+        && (proj.completed_by === "reviewer" || proj.approved_by_reviewer === true)
         && lastRev
         && lastRev.is_final_review
         && isReviewerApprovedDone(lastRev)
       );
-      const hasStandaloneCompletionCard = Boolean(isCompleted && !closedViaFinalReviewTurn);
+      const hasStandaloneCompletionCard = Boolean(hasConfirmedCompletion && !closedViaFinalReviewTurn);
 
       let selectedRoomId = selectedProjectReviewByProject.get(proj.project_id) || null;
-      const hasFullDetailLoaded = Boolean(activeProjectDetail && activeProjectDetail.project_id === proj.project_id);
       if (selectedRoomId && !reviews.some((r) => r.room_id === selectedRoomId)) {
         if (hasFullDetailLoaded) {
           selectedProjectReviewByProject.delete(proj.project_id);
@@ -5729,7 +5772,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         0
       );
       const totalCommItemsCount = totalTurnsAcrossProject
-        + allUnifiedOpsMap.size
+        + humanOperatorMsgsCount
         + (hasStandaloneCompletionCard ? 1 : 0);
 
       if (reviews.length > 0) {
@@ -5740,7 +5783,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         allTabBtn.type = "button";
         allTabBtn.id = "reviewTab_all";
         allTabBtn.className = "review-tab-btn" + (selectedRoomId === null ? " active" : "");
-        allTabBtn.textContent = "Всё общение (" + totalCommItemsCount + ")";
+        allTabBtn.textContent = isHistoryComplete
+          ? ("Всё общение (" + totalCommItemsCount + ")")
+          : ("Всё общение (≥" + totalCommItemsCount + " · неполная история)");
         allTabBtn.addEventListener("click", () => {
           selectedProjectReviewByProject.delete(proj.project_id);
           if (window.history && typeof window.history.replaceState === "function") {
@@ -5752,7 +5797,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
         reviews.forEach((revItem) => {
           const rNum = Number(revItem.review_number || 1);
-          const isCurrentActive = revItem.room_id === proj.active_room_id && revItem.ball !== "done";
+          const isCurrentActive = isLiveActiveProjectRoom(revItem);
           const tabBtn = document.createElement("button");
           tabBtn.type = "button";
           tabBtn.id = "reviewTab_" + rNum;
@@ -5774,14 +5819,20 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         let raw = String(rawText || "").trim();
         if (!raw) return "";
         const projTitle = String(proj.title || "").trim();
-        if (projTitle && raw.toLowerCase().startsWith(projTitle.toLowerCase())) {
-          raw = raw.slice(projTitle.length).replace(/^\\s*[·:—–-]\\s*/, "").trim();
+        function stripProjTitlePrefix(s) {
+          if (!projTitle || !s.toLowerCase().startsWith(projTitle.toLowerCase())) return s;
+          const rest = s.slice(projTitle.length);
+          if (!rest) return "";
+          const sepMatch = rest.match(/^(?:\\s+-\\s+|\\s*[·:—–]\\s*)/u);
+          return sepMatch ? rest.slice(sepMatch[0].length).trim() : s;
         }
-        const leadMatch = raw.match(/^(?:ревью|сессия|review|session)\\s*(?:№|#)?\\s*(\\d+)(?:\\s*[·:—–-]\\s*|$)/iu);
+        raw = stripProjTitlePrefix(raw);
+        if (!raw) return "";
+        const leadMatch = raw.match(/^(?:ревью|сессия|review|session)\\s*(?:№|#)?\\s*(\\d+)(?:(?:\\s+-\\s+|\\s*[·:—–]\\s*)|$)/iu);
         if (leadMatch && Number(leadMatch[1]) === rNum) {
-          raw = raw.slice(leadMatch[0].length).trim();
+          raw = stripProjTitlePrefix(raw.slice(leadMatch[0].length).trim());
         }
-        const trailMatch = raw.match(/(?:^|\\s*[·:—–-]\\s*)(?:ревью|сессия|review|session)\\s*(?:№|#)?\\s*(\\d+)\\s*$/iu);
+        const trailMatch = raw.match(/(?:^|(?:\\s+-\\s+|\\s*[·:—–]\\s*))(?:ревью|сессия|review|session)\\s*(?:№|#)?\\s*(\\d+)\\s*$/iu);
         if (trailMatch && Number(trailMatch[1]) === rNum) {
           raw = raw.slice(0, raw.length - trailMatch[0].length).trim();
         }
@@ -5792,7 +5843,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
 
       function describeChapterStatusPill(revRoom) {
-        if (revRoom.ball === "done") {
+        if (!isLiveActiveProjectRoom(revRoom)) {
           if (isReviewerApprovedDone(revRoom)) {
             return {
               cls: "role-pill role-done",
@@ -5801,10 +5852,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           }
           const turns = revRoom.turns || [];
           const lt = revRoom.latest_turn || (turns.length > 0 ? turns[turns.length - 1] : null);
-          if (lt && lt.actor === "developer" && lt.action === "done") {
+          if (revRoom.ball === "done" && lt && lt.actor === "developer" && lt.action === "done") {
             return { cls: "role-pill role-op", text: "Закрыто автором" };
           }
-          return { cls: "role-pill role-user-msg", text: "Завершено" };
+          return {
+            cls: "role-pill role-user-msg",
+            text: (revRoom.is_final_review ? "Финал · " : "") + "Завершено"
+          };
         }
         const bInfo = describeBall(revRoom);
         let pillCls = "role-pill role-user-msg";
@@ -5991,8 +6045,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
         const timeline = document.createElement("div");
         timeline.className = "timeline";
+        const showLiveStrip = isLiveActiveProjectRoom(revRoom);
 
-        if (revRoom.ball !== "done" && orderDir === "desc") {
+        if (showLiveStrip && orderDir === "desc") {
           timeline.appendChild(makeLiveSessionTurnStrip(revRoom));
         }
 
@@ -6052,7 +6107,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           timeline.appendChild(card);
         });
 
-        if (revRoom.ball !== "done" && orderDir === "asc") {
+        if (showLiveStrip && orderDir === "asc") {
           timeline.appendChild(makeLiveSessionTurnStrip(revRoom));
         }
 
@@ -6133,7 +6188,15 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           const allTitle = document.createElement("h2");
           allTitle.className = "section-title";
           allTitle.style.fontSize = "15px";
-          allTitle.textContent = "Всё общение проекта · сессий: " + reviews.length;
+          const knownReviewsCount = reviews.length;
+          const expectedReviewsCount = Math.max(Number(proj.review_count || 0), knownReviewsCount);
+          if (isHistoryComplete) {
+            allTitle.textContent = "Всё общение проекта · сессий: " + knownReviewsCount;
+          } else if (knownReviewsCount < expectedReviewsCount) {
+            allTitle.textContent = "Всё общение проекта · показано сессий: " + knownReviewsCount + " из " + expectedReviewsCount + " (неполная история)";
+          } else {
+            allTitle.textContent = "Всё общение проекта · сессий: " + knownReviewsCount + " (неполная история)";
+          }
 
           const allRight = document.createElement("div");
           allRight.className = "section-head-right";
@@ -6216,8 +6279,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
             const revRoom = blk.room;
             const rNum = Number(revRoom.review_number || 1);
-            const isCurrentActive = revRoom.room_id === proj.active_room_id && revRoom.ball !== "done";
-            const isClosedChapter = !isCurrentActive && (revRoom.ball === "done" || isCompleted);
+            const isCurrentActive = isLiveActiveProjectRoom(revRoom);
+            const isClosedChapter = !isCurrentActive;
 
             const chapter = document.createElement("section");
             chapter.id = "projectChapter_" + revRoom.room_id;
@@ -6257,9 +6320,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
             const chMeta = document.createElement("div");
             chMeta.className = "comm-chapter-meta";
-            makeRoleBadgesNodes(revRoom).forEach((b) => chMeta.appendChild(b));
+            const badgeRoomCtx = isCurrentActive ? revRoom : Object.assign({}, revRoom, { ball: "done" });
+            makeRoleBadgesNodes(badgeRoomCtx).forEach((b) => chMeta.appendChild(b));
             const turnsCountTxt = document.createElement("span");
-            turnsCountTxt.textContent = "переходов: " + Number(revRoom.turn_count || (revRoom.turns || []).length || 0);
+            const shownTurnsCount = (revRoom.turns || []).length;
+            const expectedTurnsCount = Math.max(Number(revRoom.turn_count || 0), shownTurnsCount);
+            turnsCountTxt.textContent = (!isHistoryComplete && shownTurnsCount < expectedTurnsCount)
+              ? ("показано переходов: " + shownTurnsCount + " из " + expectedTurnsCount)
+              : ("переходов: " + expectedTurnsCount);
             chMeta.appendChild(turnsCountTxt);
             chLeft.appendChild(chMeta);
 
@@ -6319,9 +6387,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         return;
       }
 
-      const isArchiveTab = Boolean(proj.active_room_id && selRoom.room_id !== proj.active_room_id)
-        || (!proj.active_room_id && Number(selRoom.review_number || 0) < Number(proj.review_count || 0))
-        || selRoom.ball === "done";
+      const isLiveSelRoom = isLiveActiveProjectRoom(selRoom);
       if (Boolean(proj.active_room_id && selRoom.room_id !== proj.active_room_id)
         || (!proj.active_room_id && Number(selRoom.review_number || 0) < Number(proj.review_count || 0))) {
         const archNote = document.createElement("div");
@@ -6331,6 +6397,26 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
 
       const selRevNum = Number(selRoom.review_number || 1);
+      const latestReviewNum = Math.max(
+        Number(proj.review_count || 0),
+        lastRev ? Number(lastRev.review_number || 0) : 0,
+        selRevNum
+      );
+      const tailAfterRevOps = [];
+      if (!proj.active_room_id && latestReviewNum > 0) {
+        Array.from(boundaryOpsByAfterRev.keys())
+          .filter((k) => k >= latestReviewNum)
+          .sort((a, b) => a - b)
+          .forEach((k) => {
+            (boundaryOpsByAfterRev.get(k) || []).forEach((m) => tailAfterRevOps.push(m));
+          });
+      }
+      if (tailAfterRevOps.length > 0 && orderDir === "desc") {
+        const tailBlockDesc = makeBoundaryMessagesBlock(latestReviewNum, tailAfterRevOps);
+        tailBlockDesc.style.marginBottom = "14px";
+        feedArea.appendChild(tailBlockDesc);
+      }
+
       const singleTabOps = (inRoomOpsByRoomId.get(selRoom.room_id) || []).concat(
         boundaryOpsByAfterRev.get(selRevNum - 1) || []
       );
@@ -6385,8 +6471,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       feedArea.appendChild(secHead);
 
       feedArea.appendChild(
-        buildSessionTimelineNode(selRoom, turns, singleTabOps, isArchiveTab || isCompleted, syncProjToggleAllLabel)
+        buildSessionTimelineNode(selRoom, turns, singleTabOps, !isLiveSelRoom, syncProjToggleAllLabel)
       );
+      if (tailAfterRevOps.length > 0 && orderDir === "asc") {
+        const tailBlockAsc = makeBoundaryMessagesBlock(latestReviewNum, tailAfterRevOps);
+        tailBlockAsc.style.marginTop = "14px";
+        feedArea.appendChild(tailBlockAsc);
+      }
       if (!showSideCol) workspace.append(headerArea, feedArea);
       else workspace.append(headerArea, sideCol, feedArea);
       root.appendChild(workspace);
