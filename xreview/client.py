@@ -35,26 +35,36 @@ class NetworkTransportError(Exception):
 
 
 class ListenTimeoutError(Exception):
-    """Raised when `listen_for_ball` reaches `overall_timeout_sec` before an actionable ball arrives."""
+    """Raised when `listen_for_ball` or `listen_for_project` reaches `overall_timeout_sec`."""
 
-    def __init__(self, message: str, room: dict[str, Any] | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        room: dict[str, Any] | None = None,
+        project: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__(message)
         self.room = room
+        self.project = project
 
 
 class OpponentTimeoutError(Exception):
-    """Raised when the server reports that the opponent has been silent beyond `opponent_timeout_sec`."""
+    """Raised when the server reports that the opponent has been silent beyond timeout."""
 
     def __init__(
         self,
         message: str,
         room: dict[str, Any],
         timeout_message_id: int,
+        timeout_kind: str | None = None,
+        project: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(message)
         self.message = message
         self.room = room
         self.timeout_message_id = int(timeout_message_id)
+        self.timeout_kind = str(timeout_kind or room.get("timeout_kind") or "opponent_timeout")
+        self.project = project
 
 
 def _extract_opponent_timeout_for_role(
@@ -668,6 +678,12 @@ class ReviewClient:
         client_name: str | None = None,
         subtask: str | None = None,
         seen_operator_msg_id: int | None = None,
+        expected_state_version: int | None = None,
+        done_items: list[str] | None = None,
+        remaining_items: list[str] | None = None,
+        deferred_items: list[dict[str, str]] | None = None,
+        current_stage: str | None = None,
+        final_review: bool | None = None,
         request_id: str | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -686,6 +702,18 @@ class ReviewClient:
             payload["subtask"] = subtask
         if seen_operator_msg_id is not None:
             payload["seen_operator_msg_id"] = seen_operator_msg_id
+        if expected_state_version is not None:
+            payload["expected_state_version"] = expected_state_version
+        if done_items is not None:
+            payload["done_items"] = done_items
+        if remaining_items is not None:
+            payload["remaining_items"] = remaining_items
+        if deferred_items is not None:
+            payload["deferred_items"] = deferred_items
+        if current_stage is not None:
+            payload["current_stage"] = current_stage
+        if final_review is not None:
+            payload["final_review"] = final_review
         return self._request("POST", f"/api/rooms/{room_id}/turns", payload=payload)
 
     def send_operator_message(
@@ -705,16 +733,289 @@ class ReviewClient:
             payload["target_role"] = target_role
         return self._request("POST", f"/api/rooms/{room_id}/messages", payload=payload)
 
+    def list_projects(self, timeout: float = 30.0) -> list[dict[str, Any]]:
+        return self._request("GET", "/api/projects", timeout=timeout)["projects"]
+
+    def get_project(self, project_id: str, timeout: float = 30.0) -> dict[str, Any]:
+        return self._request("GET", f"/api/projects/{project_id}", timeout=timeout)["project"]
+
+    def create_project(
+        self,
+        title: str,
+        goal: str,
+        remaining_items: list[str],
+        done_items: list[str] | None = None,
+        deferred_items: list[dict[str, str]] | None = None,
+        current_stage: str | None = None,
+        subtask: str | None = None,
+        developer_client: str = "Antigravity",
+        reviewer_client: str = "",
+        project_id: str | None = None,
+        room_id: str | None = None,
+        review_title: str | None = None,
+        final_review: bool = False,
+        initial_turn: dict[str, Any] | None = None,
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "title": title,
+            "goal": goal,
+            "remaining_items": remaining_items,
+            "developer_client": developer_client,
+            "final_review": final_review,
+        }
+        if done_items is not None:
+            payload["done_items"] = done_items
+        if deferred_items is not None:
+            payload["deferred_items"] = deferred_items
+        if current_stage is not None:
+            payload["current_stage"] = current_stage
+        if subtask is not None:
+            payload["subtask"] = subtask
+        if reviewer_client:
+            payload["reviewer_client"] = reviewer_client
+        if project_id is not None:
+            payload["project_id"] = project_id
+        if room_id is not None:
+            payload["room_id"] = room_id
+        if review_title is not None:
+            payload["review_title"] = review_title
+        if initial_turn is not None:
+            payload["initial_turn"] = initial_turn
+        if request_id is not None:
+            payload["request_id"] = request_id
+        return self._request("POST", "/api/projects", payload=payload)["project"]
+
+    def join_project(
+        self,
+        project_id: str,
+        client_name: str,
+        role: str = "reviewer",
+        claim: bool = True,
+        subtask: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "client_name": client_name,
+            "role": role,
+            "claim": claim,
+        }
+        if subtask is not None:
+            payload["subtask"] = subtask
+        return self._request("POST", f"/api/projects/{project_id}/join", payload=payload)
+
+    def start_project_review(
+        self,
+        project_id: str,
+        expected_state_version: int,
+        done_items: list[str],
+        remaining_items: list[str],
+        summary_primary: str,
+        summary_next: str,
+        details: str = "",
+        action: str = "review",
+        deferred_items: list[dict[str, str]] | None = None,
+        current_stage: str | None = None,
+        subtask: str | None = None,
+        title: str | None = None,
+        final_review: bool = False,
+        client_name: str | None = None,
+        room_id: str | None = None,
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        req_id = request_id or f"rev-{uuid.uuid4().hex}"
+        payload: dict[str, Any] = {
+            "expected_state_version": expected_state_version,
+            "done_items": done_items,
+            "remaining_items": remaining_items,
+            "final_review": final_review,
+            "request_id": req_id,
+            "initial_turn": {
+                "action": action,
+                "summary_primary": summary_primary,
+                "summary_next": summary_next,
+                "details": details,
+                "request_id": req_id,
+            },
+        }
+        if deferred_items is not None:
+            payload["deferred_items"] = deferred_items
+        if current_stage is not None:
+            payload["current_stage"] = current_stage
+        if subtask is not None:
+            payload["subtask"] = subtask
+        if title is not None:
+            payload["title"] = title
+        if client_name is not None:
+            payload["developer_client"] = client_name
+        if room_id is not None:
+            payload["room_id"] = room_id
+        return self._request("POST", f"/api/projects/{project_id}/reviews", payload=payload)
+
+    def update_project_progress(
+        self,
+        project_id: str,
+        actor: str,
+        expected_state_version: int | None = None,
+        room_id: str | None = None,
+        expected_turn_seq: int | None = None,
+        subtask: str | None = None,
+        current_stage: str | None = None,
+        done_items: list[str] | None = None,
+        remaining_items: list[str] | None = None,
+        deferred_items: list[dict[str, str]] | None = None,
+        final_review: bool | None = None,
+        claim: bool = True,
+        client_name: str | None = None,
+        timeout: float = 30.0,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "actor": actor,
+            "claim": claim,
+        }
+        if expected_state_version is not None:
+            payload["expected_state_version"] = expected_state_version
+        if room_id is not None:
+            payload["room_id"] = room_id
+        if expected_turn_seq is not None:
+            payload["expected_turn_seq"] = expected_turn_seq
+        if subtask is not None:
+            payload["subtask"] = subtask
+        if current_stage is not None:
+            payload["current_stage"] = current_stage
+        if done_items is not None:
+            payload["done_items"] = done_items
+        if remaining_items is not None:
+            payload["remaining_items"] = remaining_items
+        if deferred_items is not None:
+            payload["deferred_items"] = deferred_items
+        if final_review is not None:
+            payload["final_review"] = final_review
+        if client_name is not None:
+            payload["client_name"] = client_name
+        return self._request(
+            "POST",
+            f"/api/projects/{project_id}/progress",
+            payload=payload,
+            timeout=timeout,
+        )
+
+    def send_project_turn(
+        self,
+        project_id: str,
+        room_id: str,
+        actor: str,
+        expected_turn_seq: int,
+        summary_primary: str,
+        summary_next: str,
+        details: str = "",
+        action: str | None = None,
+        client_name: str | None = None,
+        subtask: str | None = None,
+        seen_operator_msg_id: int | None = None,
+        expected_state_version: int | None = None,
+        done_items: list[str] | None = None,
+        remaining_items: list[str] | None = None,
+        deferred_items: list[dict[str, str]] | None = None,
+        current_stage: str | None = None,
+        final_review: bool | None = None,
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "room_id": room_id,
+            "actor": actor,
+            "expected_turn_seq": expected_turn_seq,
+            "summary_primary": summary_primary,
+            "summary_next": summary_next,
+            "details": details,
+            "request_id": request_id or f"turn-{uuid.uuid4().hex}",
+        }
+        if action is not None:
+            payload["action"] = action
+        if client_name is not None:
+            payload["client_name"] = client_name
+        if subtask is not None:
+            payload["subtask"] = subtask
+        if seen_operator_msg_id is not None:
+            payload["seen_operator_msg_id"] = seen_operator_msg_id
+        if expected_state_version is not None:
+            payload["expected_state_version"] = expected_state_version
+        if done_items is not None:
+            payload["done_items"] = done_items
+        if remaining_items is not None:
+            payload["remaining_items"] = remaining_items
+        if deferred_items is not None:
+            payload["deferred_items"] = deferred_items
+        if current_stage is not None:
+            payload["current_stage"] = current_stage
+        if final_review is not None:
+            payload["final_review"] = final_review
+        return self._request("POST", f"/api/projects/{project_id}/turns", payload=payload)
+
+    def complete_project(
+        self,
+        project_id: str,
+        actor: str,
+        expected_state_version: int,
+        summary_primary: str,
+        summary_next: str = "",
+        seen_operator_msg_id: int | None = None,
+        done_items: list[str] | None = None,
+        remaining_items: list[str] | None = None,
+        deferred_items: list[dict[str, str]] | None = None,
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "actor": actor,
+            "expected_state_version": expected_state_version,
+            "summary_primary": summary_primary,
+            "summary_next": summary_next,
+            "request_id": request_id or f"comp-{uuid.uuid4().hex}",
+        }
+        if seen_operator_msg_id is not None:
+            payload["seen_operator_msg_id"] = seen_operator_msg_id
+        if done_items is not None:
+            payload["done_items"] = done_items
+        if remaining_items is not None:
+            payload["remaining_items"] = remaining_items
+        if deferred_items is not None:
+            payload["deferred_items"] = deferred_items
+        return self._request("POST", f"/api/projects/{project_id}/complete", payload=payload)
+
+    def send_project_operator_message(
+        self,
+        project_id: str,
+        text: str,
+        author_name: str = "Оператор",
+        target_role: str | None = None,
+        request_id: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "text": text,
+            "author_name": author_name,
+            "request_id": request_id or f"op-{uuid.uuid4().hex}",
+        }
+        if target_role is not None:
+            payload["target_role"] = target_role
+        return self._request("POST", f"/api/projects/{project_id}/messages", payload=payload)
+
     @contextmanager
     def stream_events(
         self,
         room_id: str | None = None,
+        project_id: str | None = None,
         after_seq: int | None = None,
         max_events: int | None = None,
         read_timeout: float = 45.0,
         deadline: float | None = None,
+        role: str | None = None,
+        client_kind: str | None = None,
     ) -> Iterator[Iterator[SseEvent]]:
-        path = f"/api/rooms/{room_id}/events" if room_id else "/api/events"
+        if project_id:
+            path = f"/api/projects/{project_id}/events"
+        elif room_id:
+            path = f"/api/rooms/{room_id}/events"
+        else:
+            path = "/api/events"
         params: dict[str, Any] = {}
         if max_events is not None:
             params["max_events"] = max_events
@@ -726,6 +1027,10 @@ class ReviewClient:
             headers["Authorization"] = f"Bearer {self.token}"
         if after_seq is not None:
             headers["Last-Event-ID"] = str(after_seq)
+        if client_kind:
+            headers["X-XReview-Client-Kind"] = client_kind
+        if role:
+            headers["X-XReview-Role"] = role
 
         with self._sse_opener(path, headers, read_timeout, deadline) as raw_lines:
             yield parse_sse_frames(raw_lines)
@@ -893,6 +1198,8 @@ class ReviewClient:
                     after_seq=last_seq,
                     read_timeout=eff_read_timeout,
                     deadline=deadline,
+                    role=canonical_role,
+                    client_kind="cli",
                 ) as events:
                     for ev in events:
                         candidate_seq = ev.event_id
@@ -947,6 +1254,445 @@ class ReviewClient:
                         raise ListenTimeoutError(
                             f"timed out waiting for ball ({canonical_role})",
                             room=last_seen_room,
+                        )
+                    time.sleep(min(reconnect_delay_sec, remaining))
+                else:
+                    time.sleep(reconnect_delay_sec)
+
+    @staticmethod
+    def _find_project_room_view(project: dict[str, Any], room_id: str) -> dict[str, Any] | None:
+        active = project.get("active_room")
+        if isinstance(active, dict) and active.get("room_id") == room_id:
+            return active
+        latest = project.get("latest_room")
+        if isinstance(latest, dict) and latest.get("room_id") == room_id:
+            return latest
+        for item in project.get("reviews") or []:
+            if isinstance(item, dict) and item.get("room_id") == room_id:
+                return item
+        return None
+
+    @staticmethod
+    def _project_event_may_wake(
+        project: dict[str, Any],
+        canonical_role: str,
+        watched_room_id: str | None,
+        stop_on_opponent_timeout: bool,
+        ignore_timeout_msg_id: int,
+    ) -> bool:
+        if project.get("status") == "completed":
+            return True
+        if canonical_role == "reviewer":
+            active = project.get("active_room")
+            if not isinstance(active, dict):
+                return False
+            if active.get("ball") in ("reviewer", "operator_rev"):
+                return True
+            if stop_on_opponent_timeout and (
+                _extract_opponent_timeout_for_role(active, "reviewer", ignore_timeout_msg_id)
+                is not None
+            ):
+                return True
+            return False
+
+        # Author (`developer`):
+        if watched_room_id is None:
+            active = project.get("active_room")
+            if active is None:
+                return True
+            watched_room = active
+        else:
+            watched_room = ReviewClient._find_project_room_view(project, watched_room_id)
+            if watched_room is None:
+                return True
+        if watched_room.get("ball") in ("developer", "operator_dev", "done"):
+            return True
+        if stop_on_opponent_timeout and (
+            _extract_opponent_timeout_for_role(watched_room, "developer", ignore_timeout_msg_id)
+            is not None
+        ):
+            return True
+        return False
+
+    def verify_and_claim_ready_project(
+        self,
+        project_id: str,
+        canonical_role: str,
+        watched_room_id: str | None = None,
+        claim_on_ready: bool = True,
+        deadline: float | None = None,
+        last_seen_project: dict[str, Any] | None = None,
+        last_seen_room: dict[str, Any] | None = None,
+        stop_on_opponent_timeout: bool = True,
+        ignore_timeout_msg_id: int = 0,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any], str | None]:
+        """Authoritatively check role-specific wakeup conditions on `/p/<project_id>` and optionally claim."""
+        seen_proj = last_seen_project
+        seen_room = last_seen_room
+        eff_watched_rid = watched_room_id
+
+        for _ in range(4):
+            req_timeout = self._remaining_request_timeout(deadline, last_seen_room=seen_room)
+            try:
+                fresh_proj = self.get_project(project_id, timeout=req_timeout)
+            except NetworkTransportError as exc:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise ListenTimeoutError(
+                        "listen timeout elapsed", room=seen_room, project=seen_proj
+                    ) from exc
+                raise
+            seen_proj = fresh_proj
+            if deadline is not None and time.monotonic() >= deadline:
+                raise ListenTimeoutError(
+                    "listen timeout elapsed", room=seen_room, project=seen_proj
+                )
+
+            if canonical_role == "reviewer":
+                active = fresh_proj.get("active_room")
+                if isinstance(active, dict):
+                    seen_room = active
+                if fresh_proj.get("status") == "completed":
+                    return (
+                        {
+                            "event": "project_completed",
+                            "project": fresh_proj,
+                            "room": fresh_proj.get("latest_room"),
+                        },
+                        fresh_proj,
+                        None,
+                    )
+                if not isinstance(active, dict):
+                    return None, fresh_proj, None
+                if active.get("ball") in ("reviewer", "operator_rev"):
+                    if (
+                        claim_on_ready
+                        and active.get("ball") == "reviewer"
+                        and active.get("work_state") != "in_progress"
+                    ):
+                        claim_tmo = self._remaining_request_timeout(deadline, last_seen_room=active)
+                        try:
+                            claimed = self.update_project_progress(
+                                project_id=project_id,
+                                actor="reviewer",
+                                room_id=str(active["room_id"]),
+                                expected_turn_seq=int(active["turn_count"]),
+                                claim=True,
+                                timeout=claim_tmo,
+                            )
+                        except NetworkTransportError as exc:
+                            if deadline is not None and time.monotonic() >= deadline:
+                                raise ListenTimeoutError(
+                                    "listen timeout elapsed", room=active, project=fresh_proj
+                                ) from exc
+                            raise
+                        except RemoteAPIError as exc:
+                            if exc.status in (401, 403):
+                                return (
+                                    {"event": "ball_ready", "project": fresh_proj, "room": active},
+                                    fresh_proj,
+                                    None,
+                                )
+                            if exc.status == 409:
+                                continue
+                            raise
+                        c_proj = claimed["project"]
+                        c_room = claimed["room"]
+                        if deadline is not None and time.monotonic() >= deadline:
+                            raise ListenTimeoutError(
+                                "listen timeout elapsed", room=c_room, project=c_proj
+                            )
+                        return (
+                            {"event": "ball_ready", "project": c_proj, "room": c_room},
+                            c_proj,
+                            None,
+                        )
+                    return (
+                        {"event": "ball_ready", "project": fresh_proj, "room": active},
+                        fresh_proj,
+                        None,
+                    )
+                if stop_on_opponent_timeout:
+                    tmo = _extract_opponent_timeout_for_role(
+                        active, "reviewer", ignore_timeout_msg_id
+                    )
+                    if tmo is not None:
+                        raise OpponentTimeoutError(
+                            tmo[1],
+                            room=active,
+                            timeout_message_id=tmo[0],
+                            timeout_kind=str(active.get("timeout_kind") or "opponent_timeout"),
+                            project=fresh_proj,
+                        )
+                return None, fresh_proj, None
+
+            # Author (`developer`):
+            if eff_watched_rid is None:
+                if fresh_proj.get("status") == "completed":
+                    return (
+                        {
+                            "event": "project_completed",
+                            "project": fresh_proj,
+                            "room": fresh_proj.get("latest_room"),
+                        },
+                        fresh_proj,
+                        None,
+                    )
+                active = fresh_proj.get("active_room")
+                if not isinstance(active, dict):
+                    return (
+                        {
+                            "event": "ball_ready",
+                            "project": fresh_proj,
+                            "room": fresh_proj.get("latest_room"),
+                        },
+                        fresh_proj,
+                        None,
+                    )
+                eff_watched_rid = str(active["room_id"])
+
+            watched = self._find_project_room_view(fresh_proj, eff_watched_rid)
+            if watched is None:
+                r_timeout = self._remaining_request_timeout(deadline, last_seen_room=seen_room)
+                watched = self.get_room(eff_watched_rid, timeout=r_timeout)
+                if watched.get("project_id") != project_id:
+                    raise RemoteAPIError(
+                        409,
+                        "room_project_mismatch",
+                        f"room {eff_watched_rid!r} does not belong to project {project_id!r}",
+                    )
+            seen_room = watched
+
+            if watched.get("ball") in ("developer", "operator_dev", "done"):
+                if (
+                    claim_on_ready
+                    and watched.get("ball") == "developer"
+                    and watched.get("work_state") != "in_progress"
+                ):
+                    claim_tmo = self._remaining_request_timeout(deadline, last_seen_room=watched)
+                    try:
+                        claimed = self.update_project_progress(
+                            project_id=project_id,
+                            actor="developer",
+                            room_id=eff_watched_rid,
+                            expected_turn_seq=int(watched["turn_count"]),
+                            claim=True,
+                            timeout=claim_tmo,
+                        )
+                    except NetworkTransportError as exc:
+                        if deadline is not None and time.monotonic() >= deadline:
+                            raise ListenTimeoutError(
+                                "listen timeout elapsed", room=watched, project=fresh_proj
+                            ) from exc
+                        raise
+                    except RemoteAPIError as exc:
+                        if exc.status in (401, 403):
+                            return (
+                                {"event": "ball_ready", "project": fresh_proj, "room": watched},
+                                fresh_proj,
+                                eff_watched_rid,
+                            )
+                        if exc.status == 409:
+                            continue
+                        raise
+                    c_proj = claimed["project"]
+                    c_room = claimed["room"]
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise ListenTimeoutError(
+                            "listen timeout elapsed", room=c_room, project=c_proj
+                        )
+                    return (
+                        {"event": "ball_ready", "project": c_proj, "room": c_room},
+                        c_proj,
+                        eff_watched_rid,
+                    )
+                return (
+                    {"event": "ball_ready", "project": fresh_proj, "room": watched},
+                    fresh_proj,
+                    eff_watched_rid,
+                )
+
+            if fresh_proj.get("status") == "completed":
+                return (
+                    {
+                        "event": "project_completed",
+                        "project": fresh_proj,
+                        "room": watched,
+                    },
+                    fresh_proj,
+                    eff_watched_rid,
+                )
+
+            if stop_on_opponent_timeout:
+                tmo = _extract_opponent_timeout_for_role(
+                    watched, "developer", ignore_timeout_msg_id
+                )
+                if tmo is not None:
+                    raise OpponentTimeoutError(
+                        tmo[1],
+                        room=watched,
+                        timeout_message_id=tmo[0],
+                        timeout_kind=str(watched.get("timeout_kind") or "opponent_timeout"),
+                        project=fresh_proj,
+                    )
+            return None, fresh_proj, eff_watched_rid
+
+        assert seen_proj is not None
+        return None, seen_proj, eff_watched_rid
+
+    def listen_for_project(
+        self,
+        project_id: str,
+        role: str,
+        watched_room_id: str | None = None,
+        overall_timeout_sec: float | None = None,
+        read_timeout_sec: float = 45.0,
+        reconnect_delay_sec: float = 1.0,
+        claim_on_ready: bool = True,
+        after_seq: int | None = None,
+        stop_on_opponent_timeout: bool = True,
+        ignore_timeout_msg_id: int = 0,
+    ) -> dict[str, Any]:
+        """Listen on `/api/projects/<id>/events` with role-specific wakeup predicates across reviews."""
+        canonical_role = normalize_role(role, "role")
+        last_seq: int | None = after_seq
+        last_seen_proj: dict[str, Any] | None = None
+        last_seen_room: dict[str, Any] | None = None
+        bound_watched_rid: str | None = watched_room_id
+        need_fresh_probe = True
+
+        if overall_timeout_sec is not None and overall_timeout_sec <= 0:
+            outcome, snap_proj, _ = self.verify_and_claim_ready_project(
+                project_id,
+                canonical_role,
+                watched_room_id=bound_watched_rid,
+                claim_on_ready=claim_on_ready,
+                deadline=None,
+                stop_on_opponent_timeout=stop_on_opponent_timeout,
+                ignore_timeout_msg_id=ignore_timeout_msg_id,
+            )
+            if outcome is not None:
+                return outcome
+            raise ListenTimeoutError(
+                f"project {project_id!r} phase={snap_proj.get('phase')!r} is not actionable for {canonical_role}",
+                room=snap_proj.get("active_room"),
+                project=snap_proj,
+            )
+
+        deadline = (
+            (time.monotonic() + overall_timeout_sec)
+            if overall_timeout_sec is not None
+            else None
+        )
+
+        while True:
+            eff_read_timeout = read_timeout_sec
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ListenTimeoutError(
+                        f"timed out waiting on project ({canonical_role})",
+                        room=last_seen_room,
+                        project=last_seen_proj,
+                    )
+                eff_read_timeout = min(read_timeout_sec, max(0.01, remaining))
+
+            try:
+                if need_fresh_probe:
+                    outcome, probed_proj, bound_watched_rid = self.verify_and_claim_ready_project(
+                        project_id,
+                        canonical_role,
+                        watched_room_id=bound_watched_rid,
+                        claim_on_ready=claim_on_ready,
+                        deadline=deadline,
+                        last_seen_project=last_seen_proj,
+                        last_seen_room=last_seen_room,
+                        stop_on_opponent_timeout=stop_on_opponent_timeout,
+                        ignore_timeout_msg_id=ignore_timeout_msg_id,
+                    )
+                    last_seen_proj = probed_proj
+                    if isinstance(probed_proj.get("active_room"), dict):
+                        last_seen_room = probed_proj["active_room"]
+                    need_fresh_probe = False
+                    if outcome is not None:
+                        return outcome
+                    probed_seq = int(probed_proj.get("event_seq", 0))
+                    if last_seq is None or probed_seq > last_seq:
+                        last_seq = probed_seq
+
+                with self.stream_events(
+                    project_id=project_id,
+                    after_seq=last_seq,
+                    read_timeout=eff_read_timeout,
+                    deadline=deadline,
+                    role=canonical_role,
+                    client_kind="cli",
+                ) as events:
+                    for ev in events:
+                        candidate_seq = ev.event_id
+                        proj = ev.data.get("project")
+                        if isinstance(proj, dict):
+                            last_seen_proj = proj
+                            if isinstance(proj.get("active_room"), dict):
+                                last_seen_room = proj["active_room"]
+                            if (
+                                canonical_role == "developer"
+                                and bound_watched_rid is None
+                                and isinstance(proj.get("active_room"), dict)
+                            ):
+                                bound_watched_rid = str(proj["active_room"]["room_id"])
+
+                            if self._project_event_may_wake(
+                                proj,
+                                canonical_role,
+                                bound_watched_rid,
+                                stop_on_opponent_timeout,
+                                ignore_timeout_msg_id,
+                            ):
+                                need_fresh_probe = True
+                                outcome, ver_proj, bound_watched_rid = self.verify_and_claim_ready_project(
+                                    project_id,
+                                    canonical_role,
+                                    watched_room_id=bound_watched_rid,
+                                    claim_on_ready=claim_on_ready,
+                                    deadline=deadline,
+                                    last_seen_project=last_seen_proj,
+                                    last_seen_room=last_seen_room,
+                                    stop_on_opponent_timeout=stop_on_opponent_timeout,
+                                    ignore_timeout_msg_id=ignore_timeout_msg_id,
+                                )
+                                need_fresh_probe = False
+                                last_seen_proj = ver_proj
+                                if isinstance(ver_proj.get("active_room"), dict):
+                                    last_seen_room = ver_proj["active_room"]
+                                if outcome is not None:
+                                    return outcome
+                                ver_seq = int(ver_proj.get("event_seq", 0))
+                                if candidate_seq is not None and candidate_seq > ver_seq:
+                                    ver_seq = candidate_seq
+                                if last_seq is None or ver_seq > last_seq:
+                                    last_seq = ver_seq
+                                break
+                        if candidate_seq is not None:
+                            last_seq = candidate_seq
+            except ListenTimeoutError as exc:
+                if (exc.room is None and last_seen_room is not None) or (
+                    exc.project is None and last_seen_proj is not None
+                ):
+                    raise ListenTimeoutError(
+                        str(exc),
+                        room=exc.room or last_seen_room,
+                        project=exc.project or last_seen_proj,
+                    ) from exc
+                raise
+            except NetworkTransportError:
+                need_fresh_probe = True
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise ListenTimeoutError(
+                            f"timed out waiting on project ({canonical_role})",
+                            room=last_seen_room,
+                            project=last_seen_proj,
                         )
                     time.sleep(min(reconnect_delay_sec, remaining))
                 else:

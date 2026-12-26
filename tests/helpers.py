@@ -8,7 +8,11 @@ from typing import Callable
 
 from xreview.client import ReviewClient, socketpair_http_transport, socketpair_sse_opener
 from xreview.server import ReviewHTTPApp
-from xreview.store import DEFAULT_OPPONENT_TIMEOUT_SEC, ReviewStore
+from xreview.store import (
+    DEFAULT_OPPONENT_TIMEOUT_SEC,
+    DEFAULT_PICKUP_TIMEOUT_SEC,
+    ReviewStore,
+)
 
 
 def run_git(cwd: Path, *args: str) -> str:
@@ -41,6 +45,7 @@ class SwappableServerHarness:
         require_read_auth: bool = False,
         sse_keepalive_sec: float = 15.0,
         opponent_timeout_sec: float = DEFAULT_OPPONENT_TIMEOUT_SEC,
+        pickup_timeout_sec: float = DEFAULT_PICKUP_TIMEOUT_SEC,
         clock: Callable[[], float] | None = None,
     ) -> None:
         self.db_path = db_path
@@ -49,18 +54,21 @@ class SwappableServerHarness:
         self.require_read_auth = require_read_auth
         self.sse_keepalive_sec = sse_keepalive_sec
         self.opponent_timeout_sec = opponent_timeout_sec
+        self.pickup_timeout_sec = pickup_timeout_sec
         if clock is not None:
             self.store = ReviewStore(
                 db_path,
                 clock=clock,
                 admin_token=admin_token,
                 opponent_timeout_sec=opponent_timeout_sec,
+                pickup_timeout_sec=pickup_timeout_sec,
             )
         else:
             self.store = ReviewStore(
                 db_path,
                 admin_token=admin_token,
                 opponent_timeout_sec=opponent_timeout_sec,
+                pickup_timeout_sec=pickup_timeout_sec,
             )
         self.app = ReviewHTTPApp(
             self.store,
@@ -86,12 +94,14 @@ class SwappableServerHarness:
                 clock=clock,
                 admin_token=self.admin_token,
                 opponent_timeout_sec=self.opponent_timeout_sec,
+                pickup_timeout_sec=self.pickup_timeout_sec,
             )
         else:
             self.store = ReviewStore(
                 self.db_path,
                 admin_token=self.admin_token,
                 opponent_timeout_sec=self.opponent_timeout_sec,
+                pickup_timeout_sec=self.pickup_timeout_sec,
             )
         self.app = ReviewHTTPApp(
             self.store,

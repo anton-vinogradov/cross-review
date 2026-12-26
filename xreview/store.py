@@ -29,13 +29,17 @@ REVIEWER_ACTIONS = frozenset({"return", "ask_operator", "done"})
 BALL_STATES = frozenset({"developer", "reviewer", "operator_dev", "operator_rev", "done"})
 
 MAX_TITLE_CHARS = 200
+MAX_GOAL_CHARS = 1_000
 MAX_SUBTASK_CHARS = 240
+MAX_MAP_ITEM_CHARS = 300
+MAX_MAP_ITEMS = 100
 MAX_CLIENT_CHARS = 80
 MAX_SUMMARY_CHARS = 400
 MAX_DETAILS_CHARS = 65_536
 MAX_OPERATOR_MSG_CHARS = 8_192
 
 DEFAULT_OPPONENT_TIMEOUT_SEC = 4 * 3600.0
+DEFAULT_PICKUP_TIMEOUT_SEC = 15 * 60.0
 
 
 def _format_timeout_duration(seconds: float) -> str:
@@ -218,6 +222,59 @@ def _payload_digest(payload: dict[str, Any]) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def _clean_map_items(
+    value: Any,
+    field_name: str,
+    allow_empty: bool = True,
+) -> list[str]:
+    if not isinstance(value, list):
+        raise ValidationError(f"{field_name} must be a list of strings")
+    if len(value) > MAX_MAP_ITEMS:
+        raise ValidationError(f"{field_name} exceeds maximum of {MAX_MAP_ITEMS} items")
+    cleaned: list[str] = []
+    for idx, item in enumerate(value):
+        line = _clean_required_line(item, f"{field_name}[{idx}]", MAX_MAP_ITEM_CHARS)
+        cleaned.append(line)
+    if not allow_empty and not cleaned:
+        raise ValidationError(f"{field_name} must contain at least one item")
+    return cleaned
+
+
+def _clean_deferred_items(value: Any) -> list[dict[str, str]]:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ValidationError("deferred_items must be a list of {item, reason} objects")
+    if len(value) > MAX_MAP_ITEMS:
+        raise ValidationError(f"deferred_items exceeds maximum of {MAX_MAP_ITEMS} items")
+    cleaned: list[dict[str, str]] = []
+    for idx, entry in enumerate(value):
+        if not isinstance(entry, dict):
+            raise ValidationError(f"deferred_items[{idx}] must be an object with 'item' and 'reason'")
+        item_txt = _clean_required_line(
+            entry.get("item"),
+            f"deferred_items[{idx}].item",
+            MAX_MAP_ITEM_CHARS,
+        )
+        reason_txt = _clean_required_line(
+            entry.get("reason"),
+            f"deferred_items[{idx}].reason",
+            MAX_MAP_ITEM_CHARS,
+        )
+        cleaned.append({"item": item_txt, "reason": reason_txt})
+    return cleaned
+
+
+def _safe_json_list(raw: Any) -> list[Any]:
+    if not raw or not isinstance(raw, str):
+        return []
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, list) else []
+    except json.JSONDecodeError:
+        return []
+
+
 class ReviewStore:
     """Thread-safe SQLite store for cross-review rooms, transitions, and historical SSE events."""
 
@@ -227,12 +284,14 @@ class ReviewStore:
         clock: Callable[[], float] = time.time,
         admin_token: str | None = None,
         opponent_timeout_sec: float = DEFAULT_OPPONENT_TIMEOUT_SEC,
+        pickup_timeout_sec: float = DEFAULT_PICKUP_TIMEOUT_SEC,
     ) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._wal_path = Path(str(self.db_path) + "-wal")
         self._clock = clock
         self.opponent_timeout_sec = float(opponent_timeout_sec)
+        self.pickup_timeout_sec = float(pickup_timeout_sec)
         self.admin_token = admin_token or secrets.token_hex(24)
         self._admin_token_hash = _hash_token(self.admin_token)
         self.browser_read_token = hmac.new(
@@ -247,7 +306,57 @@ class ReviewStore:
         self._closed = False
         self._next_timeout_deadline_ts: float | None = None
         self._deadline_db_sig: tuple[int, int, int, int] = (0, 0, 0, 0)
+        self._cli_listeners: dict[tuple[str, str], int] = {}
         self._init_schema()
+
+    def register_cli_listener(
+        self,
+        *,
+        project_id: str | None = None,
+        room_id: str | None = None,
+        role: str | None = None,
+    ) -> Callable[[], None]:
+        """Track live CLI SSE listener connections separately from browser dashboard tabs."""
+        if not role:
+            return lambda: None
+        try:
+            canonical_role = normalize_role(role, "role")
+        except ValidationError:
+            return lambda: None
+        target_key = f"p:{project_id}" if project_id else (f"r:{room_id}" if room_id else "")
+        if not target_key:
+            return lambda: None
+        key = (target_key, canonical_role)
+        with self._cond:
+            self._cli_listeners[key] = self._cli_listeners.get(key, 0) + 1
+        released = False
+
+        def _unregister() -> None:
+            nonlocal released
+            with self._cond:
+                if released:
+                    return
+                released = True
+                cur = self._cli_listeners.get(key, 0)
+                if cur <= 1:
+                    self._cli_listeners.pop(key, None)
+                else:
+                    self._cli_listeners[key] = cur - 1
+
+        return _unregister
+
+    def _is_cli_role_connected(
+        self,
+        project_id: str,
+        active_room_id: str | None,
+        canonical_role: str,
+    ) -> bool:
+        with self._cond:
+            if self._cli_listeners.get((f"p:{project_id}", canonical_role), 0) > 0:
+                return True
+            if active_room_id and self._cli_listeners.get((f"r:{active_room_id}", canonical_role), 0) > 0:
+                return True
+            return False
 
     def close(self) -> None:
         with self._cond:
@@ -320,6 +429,36 @@ class ReviewStore:
         try:
             conn.executescript(
                 """
+                CREATE TABLE IF NOT EXISTS projects (
+                    project_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    goal TEXT NOT NULL DEFAULT '',
+                    current_stage TEXT NOT NULL DEFAULT '',
+                    developer_client TEXT NOT NULL,
+                    reviewer_client TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'active',
+                    completed_by TEXT,
+                    completion_summary TEXT NOT NULL DEFAULT '',
+                    done_items_json TEXT NOT NULL DEFAULT '[]',
+                    remaining_items_json TEXT NOT NULL DEFAULT '[]',
+                    deferred_items_json TEXT NOT NULL DEFAULT '[]',
+                    review_count INTEGER NOT NULL DEFAULT 0,
+                    active_room_id TEXT,
+                    state_version INTEGER NOT NULL DEFAULT 1,
+                    event_seq INTEGER NOT NULL DEFAULT 0,
+                    create_request_id TEXT,
+                    create_payload_hash TEXT,
+                    complete_request_id TEXT,
+                    complete_payload_hash TEXT,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    completed_at REAL
+                );
+
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_create_request_id
+                    ON projects(create_request_id)
+                    WHERE create_request_id IS NOT NULL;
+
                 CREATE TABLE IF NOT EXISTS rooms (
                     room_id TEXT PRIMARY KEY,
                     title TEXT NOT NULL,
@@ -332,7 +471,13 @@ class ReviewStore:
                     ball_claimed_at REAL,
                     ball_activity_at REAL,
                     timeout_notified_activity_at REAL,
+                    pickup_notified_activity_at REAL,
                     timeout_message_id INTEGER,
+                    timeout_kind TEXT,
+                    project_id TEXT REFERENCES projects(project_id),
+                    review_number INTEGER,
+                    is_final_review INTEGER NOT NULL DEFAULT 0,
+                    map_snapshot_json TEXT,
                     event_seq INTEGER NOT NULL DEFAULT 0,
                     create_request_id TEXT,
                     create_payload_hash TEXT,
@@ -364,8 +509,10 @@ class ReviewStore:
 
                 CREATE TABLE IF NOT EXISTS operator_messages (
                     message_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    room_id TEXT NOT NULL REFERENCES rooms(room_id),
-                    after_turn_seq INTEGER NOT NULL,
+                    room_id TEXT REFERENCES rooms(room_id),
+                    project_id TEXT REFERENCES projects(project_id),
+                    after_turn_seq INTEGER NOT NULL DEFAULT 0,
+                    after_review_number INTEGER NOT NULL DEFAULT 0,
                     author_name TEXT NOT NULL DEFAULT 'Оператор',
                     target_role TEXT NOT NULL DEFAULT 'both',
                     message_kind TEXT NOT NULL DEFAULT 'operator',
@@ -373,23 +520,19 @@ class ReviewStore:
                     request_id TEXT NOT NULL,
                     payload_hash TEXT NOT NULL,
                     created_at REAL NOT NULL,
-                    UNIQUE (room_id, request_id)
+                    CHECK (room_id IS NOT NULL OR project_id IS NOT NULL)
                 );
-
-                CREATE INDEX IF NOT EXISTS idx_operator_messages_room_id
-                    ON operator_messages(room_id, message_id);
 
                 CREATE TABLE IF NOT EXISTS room_events (
                     event_seq INTEGER PRIMARY KEY AUTOINCREMENT,
-                    room_id TEXT NOT NULL REFERENCES rooms(room_id),
+                    room_id TEXT REFERENCES rooms(room_id),
+                    project_id TEXT REFERENCES projects(project_id),
                     event_type TEXT NOT NULL,
                     turn_seq INTEGER,
                     snapshot_json TEXT,
+                    project_snapshot_json TEXT,
                     created_at REAL NOT NULL
                 );
-
-                CREATE INDEX IF NOT EXISTS idx_room_events_room_seq
-                    ON room_events(room_id, event_seq);
                 """
             )
 
@@ -411,8 +554,20 @@ class ReviewStore:
                 conn.execute("ALTER TABLE rooms ADD COLUMN ball_activity_at REAL")
             if "timeout_notified_activity_at" not in room_cols:
                 conn.execute("ALTER TABLE rooms ADD COLUMN timeout_notified_activity_at REAL")
+            if "pickup_notified_activity_at" not in room_cols:
+                conn.execute("ALTER TABLE rooms ADD COLUMN pickup_notified_activity_at REAL")
             if "timeout_message_id" not in room_cols:
                 conn.execute("ALTER TABLE rooms ADD COLUMN timeout_message_id INTEGER")
+            if "timeout_kind" not in room_cols:
+                conn.execute("ALTER TABLE rooms ADD COLUMN timeout_kind TEXT")
+            if "project_id" not in room_cols:
+                conn.execute("ALTER TABLE rooms ADD COLUMN project_id TEXT REFERENCES projects(project_id)")
+            if "review_number" not in room_cols:
+                conn.execute("ALTER TABLE rooms ADD COLUMN review_number INTEGER")
+            if "is_final_review" not in room_cols:
+                conn.execute("ALTER TABLE rooms ADD COLUMN is_final_review INTEGER NOT NULL DEFAULT 0")
+            if "map_snapshot_json" not in room_cols:
+                conn.execute("ALTER TABLE rooms ADD COLUMN map_snapshot_json TEXT")
             conn.execute(
                 """
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_rooms_create_request_id
@@ -420,28 +575,192 @@ class ReviewStore:
                     WHERE create_request_id IS NOT NULL
                 """
             )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_rooms_project_num
+                    ON rooms(project_id, review_number)
+                """
+            )
 
-            event_cols = {
-                row["name"]
+            ev_info = {
+                row["name"]: row
                 for row in conn.execute("PRAGMA table_info(room_events)").fetchall()
             }
-            if "turn_seq" not in event_cols:
+            if "turn_seq" not in ev_info:
                 conn.execute("ALTER TABLE room_events ADD COLUMN turn_seq INTEGER")
-            if "snapshot_json" not in event_cols:
+                ev_info["turn_seq"] = None  # type: ignore[assignment]
+            if "snapshot_json" not in ev_info:
                 conn.execute("ALTER TABLE room_events ADD COLUMN snapshot_json TEXT")
+                ev_info["snapshot_json"] = None  # type: ignore[assignment]
+            ev_info = {
+                row["name"]: row
+                for row in conn.execute("PRAGMA table_info(room_events)").fetchall()
+            }
+            if (
+                int(ev_info["room_id"]["notnull"]) == 1
+                or "project_id" not in ev_info
+                or "project_snapshot_json" not in ev_info
+            ):
+                has_proj_col = "project_id" in ev_info
+                has_proj_snap_col = "project_snapshot_json" in ev_info
+                old_ev_seq = self._read_sqlite_sequence(conn, "room_events")
+                conn.execute("PRAGMA foreign_keys = OFF")
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    conn.execute("DROP TABLE IF EXISTS room_events_v2")
+                    conn.execute(
+                        """
+                        CREATE TABLE room_events_v2 (
+                            event_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                            room_id TEXT REFERENCES rooms(room_id),
+                            project_id TEXT REFERENCES projects(project_id),
+                            event_type TEXT NOT NULL,
+                            turn_seq INTEGER,
+                            snapshot_json TEXT,
+                            project_snapshot_json TEXT,
+                            created_at REAL NOT NULL
+                        )
+                        """
+                    )
+                    proj_expr = "project_id" if has_proj_col else "NULL"
+                    psnap_expr = "project_snapshot_json" if has_proj_snap_col else "NULL"
+                    conn.execute(
+                        f"""
+                        INSERT INTO room_events_v2 (
+                            event_seq, room_id, project_id, event_type, turn_seq,
+                            snapshot_json, project_snapshot_json, created_at
+                        )
+                        SELECT
+                            event_seq, room_id, {proj_expr}, event_type, turn_seq,
+                            snapshot_json, {psnap_expr}, created_at
+                        FROM room_events
+                        ORDER BY event_seq ASC
+                        """
+                    )
+                    conn.execute("DROP TABLE room_events")
+                    conn.execute("ALTER TABLE room_events_v2 RENAME TO room_events")
+                    self._restore_sqlite_sequence(conn, "room_events", "event_seq", old_ev_seq)
+                    conn.execute("COMMIT")
+                except Exception:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                    raise
+                finally:
+                    conn.execute("PRAGMA foreign_keys = ON")
 
-            op_cols = {
-                row["name"]
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_room_events_room_seq
+                    ON room_events(room_id, event_seq)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_room_events_proj_seq
+                    ON room_events(project_id, event_seq)
+                """
+            )
+
+            op_info = {
+                row["name"]: row
                 for row in conn.execute("PRAGMA table_info(operator_messages)").fetchall()
             }
-            if "target_role" not in op_cols:
+            if "target_role" not in op_info:
                 conn.execute(
                     "ALTER TABLE operator_messages ADD COLUMN target_role TEXT NOT NULL DEFAULT 'both'"
                 )
-            if "message_kind" not in op_cols:
+            if "message_kind" not in op_info:
                 conn.execute(
                     "ALTER TABLE operator_messages ADD COLUMN message_kind TEXT NOT NULL DEFAULT 'operator'"
                 )
+            op_info = {
+                row["name"]: row
+                for row in conn.execute("PRAGMA table_info(operator_messages)").fetchall()
+            }
+            if (
+                int(op_info["room_id"]["notnull"]) == 1
+                or "project_id" not in op_info
+                or "after_review_number" not in op_info
+            ):
+                has_op_proj = "project_id" in op_info
+                has_op_revnum = "after_review_number" in op_info
+                old_op_seq = self._read_sqlite_sequence(conn, "operator_messages")
+                conn.execute("PRAGMA foreign_keys = OFF")
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    conn.execute("DROP TABLE IF EXISTS operator_messages_v2")
+                    conn.execute(
+                        """
+                        CREATE TABLE operator_messages_v2 (
+                            message_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            room_id TEXT REFERENCES rooms(room_id),
+                            project_id TEXT REFERENCES projects(project_id),
+                            after_turn_seq INTEGER NOT NULL DEFAULT 0,
+                            after_review_number INTEGER NOT NULL DEFAULT 0,
+                            author_name TEXT NOT NULL DEFAULT 'Оператор',
+                            target_role TEXT NOT NULL DEFAULT 'both',
+                            message_kind TEXT NOT NULL DEFAULT 'operator',
+                            text TEXT NOT NULL,
+                            request_id TEXT NOT NULL,
+                            payload_hash TEXT NOT NULL,
+                            created_at REAL NOT NULL,
+                            CHECK (room_id IS NOT NULL OR project_id IS NOT NULL)
+                        )
+                        """
+                    )
+                    op_proj_expr = "project_id" if has_op_proj else "NULL"
+                    op_rev_expr = "after_review_number" if has_op_revnum else "0"
+                    conn.execute(
+                        f"""
+                        INSERT INTO operator_messages_v2 (
+                            message_id, room_id, project_id, after_turn_seq, after_review_number,
+                            author_name, target_role, message_kind, text, request_id, payload_hash, created_at
+                        )
+                        SELECT
+                            message_id, room_id, {op_proj_expr}, after_turn_seq, {op_rev_expr},
+                            author_name, COALESCE(target_role, 'both'), COALESCE(message_kind, 'operator'),
+                            text, request_id, payload_hash, created_at
+                        FROM operator_messages
+                        ORDER BY message_id ASC
+                        """
+                    )
+                    conn.execute("DROP TABLE operator_messages")
+                    conn.execute("ALTER TABLE operator_messages_v2 RENAME TO operator_messages")
+                    self._restore_sqlite_sequence(conn, "operator_messages", "message_id", old_op_seq)
+                    conn.execute("COMMIT")
+                except Exception:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                    raise
+                finally:
+                    conn.execute("PRAGMA foreign_keys = ON")
+
+            conn.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_op_msg_room_req
+                    ON operator_messages(room_id, request_id)
+                    WHERE project_id IS NULL
+                """
+            )
+            conn.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_op_msg_proj_req
+                    ON operator_messages(project_id, request_id)
+                    WHERE project_id IS NOT NULL
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_operator_messages_room_id
+                    ON operator_messages(room_id, message_id)
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_operator_messages_proj_id
+                    ON operator_messages(project_id, message_id)
+                """
+            )
             conn.execute(
                 """
                 UPDATE rooms
@@ -492,31 +811,89 @@ class ReviewStore:
             conn.close()
         self._refresh_deadline_db_sig()
 
-    def _sync_next_timeout_deadline_from_conn(self, conn: sqlite3.Connection) -> None:
-        if self.opponent_timeout_sec <= 0:
-            with self._cond:
-                self._next_timeout_deadline_ts = None
+    @staticmethod
+    def _read_sqlite_sequence(conn: sqlite3.Connection, table_name: str) -> int:
+        try:
+            row = conn.execute(
+                "SELECT seq FROM sqlite_sequence WHERE name = ?",
+                (table_name,),
+            ).fetchone()
+            return int(row["seq"]) if row is not None and row["seq"] is not None else 0
+        except sqlite3.OperationalError:
+            return 0
+
+    @staticmethod
+    def _restore_sqlite_sequence(
+        conn: sqlite3.Connection,
+        table_name: str,
+        pk_col: str,
+        min_seq: int,
+    ) -> None:
+        max_row = conn.execute(f"SELECT COALESCE(MAX({pk_col}), 0) AS m FROM {table_name}").fetchone()
+        max_val = int(max_row["m"]) if max_row is not None else 0
+        target_seq = max(max_val, int(min_seq))
+        if target_seq <= 0:
             return
-        row = conn.execute(
-            """
-            SELECT MIN(
-                COALESCE(
-                    ball_activity_at,
-                    CASE
-                        WHEN ball_claimed_turn_seq = turn_count THEN ball_claimed_at
-                        ELSE NULL
-                    END,
-                    ball_updated_at
+        try:
+            existing = conn.execute(
+                "SELECT seq FROM sqlite_sequence WHERE name = ?",
+                (table_name,),
+            ).fetchone()
+            if existing is None:
+                conn.execute(
+                    "INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)",
+                    (table_name, target_seq),
                 )
-            ) AS earliest
-            FROM rooms
-            WHERE ball IN ('developer', 'reviewer')
-              AND timeout_notified_activity_at IS NULL
-              AND (ball = 'reviewer' OR turn_count > 0 OR reviewer_client != '')
-            """
-        ).fetchone()
-        earliest = row["earliest"] if row is not None else None
-        next_ts = (float(earliest) + self.opponent_timeout_sec) if earliest is not None else None
+            elif int(existing["seq"] or 0) < target_seq:
+                conn.execute(
+                    "UPDATE sqlite_sequence SET seq = ? WHERE name = ?",
+                    (target_seq, table_name),
+                )
+        except sqlite3.OperationalError:
+            pass
+
+    def _sync_next_timeout_deadline_from_conn(self, conn: sqlite3.Connection) -> None:
+        candidates: list[float] = []
+        if self.opponent_timeout_sec > 0:
+            row = conn.execute(
+                """
+                SELECT MIN(
+                    COALESCE(
+                        ball_activity_at,
+                        CASE
+                            WHEN ball_claimed_turn_seq = turn_count THEN ball_claimed_at
+                            ELSE NULL
+                        END,
+                        ball_updated_at
+                    )
+                ) AS earliest
+                FROM rooms
+                WHERE ball IN ('developer', 'reviewer')
+                  AND timeout_notified_activity_at IS NULL
+                  AND (ball = 'reviewer' OR turn_count > 0 OR reviewer_client != '')
+                """
+            ).fetchone()
+            earliest = row["earliest"] if row is not None else None
+            if earliest is not None:
+                candidates.append(float(earliest) + self.opponent_timeout_sec)
+
+        if self.pickup_timeout_sec > 0:
+            prow = conn.execute(
+                """
+                SELECT MIN(COALESCE(ball_activity_at, ball_updated_at)) AS earliest
+                FROM rooms
+                WHERE project_id IS NOT NULL
+                  AND ball IN ('developer', 'reviewer')
+                  AND ball_claimed_turn_seq IS NULL
+                  AND pickup_notified_activity_at IS NULL
+                  AND timeout_notified_activity_at IS NULL
+                """
+            ).fetchone()
+            pearliest = prow["earliest"] if prow is not None else None
+            if pearliest is not None:
+                candidates.append(float(pearliest) + self.pickup_timeout_sec)
+
+        next_ts = min(candidates) if candidates else None
         with self._cond:
             self._next_timeout_deadline_ts = next_ts
 
@@ -528,31 +905,63 @@ class ReviewStore:
     def _record_event(
         self,
         conn: sqlite3.Connection,
-        room_id: str,
+        room_id: str | None,
         event_type: str,
         now: float,
         turn_seq: int | None = None,
+        project_id: str | None = None,
     ) -> int:
+        if project_id is None and room_id is not None:
+            r_proj = conn.execute(
+                "SELECT project_id FROM rooms WHERE room_id = ?",
+                (room_id,),
+            ).fetchone()
+            if r_proj is not None and r_proj["project_id"]:
+                project_id = str(r_proj["project_id"])
+
         cur = conn.execute(
             """
-            INSERT INTO room_events (room_id, event_type, turn_seq, snapshot_json, created_at)
-            VALUES (?, ?, ?, NULL, ?)
+            INSERT INTO room_events (
+                room_id, project_id, event_type, turn_seq,
+                snapshot_json, project_snapshot_json, created_at
+            )
+            VALUES (?, ?, ?, ?, NULL, NULL, ?)
             """,
-            (room_id, event_type, turn_seq, now),
+            (room_id, project_id, event_type, turn_seq, now),
         )
         event_seq = int(cur.lastrowid)
+        if room_id is not None:
+            conn.execute(
+                "UPDATE rooms SET event_seq = ?, updated_at = ? WHERE room_id = ?",
+                (event_seq, now, room_id),
+            )
+        if project_id is not None:
+            conn.execute(
+                "UPDATE projects SET event_seq = ?, updated_at = ? WHERE project_id = ?",
+                (event_seq, now, project_id),
+            )
+
+        room_snap_str: str | None = None
+        if room_id is not None:
+            room_row = conn.execute(
+                "SELECT * FROM rooms WHERE room_id = ?", (room_id,)
+            ).fetchone()
+            assert room_row is not None
+            overview_snapshot = self._build_room_view(conn, room_row, include_turns=False)
+            room_snap_str = json.dumps(overview_snapshot, ensure_ascii=False, separators=(",", ":"))
+
+        proj_snap_str: str | None = None
+        if project_id is not None:
+            proj_row = conn.execute(
+                "SELECT * FROM projects WHERE project_id = ?", (project_id,)
+            ).fetchone()
+            if proj_row is not None:
+                proj_overview = self._build_project_view(conn, proj_row, include_details=False)
+                proj_snap_str = json.dumps(proj_overview, ensure_ascii=False, separators=(",", ":"))
+
         conn.execute(
-            "UPDATE rooms SET event_seq = ?, updated_at = ? WHERE room_id = ?",
-            (event_seq, now, room_id),
-        )
-        room_row = conn.execute(
-            "SELECT * FROM rooms WHERE room_id = ?", (room_id,)
-        ).fetchone()
-        assert room_row is not None
-        overview_snapshot = self._build_room_view(conn, room_row, include_turns=False)
-        conn.execute(
-            "UPDATE room_events SET snapshot_json = ? WHERE event_seq = ?",
-            (json.dumps(overview_snapshot, ensure_ascii=False, separators=(",", ":")), event_seq),
+            "UPDATE room_events SET snapshot_json = ?, project_snapshot_json = ? WHERE event_seq = ?",
+            (room_snap_str, proj_snap_str, event_seq),
         )
         return event_seq
 
@@ -565,6 +974,16 @@ class ReviewStore:
             if exists is None:
                 return candidate
         return f"r-{uuid.uuid4().hex[:10]}"
+
+    def _generate_unique_project_id(self, conn: sqlite3.Connection) -> str:
+        for _ in range(32):
+            candidate = "".join(secrets.choice(ROOM_ID_ALPHABET) for _ in range(6))
+            exists = conn.execute(
+                "SELECT 1 FROM projects WHERE project_id = ?", (candidate,)
+            ).fetchone()
+            if exists is None:
+                return candidate
+        return f"p-{uuid.uuid4().hex[:10]}"
 
     @staticmethod
     def _turn_row_to_dict(row: sqlite3.Row, include_details: bool = True) -> dict[str, Any]:
@@ -590,7 +1009,7 @@ class ReviewStore:
         raw_target = row["target_role"] if "target_role" in keys else "both"
         target = "author" if raw_target == "developer" else (raw_target or "both")
         raw_kind = row["message_kind"] if "message_kind" in keys else "operator"
-        return {
+        item: dict[str, Any] = {
             "id": int(row["message_id"]),
             "after_turn_seq": int(row["after_turn_seq"]),
             "author_name": row["author_name"],
@@ -599,6 +1018,12 @@ class ReviewStore:
             "text": row["text"],
             "created_at": float(row["created_at"]),
         }
+        if "room_id" in keys:
+            item["room_id"] = row["room_id"]
+        if "project_id" in keys and row["project_id"] is not None:
+            item["project_id"] = row["project_id"]
+            item["after_review_number"] = int(row["after_review_number"] or 0)
+        return item
 
     def _build_room_view(
         self,
@@ -607,6 +1032,21 @@ class ReviewStore:
         include_turns: bool,
     ) -> dict[str, Any]:
         room_id = room_row["room_id"]
+        room_keys = room_row.keys()
+        proj_id: str | None = room_row["project_id"] if "project_id" in room_keys else None
+        raw_rev_num = room_row["review_number"] if "review_number" in room_keys else None
+        rev_num: int | None = int(raw_rev_num) if raw_rev_num is not None else None
+        is_final_rev = bool(room_row["is_final_review"]) if "is_final_review" in room_keys else False
+        raw_map_snap = room_row["map_snapshot_json"] if "map_snapshot_json" in room_keys else None
+        map_snapshot: dict[str, Any] | None = None
+        if raw_map_snap and isinstance(raw_map_snap, str):
+            try:
+                parsed_ms = json.loads(raw_map_snap)
+                if isinstance(parsed_ms, dict):
+                    map_snapshot = parsed_ms
+            except json.JSONDecodeError:
+                map_snapshot = None
+
         bound_turn_count = int(room_row["turn_count"])
         latest_row = conn.execute(
             "SELECT * FROM turns WHERE room_id = ? AND seq <= ? ORDER BY seq DESC LIMIT 1",
@@ -617,10 +1057,16 @@ class ReviewStore:
             if latest_row is not None
             else None
         )
-        max_op_row = conn.execute(
-            "SELECT COALESCE(MAX(message_id), 0) AS m FROM operator_messages WHERE room_id = ?",
-            (room_id,),
-        ).fetchone()
+        if proj_id is not None:
+            max_op_row = conn.execute(
+                "SELECT COALESCE(MAX(message_id), 0) AS m FROM operator_messages WHERE project_id = ? OR room_id = ?",
+                (proj_id, room_id),
+            ).fetchone()
+        else:
+            max_op_row = conn.execute(
+                "SELECT COALESCE(MAX(message_id), 0) AS m FROM operator_messages WHERE room_id = ?",
+                (room_id,),
+            ).fetchone()
         last_op_id = int(max_op_row["m"]) if max_op_row is not None else 0
         raw_claimed_seq = room_row["ball_claimed_turn_seq"]
         claimed_seq = int(raw_claimed_seq) if raw_claimed_seq is not None else None
@@ -631,7 +1077,6 @@ class ReviewStore:
             else None
         )
         work_state = compute_work_state(room_row["ball"], bound_turn_count, claimed_seq)
-        room_keys = room_row.keys()
         raw_activity_at = room_row["ball_activity_at"] if "ball_activity_at" in room_keys else None
         eff_activity_at = (
             float(raw_activity_at)
@@ -643,25 +1088,63 @@ class ReviewStore:
             if "timeout_notified_activity_at" in room_keys
             else None
         )
-        is_timed_out = bool(
-            room_row["ball"] in ("developer", "reviewer")
-            and raw_notified_at is not None
-            and abs(float(raw_notified_at) - eff_activity_at) < 1e-6
+        raw_pickup_notified_at = (
+            room_row["pickup_notified_activity_at"]
+            if "pickup_notified_activity_at" in room_keys
+            else None
         )
+        opp_active = (
+            raw_notified_at is not None and abs(float(raw_notified_at) - eff_activity_at) < 1e-6
+        )
+        pickup_active = (
+            claimed_seq != bound_turn_count
+            and raw_pickup_notified_at is not None
+            and abs(float(raw_pickup_notified_at) - eff_activity_at) < 1e-6
+        )
+        is_timed_out = bool(
+            room_row["ball"] in ("developer", "reviewer") and (opp_active or pickup_active)
+        )
+        raw_tmo_kind = room_row["timeout_kind"] if "timeout_kind" in room_keys else None
+        timeout_kind: str | None = None
         if is_timed_out:
-            latest_op_row = conn.execute(
-                "SELECT * FROM operator_messages WHERE room_id = ? ORDER BY message_id DESC LIMIT 1",
-                (room_id,),
-            ).fetchone()
+            timeout_kind = str(raw_tmo_kind or ("opponent_timeout" if opp_active else "pickup_timeout"))
+
+        prev_rev_num = (rev_num - 1) if (proj_id is not None and rev_num is not None and rev_num >= 1) else -1
+        if is_timed_out:
+            if proj_id is not None and prev_rev_num >= 0:
+                latest_op_row = conn.execute(
+                    """
+                    SELECT * FROM operator_messages
+                    WHERE room_id = ? OR (project_id = ? AND room_id IS NULL AND after_review_number = ?)
+                    ORDER BY message_id DESC LIMIT 1
+                    """,
+                    (room_id, proj_id, prev_rev_num),
+                ).fetchone()
+            else:
+                latest_op_row = conn.execute(
+                    "SELECT * FROM operator_messages WHERE room_id = ? ORDER BY message_id DESC LIMIT 1",
+                    (room_id,),
+                ).fetchone()
         else:
-            latest_op_row = conn.execute(
-                """
-                SELECT * FROM operator_messages
-                WHERE room_id = ? AND COALESCE(message_kind, 'operator') = 'operator'
-                ORDER BY message_id DESC LIMIT 1
-                """,
-                (room_id,),
-            ).fetchone()
+            if proj_id is not None and prev_rev_num >= 0:
+                latest_op_row = conn.execute(
+                    """
+                    SELECT * FROM operator_messages
+                    WHERE (room_id = ? OR (project_id = ? AND room_id IS NULL AND after_review_number = ?))
+                      AND COALESCE(message_kind, 'operator') = 'operator'
+                    ORDER BY message_id DESC LIMIT 1
+                    """,
+                    (room_id, proj_id, prev_rev_num),
+                ).fetchone()
+            else:
+                latest_op_row = conn.execute(
+                    """
+                    SELECT * FROM operator_messages
+                    WHERE room_id = ? AND COALESCE(message_kind, 'operator') = 'operator'
+                    ORDER BY message_id DESC LIMIT 1
+                    """,
+                    (room_id,),
+                ).fetchone()
         latest_op = (
             self._operator_msg_row_to_dict(latest_op_row)
             if latest_op_row is not None
@@ -683,6 +1166,10 @@ class ReviewStore:
 
         view: dict[str, Any] = {
             "room_id": room_id,
+            "project_id": proj_id,
+            "review_number": rev_num,
+            "is_final_review": is_final_rev,
+            "map_snapshot": map_snapshot,
             "title": room_row["title"],
             "subtask": room_row["subtask"] or "",
             "developer_client": room_row["developer_client"],
@@ -699,6 +1186,7 @@ class ReviewStore:
             "ball_claimed_at": claimed_at,
             "ball_activity_at": eff_activity_at,
             "opponent_timed_out": is_timed_out,
+            "timeout_kind": timeout_kind,
             "timeout_waiting_role": timeout_waiting_role,
             "timeout_message_id": timeout_msg_id,
             "latest_turn": latest_turn,
@@ -711,13 +1199,147 @@ class ReviewStore:
             view["turns"] = [
                 self._turn_row_to_dict(r, include_details=True) for r in turn_rows
             ]
-            op_rows = conn.execute(
-                "SELECT * FROM operator_messages WHERE room_id = ? ORDER BY message_id ASC",
-                (room_id,),
-            ).fetchall()
+            if proj_id is not None and prev_rev_num >= 0:
+                op_rows = conn.execute(
+                    """
+                    SELECT * FROM operator_messages
+                    WHERE room_id = ? OR (project_id = ? AND room_id IS NULL AND after_review_number = ?)
+                    ORDER BY message_id ASC
+                    """,
+                    (room_id, proj_id, prev_rev_num),
+                ).fetchall()
+            else:
+                op_rows = conn.execute(
+                    "SELECT * FROM operator_messages WHERE room_id = ? ORDER BY message_id ASC",
+                    (room_id,),
+                ).fetchall()
             view["operator_messages"] = [
                 self._operator_msg_row_to_dict(r) for r in op_rows
             ]
+        return view
+
+    def _build_project_view(
+        self,
+        conn: sqlite3.Connection,
+        proj_row: sqlite3.Row,
+        include_details: bool,
+    ) -> dict[str, Any]:
+        project_id = str(proj_row["project_id"])
+        status = str(proj_row["status"] or "active")
+        completed_by: str | None = proj_row["completed_by"]
+        approved_by_reviewer = bool(status == "completed" and completed_by == "reviewer")
+        active_room_id: str | None = proj_row["active_room_id"]
+        active_room_view: dict[str, Any] | None = None
+        if active_room_id:
+            ar_row = conn.execute(
+                "SELECT * FROM rooms WHERE room_id = ?",
+                (active_room_id,),
+            ).fetchone()
+            if ar_row is not None and ar_row["ball"] != "done":
+                active_room_view = self._build_room_view(conn, ar_row, include_turns=include_details)
+            else:
+                active_room_id = None
+
+        latest_room_view: dict[str, Any] | None = None
+        lr_row = conn.execute(
+            """
+            SELECT * FROM rooms
+            WHERE project_id = ?
+            ORDER BY COALESCE(review_number, 0) DESC, created_at DESC
+            LIMIT 1
+            """,
+            (project_id,),
+        ).fetchone()
+        if lr_row is not None:
+            if active_room_view is not None and lr_row["room_id"] == active_room_view["room_id"]:
+                latest_room_view = active_room_view
+            else:
+                latest_room_view = self._build_room_view(conn, lr_row, include_turns=include_details)
+
+        phase = (
+            "completed"
+            if status == "completed"
+            else ("in_review" if active_room_view is not None else "developing")
+        )
+        done_items = [str(x) for x in _safe_json_list(proj_row["done_items_json"])]
+        remaining_items = [str(x) for x in _safe_json_list(proj_row["remaining_items_json"])]
+        deferred_items = [
+            {"item": str(d.get("item", "")), "reason": str(d.get("reason", ""))}
+            for d in _safe_json_list(proj_row["deferred_items_json"])
+            if isinstance(d, dict)
+        ]
+
+        max_op_row = conn.execute(
+            "SELECT COALESCE(MAX(message_id), 0) AS m FROM operator_messages WHERE project_id = ?",
+            (project_id,),
+        ).fetchone()
+        last_op_id = int(max_op_row["m"]) if max_op_row is not None else 0
+
+        ar_timed_out = bool(active_room_view and active_room_view.get("opponent_timed_out"))
+        if ar_timed_out:
+            latest_op_row = conn.execute(
+                "SELECT * FROM operator_messages WHERE project_id = ? ORDER BY message_id DESC LIMIT 1",
+                (project_id,),
+            ).fetchone()
+        else:
+            latest_op_row = conn.execute(
+                """
+                SELECT * FROM operator_messages
+                WHERE project_id = ? AND COALESCE(message_kind, 'operator') = 'operator'
+                ORDER BY message_id DESC LIMIT 1
+                """,
+                (project_id,),
+            ).fetchone()
+        latest_op = (
+            self._operator_msg_row_to_dict(latest_op_row)
+            if latest_op_row is not None
+            else None
+        )
+
+        view: dict[str, Any] = {
+            "project_id": project_id,
+            "title": proj_row["title"],
+            "goal": proj_row["goal"] or "",
+            "current_stage": proj_row["current_stage"] or "",
+            "developer_client": proj_row["developer_client"],
+            "reviewer_client": proj_row["reviewer_client"],
+            "status": status,
+            "phase": phase,
+            "completed_by": completed_by,
+            "approved_by_reviewer": approved_by_reviewer,
+            "completion_summary": proj_row["completion_summary"] or "",
+            "done_items": done_items,
+            "remaining_items": remaining_items,
+            "deferred_items": deferred_items,
+            "review_count": int(proj_row["review_count"]),
+            "active_room_id": active_room_id,
+            "state_version": int(proj_row["state_version"]),
+            "event_seq": int(proj_row["event_seq"]),
+            "last_operator_msg_id": last_op_id,
+            "latest_operator_message": latest_op,
+            "cli_author_connected": self._is_cli_role_connected(project_id, active_room_id, "developer"),
+            "cli_reviewer_connected": self._is_cli_role_connected(project_id, active_room_id, "reviewer"),
+            "created_at": float(proj_row["created_at"]),
+            "updated_at": float(proj_row["updated_at"]),
+            "completed_at": float(proj_row["completed_at"]) if proj_row["completed_at"] is not None else None,
+            "active_room": active_room_view,
+            "latest_room": latest_room_view,
+        }
+        if include_details:
+            rev_rows = conn.execute(
+                """
+                SELECT * FROM rooms
+                WHERE project_id = ?
+                ORDER BY COALESCE(review_number, 0) DESC, created_at DESC
+                """,
+                (project_id,),
+            ).fetchall()
+            view["reviews"] = [self._build_room_view(conn, r, include_turns=True) for r in rev_rows]
+            op_rows = conn.execute(
+                "SELECT * FROM operator_messages WHERE project_id = ? ORDER BY message_id ASC",
+                (project_id,),
+            ).fetchall()
+            view["operator_messages"] = [self._operator_msg_row_to_dict(r) for r in op_rows]
         return view
 
     def _hydrate_historical_snapshot(
@@ -762,6 +1384,9 @@ class ReviewStore:
                 return patched
             return snapshot
         room_id = snapshot["room_id"]
+        proj_id = snapshot.get("project_id")
+        rev_num = snapshot.get("review_number")
+        prev_rev_num = (int(rev_num) - 1) if (proj_id and rev_num is not None and int(rev_num) >= 1) else -1
         historical_turn_count = int(snapshot.get("turn_count", 0))
         historical_op_id = int(snapshot.get("last_operator_msg_id", 0))
         turn_rows = conn.execute(
@@ -769,12 +1394,27 @@ class ReviewStore:
             (room_id, historical_turn_count),
         ).fetchall()
         turns_full = [self._turn_row_to_dict(r, include_details=True) for r in turn_rows]
-        op_rows = conn.execute(
-            "SELECT * FROM operator_messages WHERE room_id = ? AND message_id <= ? ORDER BY message_id ASC",
-            (room_id, historical_op_id),
-        ).fetchall()
+        if proj_id and prev_rev_num >= 0:
+            op_rows = conn.execute(
+                """
+                SELECT * FROM operator_messages
+                WHERE (room_id = ? OR (project_id = ? AND room_id IS NULL AND after_review_number = ?))
+                  AND message_id <= ?
+                ORDER BY message_id ASC
+                """,
+                (room_id, proj_id, prev_rev_num, historical_op_id),
+            ).fetchall()
+        else:
+            op_rows = conn.execute(
+                "SELECT * FROM operator_messages WHERE room_id = ? AND message_id <= ? ORDER BY message_id ASC",
+                (room_id, historical_op_id),
+            ).fetchall()
         ops_full = [self._operator_msg_row_to_dict(r) for r in op_rows]
         hydrated = dict(snapshot)
+        hydrated.setdefault("project_id", None)
+        hydrated.setdefault("review_number", None)
+        hydrated.setdefault("is_final_review", False)
+        hydrated.setdefault("map_snapshot", None)
         hydrated.setdefault("subtask", "")
         hydrated.setdefault(
             "work_state",
@@ -790,6 +1430,7 @@ class ReviewStore:
             hydrated.get("ball_claimed_at") or hydrated.get("ball_updated_at"),
         )
         hydrated.setdefault("opponent_timed_out", False)
+        hydrated.setdefault("timeout_kind", None)
         hydrated.setdefault("timeout_waiting_role", None)
         hydrated.setdefault("timeout_message_id", None)
         hydrated["turns"] = turns_full
@@ -803,6 +1444,63 @@ class ReviewStore:
                 None,
             )
         hydrated["last_operator_msg_id"] = historical_op_id
+        return hydrated
+
+    def _hydrate_historical_project_snapshot(
+        self,
+        conn: sqlite3.Connection,
+        proj_snapshot: dict[str, Any],
+        include_details: bool,
+    ) -> dict[str, Any]:
+        hydrated = dict(proj_snapshot)
+        project_id = str(hydrated["project_id"])
+        active_rid = hydrated.get("active_room_id")
+        eff_active_rid = active_rid if isinstance(active_rid, str) and active_rid else None
+        hydrated["cli_author_connected"] = self._is_cli_role_connected(
+            project_id, eff_active_rid, "developer"
+        )
+        hydrated["cli_reviewer_connected"] = self._is_cli_role_connected(
+            project_id, eff_active_rid, "reviewer"
+        )
+        if not include_details:
+            return hydrated
+        hist_op_id = int(hydrated.get("last_operator_msg_id", 0))
+        hist_rev_count = int(hydrated.get("review_count", 0))
+        active_snap = hydrated.get("active_room")
+        if isinstance(active_snap, dict):
+            hydrated["active_room"] = self._hydrate_historical_snapshot(conn, active_snap, include_turns=True)
+        latest_snap = hydrated.get("latest_room")
+        if isinstance(latest_snap, dict):
+            if (
+                isinstance(hydrated.get("active_room"), dict)
+                and latest_snap.get("room_id") == hydrated["active_room"].get("room_id")
+            ):
+                hydrated["latest_room"] = hydrated["active_room"]
+            else:
+                hydrated["latest_room"] = self._hydrate_historical_snapshot(conn, latest_snap, include_turns=True)
+        op_rows = conn.execute(
+            "SELECT * FROM operator_messages WHERE project_id = ? AND message_id <= ? ORDER BY message_id ASC",
+            (project_id, hist_op_id),
+        ).fetchall()
+        hydrated["operator_messages"] = [self._operator_msg_row_to_dict(r) for r in op_rows]
+        rev_rows = conn.execute(
+            """
+            SELECT * FROM rooms
+            WHERE project_id = ? AND COALESCE(review_number, 0) <= ?
+            ORDER BY COALESCE(review_number, 0) DESC, created_at DESC
+            """,
+            (project_id, hist_rev_count),
+        ).fetchall()
+        reviews_list: list[dict[str, Any]] = []
+        for r in rev_rows:
+            rid = r["room_id"]
+            if isinstance(hydrated.get("active_room"), dict) and rid == hydrated["active_room"].get("room_id"):
+                reviews_list.append(hydrated["active_room"])
+            elif isinstance(hydrated.get("latest_room"), dict) and rid == hydrated["latest_room"].get("room_id"):
+                reviews_list.append(hydrated["latest_room"])
+            else:
+                reviews_list.append(self._build_room_view(conn, r, include_turns=True))
+        hydrated["reviews"] = reviews_list
         return hydrated
 
     def create_room(
@@ -1101,8 +1799,15 @@ class ReviewStore:
                     cur_turn == 0 and not row["reviewer_client"] and requested_role == "reviewer"
                 )
                 reset_activity = bool(row["ball"] == requested_role or first_reviewer_at_zero)
-                was_timed_out = bool(reset_activity and row["timeout_notified_activity_at"] is not None)
+                was_timed_out = bool(
+                    reset_activity
+                    and (
+                        row["timeout_notified_activity_at"] is not None
+                        or row["pickup_notified_activity_at"] is not None
+                    )
+                )
                 changed = name_changed or should_claim or subtask_changed or was_timed_out
+                proj_id = row["project_id"]
                 if changed:
                     next_claimed_seq = cur_turn if should_claim else cur_claimed_seq
                     next_claimed_at = now if should_claim else row["ball_claimed_at"]
@@ -1112,7 +1817,8 @@ class ReviewStore:
                             f"""
                             UPDATE rooms
                             SET {col} = ?, subtask = ?, ball_claimed_turn_seq = ?, ball_claimed_at = ?,
-                                ball_activity_at = ?, timeout_notified_activity_at = NULL, timeout_message_id = NULL,
+                                ball_activity_at = ?, timeout_notified_activity_at = NULL,
+                                pickup_notified_activity_at = NULL, timeout_message_id = NULL, timeout_kind = NULL,
                                 updated_at = ?
                             WHERE room_id = ?
                             """,
@@ -1127,7 +1833,12 @@ class ReviewStore:
                             """,
                             (client_name, next_subtask, next_claimed_seq, next_claimed_at, now, room_id),
                         )
-                    self._record_event(conn, room_id, f"{requested_role}_joined", now)
+                    if proj_id and name_changed:
+                        conn.execute(
+                            f"UPDATE projects SET {col} = ?, updated_at = ? WHERE project_id = ?",
+                            (client_name, now, proj_id),
+                        )
+                    self._record_event(conn, room_id, f"{requested_role}_joined", now, project_id=proj_id)
                 elif reset_activity:
                     conn.execute(
                         "UPDATE rooms SET ball_activity_at = ? WHERE room_id = ?",
@@ -1219,6 +1930,54 @@ class ReviewStore:
             if cleaned_subtask:
                 cleaned_subtask = " ".join(cleaned_subtask.split())
 
+        expected_proj_id = payload.get("project_id")
+        if expected_proj_id is not None:
+            if not isinstance(expected_proj_id, str) or not expected_proj_id.strip():
+                raise ValidationError("project_id must be a non-empty string")
+            expected_proj_id = expected_proj_id.strip()
+
+        has_map_edit = any(
+            k in payload and payload.get(k) is not None
+            for k in ("done_items", "remaining_items", "deferred_items", "current_stage", "final_review")
+        )
+        raw_exp_state_ver = payload.get("expected_state_version")
+        exp_state_ver: int | None = None
+        if raw_exp_state_ver is not None:
+            if not _is_strict_non_negative_int(raw_exp_state_ver):
+                raise ValidationError("expected_state_version must be a non-negative integer")
+            exp_state_ver = int(raw_exp_state_ver)
+        if has_map_edit:
+            if actor != "developer" or action == "done":
+                raise ValidationError("only author can update project map on review/ask_operator turns")
+            if exp_state_ver is None:
+                raise ValidationError("expected_state_version is required when updating project map")
+
+        cleaned_done_edit: list[str] | None = (
+            _clean_map_items(payload["done_items"], "done_items", allow_empty=True)
+            if "done_items" in payload and payload.get("done_items") is not None
+            else None
+        )
+        cleaned_rem_edit: list[str] | None = (
+            _clean_map_items(payload["remaining_items"], "remaining_items", allow_empty=True)
+            if "remaining_items" in payload and payload.get("remaining_items") is not None
+            else None
+        )
+        cleaned_def_edit: list[dict[str, str]] | None = (
+            _clean_deferred_items(payload["deferred_items"])
+            if "deferred_items" in payload and payload.get("deferred_items") is not None
+            else None
+        )
+        cleaned_stage_edit: str | None = None
+        if "current_stage" in payload and payload.get("current_stage") is not None:
+            cleaned_stage_edit = " ".join(
+                _clean_optional_text(payload.get("current_stage"), "current_stage", MAX_SUBTASK_CHARS).split()
+            )
+        final_rev_edit: bool | None = None
+        if "final_review" in payload and payload.get("final_review") is not None:
+            if not isinstance(payload["final_review"], bool):
+                raise ValidationError("final_review must be a boolean")
+            final_rev_edit = payload["final_review"]
+
         hash_input: dict[str, Any] = {
             "actor": actor,
             "action": action,
@@ -1228,6 +1987,15 @@ class ReviewStore:
         }
         if has_subtask:
             hash_input["subtask"] = cleaned_subtask
+        if has_map_edit:
+            hash_input["map_edit"] = {
+                "expected_state_version": exp_state_ver,
+                "done_items": cleaned_done_edit,
+                "remaining_items": cleaned_rem_edit,
+                "deferred_items": cleaned_def_edit,
+                "current_stage": cleaned_stage_edit,
+                "final_review": final_rev_edit,
+            }
         p_hash = _payload_digest(hash_input)
 
         if action == "done":
@@ -1250,6 +2018,15 @@ class ReviewStore:
                 if room_row is None:
                     raise NotFoundError(f"room not found: {room_id}")
 
+                room_proj_id: str | None = room_row["project_id"]
+                if expected_proj_id is not None and room_proj_id != expected_proj_id:
+                    raise ConflictError(
+                        "room_project_mismatch",
+                        f"room {room_id!r} does not belong to project {expected_proj_id!r}",
+                    )
+                if has_map_edit and not room_proj_id:
+                    raise ValidationError("project map fields can only be updated on a project review room")
+
                 # 1. Idempotency check BEFORE checking current ball ownership; must match payload AND original expected_turn_seq.
                 existing_turn = conn.execute(
                     "SELECT * FROM turns WHERE room_id = ? AND actor = ? AND request_id = ?",
@@ -1264,8 +2041,16 @@ class ReviewStore:
                         )
                     view = self._build_room_view(conn, room_row, include_turns=True)
                     turn_dict = self._turn_row_to_dict(existing_turn, include_details=True)
+                    res_replay: dict[str, Any] = {"turn": turn_dict, "room": view, "replayed": True}
+                    if room_proj_id:
+                        pr_rep = conn.execute(
+                            "SELECT * FROM projects WHERE project_id = ?",
+                            (room_proj_id,),
+                        ).fetchone()
+                        if pr_rep is not None:
+                            res_replay["project"] = self._build_project_view(conn, pr_rep, include_details=True)
                     conn.execute("COMMIT")
-                    return {"turn": turn_dict, "room": view, "replayed": True}
+                    return res_replay
 
                 # 2. Verify expected_turn_seq so a stale client cannot answer or close a newer turn.
                 current_turn_count = int(room_row["turn_count"])
@@ -1298,23 +2083,54 @@ class ReviewStore:
                 if current_ball == "reviewer" and actor != "reviewer":
                     raise ConflictError("not_your_turn", "ball is currently with reviewer")
 
-                # 4. Prevent closing the room while an unread human operator message exists.
-                if action == "done":
-                    latest_op_row = conn.execute(
-                        """
-                        SELECT COALESCE(MAX(message_id), 0) AS m
-                        FROM operator_messages
-                        WHERE room_id = ? AND COALESCE(message_kind, 'operator') = 'operator'
-                        """,
-                        (room_id,),
+                proj_row: sqlite3.Row | None = None
+                if room_proj_id:
+                    proj_row = conn.execute(
+                        "SELECT * FROM projects WHERE project_id = ?",
+                        (room_proj_id,),
                     ).fetchone()
+                    if proj_row is not None and has_map_edit:
+                        if proj_row["status"] == "completed":
+                            raise ConflictError("project_closed", "project is already completed")
+                        if int(proj_row["state_version"]) != exp_state_ver:
+                            raise ConflictError(
+                                "project_version_mismatch",
+                                (
+                                    f"expected project state_version {exp_state_ver}, "
+                                    f"current is {proj_row['state_version']}"
+                                ),
+                            )
+
+                # 4. Prevent closing the room while an unread human operator message exists (project-wide in projects).
+                if action == "done":
+                    if room_proj_id:
+                        latest_op_row = conn.execute(
+                            """
+                            SELECT COALESCE(MAX(message_id), 0) AS m
+                            FROM operator_messages
+                            WHERE (project_id = ? OR room_id = ?)
+                              AND COALESCE(message_kind, 'operator') = 'operator'
+                            """,
+                            (room_proj_id, room_id),
+                        ).fetchone()
+                        target_label = f"/p/{room_proj_id}"
+                    else:
+                        latest_op_row = conn.execute(
+                            """
+                            SELECT COALESCE(MAX(message_id), 0) AS m
+                            FROM operator_messages
+                            WHERE room_id = ? AND COALESCE(message_kind, 'operator') = 'operator'
+                            """,
+                            (room_id,),
+                        ).fetchone()
+                        target_label = room_id
                     latest_op_id = int(latest_op_row["m"]) if latest_op_row is not None else 0
                     if latest_op_id > seen_op_id:
                         raise ConflictError(
                             "unread_operator_message",
                             (
-                                f"operator posted message #{latest_op_id} in this room; "
-                                f"read 'status {room_id}' and pass --seen-operator-msg {latest_op_id} "
+                                f"operator posted message #{latest_op_id} in {target_label}; "
+                                f"read 'status {target_label}' and pass --seen-operator-msg {latest_op_id} "
                                 f"(seen_operator_msg_id={latest_op_id}) before closing"
                             ),
                         )
@@ -1326,6 +2142,64 @@ class ReviewStore:
                     if explicit_client
                     else (stored_client or ("Author" if actor == "developer" else "Reviewer"))
                 )
+
+                next_is_final = bool(room_row["is_final_review"])
+                next_map_snap_json: str | None = room_row["map_snapshot_json"]
+                if proj_row is not None and has_map_edit:
+                    cur_done = [str(x) for x in _safe_json_list(proj_row["done_items_json"])]
+                    cur_rem = [str(x) for x in _safe_json_list(proj_row["remaining_items_json"])]
+                    cur_def = [
+                        {"item": str(d.get("item", "")), "reason": str(d.get("reason", ""))}
+                        for d in _safe_json_list(proj_row["deferred_items_json"])
+                        if isinstance(d, dict)
+                    ]
+                    eff_done = cleaned_done_edit if cleaned_done_edit is not None else cur_done
+                    eff_rem = cleaned_rem_edit if cleaned_rem_edit is not None else cur_rem
+                    eff_def = cleaned_def_edit if cleaned_def_edit is not None else cur_def
+                    eff_stage = (
+                        cleaned_stage_edit
+                        if cleaned_stage_edit is not None
+                        else (cleaned_subtask if has_subtask else (proj_row["current_stage"] or ""))
+                    )
+                    if final_rev_edit is not None:
+                        next_is_final = final_rev_edit
+                    if not eff_done and not eff_rem and not eff_def:
+                        raise ValidationError("project map cannot have empty done_items and remaining_items")
+                    if next_is_final and len(eff_rem) > 0:
+                        raise ValidationError(
+                            "final_review requires remaining_items to be empty; move postponed tasks to deferred_items with a reason"
+                        )
+                    next_map_snap_json = json.dumps(
+                        {
+                            "goal": proj_row["goal"] or "",
+                            "current_stage": eff_stage,
+                            "done_items": eff_done,
+                            "remaining_items": eff_rem,
+                            "deferred_items": eff_def,
+                        },
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    )
+                    conn.execute(
+                        """
+                        UPDATE projects
+                        SET current_stage = ?, done_items_json = ?, remaining_items_json = ?,
+                            deferred_items_json = ?, state_version = state_version + 1, updated_at = ?
+                        WHERE project_id = ?
+                        """,
+                        (
+                            eff_stage,
+                            json.dumps(eff_done, ensure_ascii=False, separators=(",", ":")),
+                            json.dumps(eff_rem, ensure_ascii=False, separators=(",", ":")),
+                            json.dumps(eff_def, ensure_ascii=False, separators=(",", ":")),
+                            now,
+                            room_proj_id,
+                        ),
+                    )
+                    proj_row = conn.execute(
+                        "SELECT * FROM projects WHERE project_id = ?",
+                        (room_proj_id,),
+                    ).fetchone()
 
                 next_seq = current_turn_count + 1
                 conn.execute(
@@ -1357,27 +2231,94 @@ class ReviewStore:
                         f"""
                         UPDATE rooms
                         SET {role_col} = ?, subtask = ?, ball = ?, turn_count = ?,
+                            is_final_review = ?, map_snapshot_json = ?,
                             ball_claimed_turn_seq = NULL, ball_claimed_at = NULL,
-                            ball_activity_at = ?, timeout_notified_activity_at = NULL, timeout_message_id = NULL,
+                            ball_activity_at = ?, timeout_notified_activity_at = NULL,
+                            pickup_notified_activity_at = NULL, timeout_message_id = NULL, timeout_kind = NULL,
                             updated_at = ?, ball_updated_at = ?
                         WHERE room_id = ?
                         """,
-                        (client_name, next_subtask, ball_after, next_seq, now, now, now, room_id),
+                        (
+                            client_name,
+                            next_subtask,
+                            ball_after,
+                            next_seq,
+                            1 if next_is_final else 0,
+                            next_map_snap_json,
+                            now,
+                            now,
+                            now,
+                            room_id,
+                        ),
                     )
                 else:
                     conn.execute(
                         """
                         UPDATE rooms
                         SET subtask = ?, ball = ?, turn_count = ?,
+                            is_final_review = ?, map_snapshot_json = ?,
                             ball_claimed_turn_seq = NULL, ball_claimed_at = NULL,
-                            ball_activity_at = ?, timeout_notified_activity_at = NULL, timeout_message_id = NULL,
+                            ball_activity_at = ?, timeout_notified_activity_at = NULL,
+                            pickup_notified_activity_at = NULL, timeout_message_id = NULL, timeout_kind = NULL,
                             updated_at = ?, ball_updated_at = ?
                         WHERE room_id = ?
                         """,
-                        (next_subtask, ball_after, next_seq, now, now, now, room_id),
+                        (
+                            next_subtask,
+                            ball_after,
+                            next_seq,
+                            1 if next_is_final else 0,
+                            next_map_snap_json,
+                            now,
+                            now,
+                            now,
+                            room_id,
+                        ),
                     )
 
-                self._record_event(conn, room_id, f"turn_{action}", now, turn_seq=next_seq)
+                ev_type = f"turn_{action}"
+                if room_proj_id and proj_row is not None:
+                    if not proj_row[role_col] or (explicit_client and proj_row[role_col] != client_name):
+                        conn.execute(
+                            f"UPDATE projects SET {role_col} = ? WHERE project_id = ?",
+                            (client_name, room_proj_id),
+                        )
+                    if action == "done":
+                        rem_now = [str(x) for x in _safe_json_list(proj_row["remaining_items_json"])]
+                        completes_proj = bool(
+                            actor == "reviewer" and next_is_final and len(rem_now) == 0
+                        )
+                        if completes_proj:
+                            conn.execute(
+                                """
+                                UPDATE projects
+                                SET active_room_id = NULL, status = 'completed', completed_by = 'reviewer',
+                                    completion_summary = ?, current_stage = '',
+                                    state_version = state_version + 1, updated_at = ?, completed_at = ?
+                                WHERE project_id = ?
+                                """,
+                                (summary_primary, now, now, room_proj_id),
+                            )
+                            ev_type = "project_approved"
+                        else:
+                            conn.execute(
+                                """
+                                UPDATE projects
+                                SET active_room_id = CASE WHEN active_room_id = ? THEN NULL ELSE active_room_id END,
+                                    state_version = state_version + 1, updated_at = ?
+                                WHERE project_id = ?
+                                """,
+                                (room_id, now, room_proj_id),
+                            )
+
+                self._record_event(
+                    conn,
+                    room_id,
+                    ev_type,
+                    now,
+                    turn_seq=next_seq,
+                    project_id=room_proj_id,
+                )
                 updated_room = conn.execute(
                     "SELECT * FROM rooms WHERE room_id = ?", (room_id,)
                 ).fetchone()
@@ -1388,6 +2329,14 @@ class ReviewStore:
                 assert updated_room is not None and inserted_turn is not None
                 view = self._build_room_view(conn, updated_room, include_turns=True)
                 turn_dict = self._turn_row_to_dict(inserted_turn, include_details=True)
+                proj_view_out: dict[str, Any] | None = None
+                if room_proj_id:
+                    pr_after = conn.execute(
+                        "SELECT * FROM projects WHERE project_id = ?",
+                        (room_proj_id,),
+                    ).fetchone()
+                    if pr_after is not None:
+                        proj_view_out = self._build_project_view(conn, pr_after, include_details=True)
                 self._sync_next_timeout_deadline_from_conn(conn)
                 conn.execute("COMMIT")
             except Exception:
@@ -1400,14 +2349,18 @@ class ReviewStore:
             self._bump_write_gen_and_notify()
 
         LOGGER.info(
-            "turn_added room_id=%s seq=%d actor=%s action=%s ball=%s",
+            "turn_added room_id=%s project_id=%s seq=%d actor=%s action=%s ball=%s",
             room_id,
+            room_proj_id,
             turn_dict["seq"],
             actor,
             action,
             ball_after,
         )
-        return {"turn": turn_dict, "room": view, "replayed": False}
+        out: dict[str, Any] = {"turn": turn_dict, "room": view, "replayed": False}
+        if proj_view_out is not None:
+            out["project"] = proj_view_out
+        return out
 
     def update_progress(
         self,
@@ -1446,6 +2399,54 @@ class ReviewStore:
         if explicit_client:
             explicit_client = " ".join(explicit_client.split())
 
+        expected_proj_id = payload.get("project_id")
+        if expected_proj_id is not None:
+            if not isinstance(expected_proj_id, str) or not expected_proj_id.strip():
+                raise ValidationError("project_id must be a non-empty string")
+            expected_proj_id = expected_proj_id.strip()
+
+        has_map_edit = any(
+            k in payload and payload.get(k) is not None
+            for k in ("done_items", "remaining_items", "deferred_items", "current_stage", "final_review")
+        )
+        raw_exp_state_ver = payload.get("expected_state_version")
+        exp_state_ver: int | None = None
+        if raw_exp_state_ver is not None:
+            if not _is_strict_non_negative_int(raw_exp_state_ver):
+                raise ValidationError("expected_state_version must be a non-negative integer")
+            exp_state_ver = int(raw_exp_state_ver)
+        if has_map_edit:
+            if actor != "developer":
+                raise ValidationError("only author can update project map")
+            if exp_state_ver is None:
+                raise ValidationError("expected_state_version is required when updating project map")
+
+        cleaned_done_edit: list[str] | None = (
+            _clean_map_items(payload["done_items"], "done_items", allow_empty=True)
+            if "done_items" in payload and payload.get("done_items") is not None
+            else None
+        )
+        cleaned_rem_edit: list[str] | None = (
+            _clean_map_items(payload["remaining_items"], "remaining_items", allow_empty=True)
+            if "remaining_items" in payload and payload.get("remaining_items") is not None
+            else None
+        )
+        cleaned_def_edit: list[dict[str, str]] | None = (
+            _clean_deferred_items(payload["deferred_items"])
+            if "deferred_items" in payload and payload.get("deferred_items") is not None
+            else None
+        )
+        cleaned_stage_edit: str | None = None
+        if "current_stage" in payload and payload.get("current_stage") is not None:
+            cleaned_stage_edit = " ".join(
+                _clean_optional_text(payload.get("current_stage"), "current_stage", MAX_SUBTASK_CHARS).split()
+            )
+        final_rev_edit: bool | None = None
+        if "final_review" in payload and payload.get("final_review") is not None:
+            if not isinstance(payload["final_review"], bool):
+                raise ValidationError("final_review must be a boolean")
+            final_rev_edit = payload["final_review"]
+
         now = self._clock()
         role_flag = "author" if actor == "developer" else "reviewer"
         with self._cond:
@@ -1457,6 +2458,15 @@ class ReviewStore:
                 ).fetchone()
                 if room_row is None:
                     raise NotFoundError(f"room not found: {room_id}")
+
+                room_proj_id: str | None = room_row["project_id"]
+                if expected_proj_id is not None and room_proj_id != expected_proj_id:
+                    raise ConflictError(
+                        "room_project_mismatch",
+                        f"room {room_id!r} does not belong to project {expected_proj_id!r}",
+                    )
+                if has_map_edit and not room_proj_id:
+                    raise ValidationError("project map fields can only be updated on a project review room")
 
                 current_ball = room_row["ball"]
                 if current_ball == "done":
@@ -1487,6 +2497,24 @@ class ReviewStore:
                 if current_ball == "reviewer" and actor != "reviewer":
                     raise ConflictError("not_your_turn", "ball is currently with reviewer")
 
+                proj_row: sqlite3.Row | None = None
+                if room_proj_id:
+                    proj_row = conn.execute(
+                        "SELECT * FROM projects WHERE project_id = ?",
+                        (room_proj_id,),
+                    ).fetchone()
+                    if proj_row is not None and has_map_edit:
+                        if proj_row["status"] == "completed":
+                            raise ConflictError("project_closed", "project is already completed")
+                        if int(proj_row["state_version"]) != exp_state_ver:
+                            raise ConflictError(
+                                "project_version_mismatch",
+                                (
+                                    f"expected project state_version {exp_state_ver}, "
+                                    f"current is {proj_row['state_version']}"
+                                ),
+                            )
+
                 role_col = "developer_client" if actor == "developer" else "reviewer_client"
                 stored_client = room_row[role_col]
                 next_client = explicit_client if explicit_client else stored_client
@@ -1501,25 +2529,101 @@ class ReviewStore:
                 next_claimed_at = now if should_claim else room_row["ball_claimed_at"]
                 next_subtask = cleaned_subtask if has_subtask else (room_row["subtask"] or "")
 
+                next_is_final = bool(room_row["is_final_review"])
+                next_map_snap_json: str | None = room_row["map_snapshot_json"]
+                map_changed = False
+                if proj_row is not None and has_map_edit:
+                    cur_done = [str(x) for x in _safe_json_list(proj_row["done_items_json"])]
+                    cur_rem = [str(x) for x in _safe_json_list(proj_row["remaining_items_json"])]
+                    cur_def = [
+                        {"item": str(d.get("item", "")), "reason": str(d.get("reason", ""))}
+                        for d in _safe_json_list(proj_row["deferred_items_json"])
+                        if isinstance(d, dict)
+                    ]
+                    eff_done = cleaned_done_edit if cleaned_done_edit is not None else cur_done
+                    eff_rem = cleaned_rem_edit if cleaned_rem_edit is not None else cur_rem
+                    eff_def = cleaned_def_edit if cleaned_def_edit is not None else cur_def
+                    eff_stage = (
+                        cleaned_stage_edit
+                        if cleaned_stage_edit is not None
+                        else (proj_row["current_stage"] or "")
+                    )
+                    if final_rev_edit is not None:
+                        next_is_final = final_rev_edit
+                    if not eff_done and not eff_rem and not eff_def:
+                        raise ValidationError("project map cannot have empty done_items and remaining_items")
+                    if next_is_final and len(eff_rem) > 0:
+                        raise ValidationError(
+                            "final_review requires remaining_items to be empty; move postponed tasks to deferred_items with a reason"
+                        )
+                    next_map_snap_json = json.dumps(
+                        {
+                            "goal": proj_row["goal"] or "",
+                            "current_stage": eff_stage,
+                            "done_items": eff_done,
+                            "remaining_items": eff_rem,
+                            "deferred_items": eff_def,
+                        },
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    )
+                    conn.execute(
+                        """
+                        UPDATE projects
+                        SET current_stage = ?, done_items_json = ?, remaining_items_json = ?,
+                            deferred_items_json = ?, state_version = state_version + 1, updated_at = ?
+                        WHERE project_id = ?
+                        """,
+                        (
+                            eff_stage,
+                            json.dumps(eff_done, ensure_ascii=False, separators=(",", ":")),
+                            json.dumps(eff_rem, ensure_ascii=False, separators=(",", ":")),
+                            json.dumps(eff_def, ensure_ascii=False, separators=(",", ":")),
+                            now,
+                            room_proj_id,
+                        ),
+                    )
+                    map_changed = True
+
                 name_changed = bool(explicit_client and next_client != stored_client)
                 subtask_changed = bool(has_subtask and next_subtask != (room_row["subtask"] or ""))
-                was_timed_out = room_row["timeout_notified_activity_at"] is not None
-                changed = should_claim or name_changed or subtask_changed or was_timed_out
+                was_timed_out = (
+                    room_row["timeout_notified_activity_at"] is not None
+                    or room_row["pickup_notified_activity_at"] is not None
+                )
+                changed = should_claim or name_changed or subtask_changed or was_timed_out or map_changed
 
                 if changed:
                     conn.execute(
                         f"""
                         UPDATE rooms
-                        SET {role_col} = ?, subtask = ?, ball_claimed_turn_seq = ?, ball_claimed_at = ?,
-                            ball_activity_at = ?, timeout_notified_activity_at = NULL, timeout_message_id = NULL,
+                        SET {role_col} = ?, subtask = ?, is_final_review = ?, map_snapshot_json = ?,
+                            ball_claimed_turn_seq = ?, ball_claimed_at = ?,
+                            ball_activity_at = ?, timeout_notified_activity_at = NULL,
+                            pickup_notified_activity_at = NULL, timeout_message_id = NULL, timeout_kind = NULL,
                             updated_at = ?
                         WHERE room_id = ?
                         """,
-                        (next_client, next_subtask, next_claimed_seq, next_claimed_at, now, now, room_id),
+                        (
+                            next_client,
+                            next_subtask,
+                            1 if next_is_final else 0,
+                            next_map_snap_json,
+                            next_claimed_seq,
+                            next_claimed_at,
+                            now,
+                            now,
+                            room_id,
+                        ),
                     )
+                    if room_proj_id and name_changed:
+                        conn.execute(
+                            f"UPDATE projects SET {role_col} = ? WHERE project_id = ?",
+                            (next_client, room_proj_id),
+                        )
                     ev_type = (
                         "ball_claimed"
-                        if (should_claim and not subtask_changed and not was_timed_out)
+                        if (should_claim and not subtask_changed and not was_timed_out and not map_changed)
                         else "progress_updated"
                     )
                     self._record_event(
@@ -1528,6 +2632,7 @@ class ReviewStore:
                         ev_type,
                         now,
                         turn_seq=current_turn_count,
+                        project_id=room_proj_id,
                     )
                 else:
                     conn.execute(
@@ -1540,6 +2645,14 @@ class ReviewStore:
                 ).fetchone()
                 assert updated_room is not None
                 view = self._build_room_view(conn, updated_room, include_turns=True)
+                proj_view_out: dict[str, Any] | None = None
+                if room_proj_id:
+                    pr_after = conn.execute(
+                        "SELECT * FROM projects WHERE project_id = ?",
+                        (room_proj_id,),
+                    ).fetchone()
+                    if pr_after is not None:
+                        proj_view_out = self._build_project_view(conn, pr_after, include_details=True)
                 self._sync_next_timeout_deadline_from_conn(conn)
                 conn.execute("COMMIT")
             except Exception:
@@ -1560,7 +2673,10 @@ class ReviewStore:
             view["work_state"],
             view["subtask"],
         )
-        return {"room": view, "changed": changed}
+        out_res: dict[str, Any] = {"room": view, "changed": changed}
+        if proj_view_out is not None:
+            out_res["project"] = proj_view_out
+        return out_res
 
     def add_operator_message(
         self,
@@ -1611,10 +2727,17 @@ class ReviewStore:
                 if room_row is None:
                     raise NotFoundError(f"room not found: {room_id}")
 
-                existing = conn.execute(
-                    "SELECT * FROM operator_messages WHERE room_id = ? AND request_id = ?",
-                    (room_id, request_id),
-                ).fetchone()
+                room_proj_id: str | None = room_row["project_id"]
+                if room_proj_id:
+                    existing = conn.execute(
+                        "SELECT * FROM operator_messages WHERE project_id = ? AND request_id = ?",
+                        (room_proj_id, request_id),
+                    ).fetchone()
+                else:
+                    existing = conn.execute(
+                        "SELECT * FROM operator_messages WHERE room_id = ? AND project_id IS NULL AND request_id = ?",
+                        (room_id, request_id),
+                    ).fetchone()
                 if existing is not None:
                     stored_hash = existing["payload_hash"]
                     stored_target = existing["target_role"]
@@ -1639,8 +2762,16 @@ class ReviewStore:
                         )
                     view = self._build_room_view(conn, room_row, include_turns=True)
                     msg_dict = self._operator_msg_row_to_dict(existing)
+                    out_rep: dict[str, Any] = {"message": msg_dict, "room": view, "replayed": True}
+                    if room_proj_id:
+                        pr_r = conn.execute(
+                            "SELECT * FROM projects WHERE project_id = ?",
+                            (room_proj_id,),
+                        ).fetchone()
+                        if pr_r is not None:
+                            out_rep["project"] = self._build_project_view(conn, pr_r, include_details=True)
                     conn.execute("COMMIT")
-                    return {"message": msg_dict, "room": view, "replayed": True}
+                    return out_rep
 
                 if room_row["ball"] == "done":
                     raise ConflictError("room_closed", "review room is already completed")
@@ -1653,16 +2784,29 @@ class ReviewStore:
                 )
 
                 after_seq = int(room_row["turn_count"])
+                after_rev_num = int(room_row["review_number"] or 0) if room_proj_id else 0
                 cur = conn.execute(
                     """
                     INSERT INTO operator_messages (
-                        room_id, after_turn_seq, author_name, target_role, text, request_id, payload_hash, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        room_id, project_id, after_turn_seq, after_review_number,
+                        author_name, target_role, text, request_id, payload_hash, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (room_id, after_seq, author_name, target_role, text, request_id, p_hash, now),
+                    (
+                        room_id,
+                        room_proj_id,
+                        after_seq,
+                        after_rev_num,
+                        author_name,
+                        target_role,
+                        text,
+                        request_id,
+                        p_hash,
+                        now,
+                    ),
                 )
                 msg_id = int(cur.lastrowid)
-                self._record_event(conn, room_id, "operator_message", now)
+                self._record_event(conn, room_id, "operator_message", now, project_id=room_proj_id)
                 updated_room = conn.execute(
                     "SELECT * FROM rooms WHERE room_id = ?", (room_id,)
                 ).fetchone()
@@ -1672,6 +2816,14 @@ class ReviewStore:
                 assert updated_room is not None and inserted_msg is not None
                 view = self._build_room_view(conn, updated_room, include_turns=True)
                 msg_dict = self._operator_msg_row_to_dict(inserted_msg)
+                proj_view_msg: dict[str, Any] | None = None
+                if room_proj_id:
+                    pr_m = conn.execute(
+                        "SELECT * FROM projects WHERE project_id = ?",
+                        (room_proj_id,),
+                    ).fetchone()
+                    if pr_m is not None:
+                        proj_view_msg = self._build_project_view(conn, pr_m, include_details=True)
                 self._sync_next_timeout_deadline_from_conn(conn)
                 conn.execute("COMMIT")
             except Exception:
@@ -1689,7 +2841,1457 @@ class ReviewStore:
             msg_dict["id"],
             msg_dict["after_turn_seq"],
         )
-        return {"message": msg_dict, "room": view, "replayed": False}
+        out_msg: dict[str, Any] = {"message": msg_dict, "room": view, "replayed": False}
+        if proj_view_msg is not None:
+            out_msg["project"] = proj_view_msg
+        return out_msg
+
+    def create_project(
+        self,
+        payload: dict[str, Any],
+        token: str | None = None,
+        require_auth: bool = False,
+    ) -> dict[str, Any]:
+        """Create a multi-review project with an explicit roadmap (`goal`, `done_items`, `remaining_items`)."""
+        if require_auth:
+            self.verify_token(token)
+        title = _clean_required_line(payload.get("title"), "title", MAX_TITLE_CHARS)
+        goal = _clean_required_line(payload.get("goal"), "goal", MAX_GOAL_CHARS)
+        done_items = (
+            _clean_map_items(payload.get("done_items"), "done_items", allow_empty=True)
+            if payload.get("done_items") is not None
+            else []
+        )
+        remaining_items = _clean_map_items(
+            payload.get("remaining_items"),
+            "remaining_items",
+            allow_empty=True,
+        )
+        deferred_items = _clean_deferred_items(payload.get("deferred_items"))
+
+        raw_final_rev = payload.get("final_review", False)
+        if not isinstance(raw_final_rev, bool):
+            raise ValidationError("final_review must be a boolean")
+
+        initial_turn = payload.get("initial_turn")
+        if initial_turn is None and not remaining_items:
+            raise ValidationError("remaining_items must contain at least one item when starting a project")
+        if not done_items and not remaining_items and not deferred_items:
+            raise ValidationError("project map must contain at least one item")
+        if raw_final_rev and len(remaining_items) > 0:
+            raise ValidationError(
+                "final_review requires remaining_items to be empty; move postponed tasks to deferred_items with a reason"
+            )
+
+        raw_init_subtask = _clean_optional_text(
+            payload.get("subtask"),
+            "subtask",
+            MAX_SUBTASK_CHARS,
+        )
+        cleaned_init_subtask = " ".join(raw_init_subtask.split()) if raw_init_subtask else ""
+        cleaned_rev_title = _clean_optional_text(
+            payload.get("review_title"),
+            "review_title",
+            MAX_TITLE_CHARS,
+        )
+        raw_stage = _clean_optional_text(
+            payload.get("current_stage") or payload.get("subtask"),
+            "current_stage",
+            MAX_SUBTASK_CHARS,
+        )
+        current_stage = (
+            " ".join(raw_stage.split())
+            if raw_stage
+            else (remaining_items[0] if remaining_items else "")
+        )
+        developer_client = _clean_required_line(
+            payload.get("developer_client") or "Author",
+            "developer_client",
+            MAX_CLIENT_CHARS,
+        )
+        reviewer_client = _clean_optional_text(
+            payload.get("reviewer_client"),
+            "reviewer_client",
+            MAX_CLIENT_CHARS,
+        )
+        if reviewer_client:
+            reviewer_client = " ".join(reviewer_client.split())
+
+        explicit_pid = payload.get("project_id")
+        if explicit_pid is not None:
+            if not isinstance(explicit_pid, str) or not ROOM_ID_RE.match(explicit_pid.strip()):
+                raise ValidationError("project_id must match [A-Za-z0-9._-]{2,64}")
+            explicit_pid = explicit_pid.strip()
+
+        explicit_rid = payload.get("room_id")
+        if explicit_rid is not None:
+            if not isinstance(explicit_rid, str) or not ROOM_ID_RE.match(explicit_rid.strip()):
+                raise ValidationError("room_id must match [A-Za-z0-9._-]{2,64}")
+            explicit_rid = explicit_rid.strip()
+
+        create_req_id = _clean_optional_request_id(payload.get("request_id"))
+        parsed_initial: tuple[str, str, str, str, str] | None = None
+        if initial_turn is not None:
+            if not isinstance(initial_turn, dict):
+                raise ValidationError("initial_turn must be an object")
+            act = str(initial_turn.get("action") or "review").strip()
+            if act not in ("review", "ask_operator"):
+                raise ValidationError("initial project review action must be 'review' or 'ask_operator'")
+            s_primary = _clean_required_line(
+                initial_turn.get("summary_primary"),
+                "summary_primary",
+                MAX_SUMMARY_CHARS,
+            )
+            s_next = _clean_required_line(
+                initial_turn.get("summary_next"),
+                "summary_next",
+                MAX_SUMMARY_CHARS,
+            )
+            details = _clean_optional_text(
+                initial_turn.get("details"),
+                "details",
+                MAX_DETAILS_CHARS,
+            )
+            init_req_id = _clean_optional_request_id(initial_turn.get("request_id"))
+            if create_req_id is None and init_req_id is not None:
+                create_req_id = init_req_id
+            parsed_initial = (
+                act,
+                s_primary,
+                s_next,
+                details,
+                init_req_id or create_req_id or f"init-{uuid.uuid4().hex}",
+            )
+
+        create_hash = _payload_digest(
+            {
+                "op": "create_project",
+                "project_id": explicit_pid,
+                "room_id": explicit_rid,
+                "title": title,
+                "review_title": cleaned_rev_title or "",
+                "goal": goal,
+                "current_stage": current_stage,
+                "subtask": cleaned_init_subtask,
+                "developer_client": developer_client,
+                "reviewer_client": reviewer_client,
+                "done_items": done_items,
+                "remaining_items": remaining_items,
+                "deferred_items": deferred_items,
+                "final_review": raw_final_rev,
+                "initial_turn": (
+                    {
+                        "action": parsed_initial[0],
+                        "summary_primary": parsed_initial[1],
+                        "summary_next": parsed_initial[2],
+                        "details": parsed_initial[3],
+                    }
+                    if parsed_initial is not None
+                    else None
+                ),
+            }
+        )
+
+        now = self._clock()
+        replayed = False
+        with self._cond:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                if create_req_id is not None:
+                    prior_proj = conn.execute(
+                        "SELECT * FROM projects WHERE create_request_id = ?",
+                        (create_req_id,),
+                    ).fetchone()
+                    if prior_proj is not None:
+                        if prior_proj["create_payload_hash"] != create_hash:
+                            raise ConflictError(
+                                "idempotency_key_mismatch",
+                                "request_id was already used with different project creation parameters",
+                            )
+                        pview = self._build_project_view(conn, prior_proj, include_details=True)
+                        conn.execute("COMMIT")
+                        replayed = True
+                        return pview
+
+                if explicit_pid is not None:
+                    exists_p = conn.execute(
+                        "SELECT 1 FROM projects WHERE project_id = ?",
+                        (explicit_pid,),
+                    ).fetchone()
+                    if exists_p is not None:
+                        raise ConflictError("project_exists", f"project already exists: {explicit_pid}")
+                    project_id = explicit_pid
+                else:
+                    project_id = self._generate_unique_project_id(conn)
+
+                room_id: str | None = None
+                if parsed_initial is not None:
+                    if explicit_rid is not None:
+                        exists_r = conn.execute(
+                            "SELECT 1 FROM rooms WHERE room_id = ?",
+                            (explicit_rid,),
+                        ).fetchone()
+                        if exists_r is not None:
+                            raise ConflictError("room_exists", f"room already exists: {explicit_rid}")
+                        room_id = explicit_rid
+                    else:
+                        room_id = self._generate_unique_room_id(conn)
+
+                conn.execute(
+                    """
+                    INSERT INTO projects (
+                        project_id, title, goal, current_stage, developer_client, reviewer_client,
+                        status, completed_by, completion_summary,
+                        done_items_json, remaining_items_json, deferred_items_json,
+                        review_count, active_room_id, state_version, event_seq,
+                        create_request_id, create_payload_hash, created_at, updated_at, completed_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'active', NULL, '', ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, NULL)
+                    """,
+                    (
+                        project_id,
+                        title,
+                        goal,
+                        current_stage,
+                        developer_client,
+                        reviewer_client,
+                        json.dumps(done_items, ensure_ascii=False, separators=(",", ":")),
+                        json.dumps(remaining_items, ensure_ascii=False, separators=(",", ":")),
+                        json.dumps(deferred_items, ensure_ascii=False, separators=(",", ":")),
+                        1 if room_id is not None else 0,
+                        room_id,
+                        create_req_id,
+                        create_hash if create_req_id is not None else None,
+                        now,
+                        now,
+                    ),
+                )
+
+                if parsed_initial is not None and room_id is not None:
+                    act, s_primary, s_next, details, turn_req_id = parsed_initial
+                    initial_ball = "reviewer" if act == "review" else "operator_dev"
+                    map_snap_str = json.dumps(
+                        {
+                            "goal": goal,
+                            "current_stage": current_stage,
+                            "done_items": done_items,
+                            "remaining_items": remaining_items,
+                            "deferred_items": deferred_items,
+                        },
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    )
+                    room_title = cleaned_rev_title or f"{title} · Ревью № 1"
+                    eff_init_subtask = cleaned_init_subtask or current_stage
+                    conn.execute(
+                        """
+                        INSERT INTO rooms (
+                            room_id, title, subtask, developer_client, reviewer_client,
+                            ball, turn_count, ball_claimed_turn_seq, ball_claimed_at,
+                            ball_activity_at, timeout_notified_activity_at, pickup_notified_activity_at,
+                            timeout_message_id, timeout_kind,
+                            project_id, review_number, is_final_review, map_snapshot_json,
+                            event_seq, create_request_id, create_payload_hash,
+                            created_at, updated_at, ball_updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, 1, NULL, NULL, ?, NULL, NULL, NULL, NULL, ?, 1, ?, ?, 0, NULL, NULL, ?, ?, ?)
+                        """,
+                        (
+                            room_id,
+                            room_title,
+                            eff_init_subtask,
+                            developer_client,
+                            reviewer_client,
+                            initial_ball,
+                            now,
+                            project_id,
+                            1 if raw_final_rev else 0,
+                            map_snap_str,
+                            now,
+                            now,
+                            now,
+                        ),
+                    )
+                    t_hash = _payload_digest(
+                        {
+                            "actor": "developer",
+                            "action": act,
+                            "summary_primary": s_primary,
+                            "summary_next": s_next,
+                            "details": details,
+                        }
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO turns (
+                            room_id, seq, actor, client_name, action, ball_after,
+                            summary_primary, summary_next, details, request_id, payload_hash, created_at
+                        ) VALUES (?, 1, 'developer', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            room_id,
+                            developer_client,
+                            act,
+                            initial_ball,
+                            s_primary,
+                            s_next,
+                            details,
+                            turn_req_id,
+                            t_hash,
+                            now,
+                        ),
+                    )
+                    self._record_event(
+                        conn,
+                        room_id,
+                        "review_started",
+                        now,
+                        turn_seq=1,
+                        project_id=project_id,
+                    )
+                else:
+                    self._record_event(
+                        conn,
+                        None,
+                        "project_created",
+                        now,
+                        project_id=project_id,
+                    )
+
+                p_row = conn.execute(
+                    "SELECT * FROM projects WHERE project_id = ?",
+                    (project_id,),
+                ).fetchone()
+                assert p_row is not None
+                pview = self._build_project_view(conn, p_row, include_details=True)
+                self._sync_next_timeout_deadline_from_conn(conn)
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+            if not replayed:
+                self._refresh_deadline_db_sig()
+                self._bump_write_gen_and_notify()
+
+        LOGGER.info(
+            "project_created project_id=%s author=%s phase=%s",
+            pview["project_id"],
+            developer_client,
+            pview["phase"],
+        )
+        return pview
+
+    def join_project(
+        self,
+        project_id: str,
+        payload: dict[str, Any],
+        token: str | None = None,
+        require_auth: bool = False,
+    ) -> dict[str, Any]:
+        """Register participant on a project without bumping `state_version`, optionally claiming active review."""
+        if require_auth:
+            self.verify_token(token)
+        client_name = _clean_required_line(
+            payload.get("client_name") or "Reviewer",
+            "client_name",
+            MAX_CLIENT_CHARS,
+        )
+        requested_role = payload.get("role")
+        if requested_role is not None:
+            requested_role = normalize_role(requested_role, "role")
+        else:
+            requested_role = "reviewer"
+        raw_claim = payload.get("claim", True)
+        if not isinstance(raw_claim, bool):
+            raise ValidationError("claim must be a boolean")
+        has_subtask = "subtask" in payload and payload.get("subtask") is not None
+        new_subtask = ""
+        if has_subtask:
+            new_subtask = _clean_optional_text(payload.get("subtask"), "subtask", MAX_SUBTASK_CHARS)
+            if new_subtask:
+                new_subtask = " ".join(new_subtask.split())
+
+        now = self._clock()
+        col = "reviewer_client" if requested_role == "reviewer" else "developer_client"
+        with self._cond:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                p_row = conn.execute(
+                    "SELECT * FROM projects WHERE project_id = ?",
+                    (project_id,),
+                ).fetchone()
+                if p_row is None:
+                    raise NotFoundError(f"project not found: {project_id}")
+
+                proj_name_changed = p_row[col] != client_name
+                active_rid: str | None = p_row["active_room_id"]
+                ar_row = (
+                    conn.execute("SELECT * FROM rooms WHERE room_id = ?", (active_rid,)).fetchone()
+                    if active_rid
+                    else None
+                )
+                if ar_row is not None and ar_row["ball"] == "done":
+                    ar_row = None
+                    active_rid = None
+
+                room_changed = False
+                reset_activity = False
+                if ar_row is not None and active_rid is not None:
+                    cur_turn = int(ar_row["turn_count"])
+                    cur_claimed_seq = ar_row["ball_claimed_turn_seq"]
+                    should_claim = bool(
+                        raw_claim
+                        and ar_row["ball"] == requested_role
+                        and (cur_claimed_seq is None or int(cur_claimed_seq) != cur_turn)
+                    )
+                    can_edit_subtask = has_subtask and ar_row["ball"] in (
+                        requested_role,
+                        own_pause_ball(requested_role),
+                    )
+                    subtask_changed = bool(can_edit_subtask and (ar_row["subtask"] or "") != new_subtask)
+                    reset_activity = bool(ar_row["ball"] == requested_role)
+                    was_timed_out = bool(
+                        reset_activity
+                        and (
+                            ar_row["timeout_notified_activity_at"] is not None
+                            or ar_row["pickup_notified_activity_at"] is not None
+                        )
+                    )
+                    room_name_changed = ar_row[col] != client_name
+                    room_changed = room_name_changed or should_claim or subtask_changed or was_timed_out
+                    if room_changed:
+                        next_claimed_seq = cur_turn if should_claim else cur_claimed_seq
+                        next_claimed_at = now if should_claim else ar_row["ball_claimed_at"]
+                        next_subtask = new_subtask if can_edit_subtask else (ar_row["subtask"] or "")
+                        if reset_activity:
+                            conn.execute(
+                                f"""
+                                UPDATE rooms
+                                SET {col} = ?, subtask = ?, ball_claimed_turn_seq = ?, ball_claimed_at = ?,
+                                    ball_activity_at = ?, timeout_notified_activity_at = NULL,
+                                    pickup_notified_activity_at = NULL, timeout_message_id = NULL, timeout_kind = NULL,
+                                    updated_at = ?
+                                WHERE room_id = ?
+                                """,
+                                (client_name, next_subtask, next_claimed_seq, next_claimed_at, now, now, active_rid),
+                            )
+                        else:
+                            conn.execute(
+                                f"""
+                                UPDATE rooms
+                                SET {col} = ?, subtask = ?, ball_claimed_turn_seq = ?, ball_claimed_at = ?, updated_at = ?
+                                WHERE room_id = ?
+                                """,
+                                (client_name, next_subtask, next_claimed_seq, next_claimed_at, now, active_rid),
+                            )
+                    elif reset_activity:
+                        conn.execute(
+                            "UPDATE rooms SET ball_activity_at = ? WHERE room_id = ?",
+                            (now, active_rid),
+                        )
+
+                if proj_name_changed:
+                    conn.execute(
+                        f"UPDATE projects SET {col} = ?, updated_at = ? WHERE project_id = ?",
+                        (client_name, now, project_id),
+                    )
+                any_changed = proj_name_changed or room_changed
+                if any_changed:
+                    self._record_event(
+                        conn,
+                        active_rid,
+                        f"{requested_role}_joined",
+                        now,
+                        project_id=project_id,
+                    )
+
+                updated_p = conn.execute(
+                    "SELECT * FROM projects WHERE project_id = ?",
+                    (project_id,),
+                ).fetchone()
+                assert updated_p is not None
+                pview = self._build_project_view(conn, updated_p, include_details=True)
+                if any_changed or reset_activity:
+                    self._sync_next_timeout_deadline_from_conn(conn)
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+            if any_changed or reset_activity:
+                self._refresh_deadline_db_sig()
+            if any_changed:
+                self._bump_write_gen_and_notify()
+
+        return {
+            "role": requested_role,
+            "project": pview,
+            "room": pview["active_room"],
+        }
+
+    def start_project_review(
+        self,
+        project_id: str,
+        payload: dict[str, Any],
+        token: str | None = None,
+        require_auth: bool = False,
+    ) -> dict[str, Any]:
+        """Atomically open the next review room in a project with its first turn and updated project map."""
+        if require_auth:
+            self.verify_token(token)
+        raw_exp_ver = payload.get("expected_state_version")
+        if raw_exp_ver is None:
+            raise ValidationError("expected_state_version is required")
+        if not _is_strict_non_negative_int(raw_exp_ver):
+            raise ValidationError("expected_state_version must be a non-negative integer")
+        exp_state_ver = int(raw_exp_ver)
+
+        if payload.get("done_items") is None or payload.get("remaining_items") is None:
+            raise ValidationError("done_items and remaining_items are required when opening a project review")
+        done_items = _clean_map_items(payload.get("done_items"), "done_items", allow_empty=True)
+        remaining_items = _clean_map_items(payload.get("remaining_items"), "remaining_items", allow_empty=True)
+        has_def = "deferred_items" in payload and payload.get("deferred_items") is not None
+        deferred_items_in = _clean_deferred_items(payload.get("deferred_items")) if has_def else None
+
+        raw_final_rev = payload.get("final_review", False)
+        if not isinstance(raw_final_rev, bool):
+            raise ValidationError("final_review must be a boolean")
+        if raw_final_rev and len(remaining_items) > 0:
+            raise ValidationError(
+                "final_review requires remaining_items to be empty; move postponed tasks to deferred_items with a reason"
+            )
+
+        initial_turn = payload.get("initial_turn")
+        if not isinstance(initial_turn, dict):
+            raise ValidationError("initial_turn with summary_primary and summary_next is required to open a project review")
+        act = str(initial_turn.get("action") or "review").strip()
+        if act not in ("review", "ask_operator"):
+            raise ValidationError("project review initial action must be 'review' or 'ask_operator'")
+        s_primary = _clean_required_line(
+            initial_turn.get("summary_primary"),
+            "summary_primary",
+            MAX_SUMMARY_CHARS,
+        )
+        s_next = _clean_required_line(
+            initial_turn.get("summary_next"),
+            "summary_next",
+            MAX_SUMMARY_CHARS,
+        )
+        details = _clean_optional_text(
+            initial_turn.get("details"),
+            "details",
+            MAX_DETAILS_CHARS,
+        )
+
+        explicit_title = _clean_optional_text(payload.get("title"), "title", MAX_TITLE_CHARS)
+        raw_subtask = _clean_optional_text(payload.get("subtask"), "subtask", MAX_SUBTASK_CHARS)
+        cleaned_subtask = " ".join(raw_subtask.split()) if raw_subtask else ""
+        raw_stage = _clean_optional_text(payload.get("current_stage"), "current_stage", MAX_SUBTASK_CHARS)
+        cleaned_stage = " ".join(raw_stage.split()) if raw_stage else ""
+        explicit_client = _clean_optional_text(
+            payload.get("developer_client") or payload.get("client_name"),
+            "developer_client",
+            MAX_CLIENT_CHARS,
+        )
+        if explicit_client:
+            explicit_client = " ".join(explicit_client.split())
+
+        explicit_rid = payload.get("room_id")
+        if explicit_rid is not None:
+            if not isinstance(explicit_rid, str) or not ROOM_ID_RE.match(explicit_rid.strip()):
+                raise ValidationError("room_id must match [A-Za-z0-9._-]{2,64}")
+            explicit_rid = explicit_rid.strip()
+
+        req_id = _clean_request_id(payload.get("request_id") or initial_turn.get("request_id"))
+        req_hash = _payload_digest(
+            {
+                "op": "start_project_review",
+                "project_id": project_id,
+                "expected_state_version": exp_state_ver,
+                "room_id": explicit_rid,
+                "title": explicit_title or "",
+                "subtask": cleaned_subtask,
+                "current_stage": cleaned_stage,
+                "done_items": done_items,
+                "remaining_items": remaining_items,
+                "deferred_items": deferred_items_in,
+                "final_review": raw_final_rev,
+                "initial_turn": {
+                    "action": act,
+                    "summary_primary": s_primary,
+                    "summary_next": s_next,
+                    "details": details,
+                },
+            }
+        )
+
+        now = self._clock()
+        replayed = False
+        with self._cond:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                p_row = conn.execute(
+                    "SELECT * FROM projects WHERE project_id = ?",
+                    (project_id,),
+                ).fetchone()
+                if p_row is None:
+                    raise NotFoundError(f"project not found: {project_id}")
+
+                # 1. Idempotency check BEFORE status / active_room / state_version checks!
+                prior_room = conn.execute(
+                    "SELECT * FROM rooms WHERE create_request_id = ?",
+                    (req_id,),
+                ).fetchone()
+                if prior_room is not None:
+                    if prior_room["project_id"] != project_id or prior_room["create_payload_hash"] != req_hash:
+                        raise ConflictError(
+                            "idempotency_key_mismatch",
+                            "request_id was already used with different project review parameters",
+                        )
+                    pview_rep = self._build_project_view(conn, p_row, include_details=True)
+                    rview_rep = self._build_room_view(conn, prior_room, include_turns=True)
+                    conn.execute("COMMIT")
+                    replayed = True
+                    return {"project": pview_rep, "room": rview_rep, "replayed": True}
+
+                if p_row["status"] == "completed":
+                    raise ConflictError("project_closed", "project is already completed")
+
+                cur_active_rid = p_row["active_room_id"]
+                if cur_active_rid:
+                    ar_check = conn.execute(
+                        "SELECT ball FROM rooms WHERE room_id = ?",
+                        (cur_active_rid,),
+                    ).fetchone()
+                    if ar_check is not None and ar_check["ball"] != "done":
+                        raise ConflictError(
+                            "active_review_in_progress",
+                            f"review room {cur_active_rid!r} is still open in project {project_id!r}",
+                        )
+
+                if int(p_row["state_version"]) != exp_state_ver:
+                    raise ConflictError(
+                        "project_version_mismatch",
+                        (
+                            f"expected project state_version {exp_state_ver}, "
+                            f"current is {p_row['state_version']}"
+                        ),
+                    )
+
+                eff_deferred = (
+                    deferred_items_in
+                    if deferred_items_in is not None
+                    else [
+                        {"item": str(d.get("item", "")), "reason": str(d.get("reason", ""))}
+                        for d in _safe_json_list(p_row["deferred_items_json"])
+                        if isinstance(d, dict)
+                    ]
+                )
+                if not done_items and not remaining_items and not eff_deferred:
+                    raise ValidationError("project map must contain at least one item")
+
+                if explicit_rid is not None:
+                    exists_r = conn.execute(
+                        "SELECT 1 FROM rooms WHERE room_id = ?",
+                        (explicit_rid,),
+                    ).fetchone()
+                    if exists_r is not None:
+                        raise ConflictError("room_exists", f"room already exists: {explicit_rid}")
+                    room_id = explicit_rid
+                else:
+                    room_id = self._generate_unique_room_id(conn)
+
+                next_rev_num = int(p_row["review_count"]) + 1
+                dev_client = explicit_client or p_row["developer_client"] or "Author"
+                rev_client = p_row["reviewer_client"] or ""
+                eff_stage = cleaned_stage or cleaned_subtask or (
+                    remaining_items[0] if remaining_items else (p_row["current_stage"] or "")
+                )
+                eff_subtask = cleaned_subtask or eff_stage
+                room_title = explicit_title or f"{p_row['title']} · Ревью № {next_rev_num}"
+                initial_ball = "reviewer" if act == "review" else "operator_dev"
+                map_snap_str = json.dumps(
+                    {
+                        "goal": p_row["goal"] or "",
+                        "current_stage": eff_stage,
+                        "done_items": done_items,
+                        "remaining_items": remaining_items,
+                        "deferred_items": eff_deferred,
+                    },
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+
+                conn.execute(
+                    """
+                    INSERT INTO rooms (
+                        room_id, title, subtask, developer_client, reviewer_client,
+                        ball, turn_count, ball_claimed_turn_seq, ball_claimed_at,
+                        ball_activity_at, timeout_notified_activity_at, pickup_notified_activity_at,
+                        timeout_message_id, timeout_kind,
+                        project_id, review_number, is_final_review, map_snapshot_json,
+                        event_seq, create_request_id, create_payload_hash,
+                        created_at, updated_at, ball_updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 1, NULL, NULL, ?, NULL, NULL, NULL, NULL, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        room_id,
+                        room_title,
+                        eff_subtask,
+                        dev_client,
+                        rev_client,
+                        initial_ball,
+                        now,
+                        project_id,
+                        next_rev_num,
+                        1 if raw_final_rev else 0,
+                        map_snap_str,
+                        req_id,
+                        req_hash,
+                        now,
+                        now,
+                        now,
+                    ),
+                )
+
+                t_hash = _payload_digest(
+                    {
+                        "actor": "developer",
+                        "action": act,
+                        "summary_primary": s_primary,
+                        "summary_next": s_next,
+                        "details": details,
+                    }
+                )
+                conn.execute(
+                    """
+                    INSERT INTO turns (
+                        room_id, seq, actor, client_name, action, ball_after,
+                        summary_primary, summary_next, details, request_id, payload_hash, created_at
+                    ) VALUES (?, 1, 'developer', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        room_id,
+                        dev_client,
+                        act,
+                        initial_ball,
+                        s_primary,
+                        s_next,
+                        details,
+                        req_id,
+                        t_hash,
+                        now,
+                    ),
+                )
+
+                conn.execute(
+                    """
+                    UPDATE projects
+                    SET developer_client = ?, current_stage = ?,
+                        done_items_json = ?, remaining_items_json = ?, deferred_items_json = ?,
+                        review_count = ?, active_room_id = ?,
+                        state_version = state_version + 1, updated_at = ?
+                    WHERE project_id = ?
+                    """,
+                    (
+                        dev_client,
+                        eff_stage,
+                        json.dumps(done_items, ensure_ascii=False, separators=(",", ":")),
+                        json.dumps(remaining_items, ensure_ascii=False, separators=(",", ":")),
+                        json.dumps(eff_deferred, ensure_ascii=False, separators=(",", ":")),
+                        next_rev_num,
+                        room_id,
+                        now,
+                        project_id,
+                    ),
+                )
+
+                self._record_event(
+                    conn,
+                    room_id,
+                    "review_started",
+                    now,
+                    turn_seq=1,
+                    project_id=project_id,
+                )
+                updated_p = conn.execute(
+                    "SELECT * FROM projects WHERE project_id = ?",
+                    (project_id,),
+                ).fetchone()
+                created_r = conn.execute(
+                    "SELECT * FROM rooms WHERE room_id = ?",
+                    (room_id,),
+                ).fetchone()
+                assert updated_p is not None and created_r is not None
+                pview = self._build_project_view(conn, updated_p, include_details=True)
+                rview = self._build_room_view(conn, created_r, include_turns=True)
+                self._sync_next_timeout_deadline_from_conn(conn)
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+            if not replayed:
+                self._refresh_deadline_db_sig()
+                self._bump_write_gen_and_notify()
+
+        LOGGER.info(
+            "project_review_started project_id=%s room_id=%s review_number=%d",
+            project_id,
+            rview["room_id"],
+            rview["review_number"] or 0,
+        )
+        return {"project": pview, "room": rview, "replayed": False}
+
+    def update_project_progress(
+        self,
+        project_id: str,
+        payload: dict[str, Any],
+        token: str | None = None,
+        require_auth: bool = False,
+    ) -> dict[str, Any]:
+        """Update project stage/roadmap (with `expected_state_version`) or claim/update an active project review turn."""
+        if require_auth:
+            self.verify_token(token)
+        room_id_in = payload.get("room_id")
+        if room_id_in is not None:
+            if not isinstance(room_id_in, str) or not room_id_in.strip():
+                raise ValidationError("room_id must be a non-empty string")
+            patched = dict(payload)
+            patched["project_id"] = project_id
+            return self.update_progress(
+                room_id_in.strip(),
+                patched,
+                token=token,
+                require_auth=False,
+            )
+
+        actor = normalize_role(payload.get("actor") or "author", "actor")
+        if actor != "developer":
+            raise ValidationError("reviewer progress requires room_id and expected_turn_seq")
+        raw_exp_ver = payload.get("expected_state_version")
+        if raw_exp_ver is None:
+            raise ValidationError("expected_state_version is required for project progress")
+        if not _is_strict_non_negative_int(raw_exp_ver):
+            raise ValidationError("expected_state_version must be a non-negative integer")
+        exp_state_ver = int(raw_exp_ver)
+
+        has_stage = (
+            ("current_stage" in payload and payload.get("current_stage") is not None)
+            or ("subtask" in payload and payload.get("subtask") is not None)
+        )
+        raw_stage = _clean_optional_text(
+            payload.get("current_stage") if payload.get("current_stage") is not None else payload.get("subtask"),
+            "current_stage",
+            MAX_SUBTASK_CHARS,
+        )
+        cleaned_stage = " ".join(raw_stage.split()) if raw_stage else ""
+
+        done_in = (
+            _clean_map_items(payload["done_items"], "done_items", allow_empty=True)
+            if "done_items" in payload and payload.get("done_items") is not None
+            else None
+        )
+        rem_in = (
+            _clean_map_items(payload["remaining_items"], "remaining_items", allow_empty=True)
+            if "remaining_items" in payload and payload.get("remaining_items") is not None
+            else None
+        )
+        def_in = (
+            _clean_deferred_items(payload["deferred_items"])
+            if "deferred_items" in payload and payload.get("deferred_items") is not None
+            else None
+        )
+        explicit_client = _clean_optional_text(
+            payload.get("client_name"),
+            "client_name",
+            MAX_CLIENT_CHARS,
+        )
+        if explicit_client:
+            explicit_client = " ".join(explicit_client.split())
+
+        now = self._clock()
+        with self._cond:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                p_row = conn.execute(
+                    "SELECT * FROM projects WHERE project_id = ?",
+                    (project_id,),
+                ).fetchone()
+                if p_row is None:
+                    raise NotFoundError(f"project not found: {project_id}")
+                if p_row["status"] == "completed":
+                    raise ConflictError("project_closed", "project is already completed")
+
+                active_rid = p_row["active_room_id"]
+                ar_row = (
+                    conn.execute("SELECT * FROM rooms WHERE room_id = ?", (active_rid,)).fetchone()
+                    if active_rid
+                    else None
+                )
+                if ar_row is not None and ar_row["ball"] == "done":
+                    ar_row = None
+                    active_rid = None
+                if ar_row is not None and ar_row["ball"] not in ("developer", "operator_dev"):
+                    raise ConflictError(
+                        "not_your_turn",
+                        "cannot update project map while active review ball is with reviewer",
+                    )
+
+                if int(p_row["state_version"]) != exp_state_ver:
+                    raise ConflictError(
+                        "project_version_mismatch",
+                        (
+                            f"expected project state_version {exp_state_ver}, "
+                            f"current is {p_row['state_version']}"
+                        ),
+                    )
+
+                cur_done = [str(x) for x in _safe_json_list(p_row["done_items_json"])]
+                cur_rem = [str(x) for x in _safe_json_list(p_row["remaining_items_json"])]
+                cur_def = [
+                    {"item": str(d.get("item", "")), "reason": str(d.get("reason", ""))}
+                    for d in _safe_json_list(p_row["deferred_items_json"])
+                    if isinstance(d, dict)
+                ]
+                eff_done = done_in if done_in is not None else cur_done
+                eff_rem = rem_in if rem_in is not None else cur_rem
+                eff_def = def_in if def_in is not None else cur_def
+                eff_stage = cleaned_stage if has_stage else (p_row["current_stage"] or "")
+                eff_dev = explicit_client or p_row["developer_client"]
+
+                if not eff_done and not eff_rem and not eff_def:
+                    raise ValidationError("project map cannot have empty done_items and remaining_items")
+                if ar_row is not None and bool(ar_row["is_final_review"]) and len(eff_rem) > 0:
+                    raise ValidationError(
+                        "final_review requires remaining_items to be empty; move postponed tasks to deferred_items with a reason"
+                    )
+
+                changed = (
+                    eff_done != cur_done
+                    or eff_rem != cur_rem
+                    or eff_def != cur_def
+                    or eff_stage != (p_row["current_stage"] or "")
+                    or eff_dev != p_row["developer_client"]
+                )
+                if changed:
+                    conn.execute(
+                        """
+                        UPDATE projects
+                        SET developer_client = ?, current_stage = ?,
+                            done_items_json = ?, remaining_items_json = ?, deferred_items_json = ?,
+                            state_version = state_version + 1, updated_at = ?
+                        WHERE project_id = ?
+                        """,
+                        (
+                            eff_dev,
+                            eff_stage,
+                            json.dumps(eff_done, ensure_ascii=False, separators=(",", ":")),
+                            json.dumps(eff_rem, ensure_ascii=False, separators=(",", ":")),
+                            json.dumps(eff_def, ensure_ascii=False, separators=(",", ":")),
+                            now,
+                            project_id,
+                        ),
+                    )
+                    if ar_row is not None and active_rid is not None:
+                        snap_str = json.dumps(
+                            {
+                                "goal": p_row["goal"] or "",
+                                "current_stage": eff_stage,
+                                "done_items": eff_done,
+                                "remaining_items": eff_rem,
+                                "deferred_items": eff_def,
+                            },
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                        )
+                        conn.execute(
+                            "UPDATE rooms SET map_snapshot_json = ?, updated_at = ? WHERE room_id = ?",
+                            (snap_str, now, active_rid),
+                        )
+                    self._record_event(
+                        conn,
+                        active_rid,
+                        "project_progress",
+                        now,
+                        project_id=project_id,
+                    )
+
+                updated_p = conn.execute(
+                    "SELECT * FROM projects WHERE project_id = ?",
+                    (project_id,),
+                ).fetchone()
+                assert updated_p is not None
+                pview = self._build_project_view(conn, updated_p, include_details=True)
+                self._sync_next_timeout_deadline_from_conn(conn)
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+            if changed:
+                self._refresh_deadline_db_sig()
+                self._bump_write_gen_and_notify()
+
+        return {"project": pview, "room": pview["active_room"], "changed": changed}
+
+    def complete_project(
+        self,
+        project_id: str,
+        payload: dict[str, Any],
+        token: str | None = None,
+        require_auth: bool = False,
+    ) -> dict[str, Any]:
+        """Explicitly complete a project between reviews (`action: complete_project`)."""
+        if require_auth:
+            self.verify_token(token)
+        actor = normalize_role(payload.get("actor"), "actor")
+        raw_exp_ver = payload.get("expected_state_version")
+        if raw_exp_ver is None:
+            raise ValidationError("expected_state_version is required to complete a project")
+        if not _is_strict_non_negative_int(raw_exp_ver):
+            raise ValidationError("expected_state_version must be a non-negative integer")
+        exp_state_ver = int(raw_exp_ver)
+
+        raw_seen_op_id = payload.get("seen_operator_msg_id")
+        if raw_seen_op_id is not None and not _is_strict_non_negative_int(raw_seen_op_id):
+            raise ValidationError("seen_operator_msg_id must be a non-negative integer")
+        seen_op_id = int(raw_seen_op_id) if raw_seen_op_id is not None else 0
+
+        summary_primary = _clean_required_line(
+            payload.get("summary_primary"),
+            "summary_primary",
+            MAX_SUMMARY_CHARS,
+        )
+        summary_next = _clean_optional_text(
+            payload.get("summary_next"),
+            "summary_next",
+            MAX_SUMMARY_CHARS,
+        )
+        done_in = (
+            _clean_map_items(payload["done_items"], "done_items", allow_empty=True)
+            if "done_items" in payload and payload.get("done_items") is not None
+            else None
+        )
+        rem_in = (
+            _clean_map_items(payload["remaining_items"], "remaining_items", allow_empty=True)
+            if "remaining_items" in payload and payload.get("remaining_items") is not None
+            else None
+        )
+        def_in = (
+            _clean_deferred_items(payload["deferred_items"])
+            if "deferred_items" in payload and payload.get("deferred_items") is not None
+            else None
+        )
+        req_id = _clean_request_id(payload.get("request_id"))
+        comp_hash = _payload_digest(
+            {
+                "op": "complete_project",
+                "project_id": project_id,
+                "actor": actor,
+                "expected_state_version": exp_state_ver,
+                "summary_primary": summary_primary,
+                "summary_next": summary_next,
+                "done_items": done_in,
+                "remaining_items": rem_in,
+                "deferred_items": def_in,
+            }
+        )
+
+        now = self._clock()
+        replayed = False
+        with self._cond:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                p_row = conn.execute(
+                    "SELECT * FROM projects WHERE project_id = ?",
+                    (project_id,),
+                ).fetchone()
+                if p_row is None:
+                    raise NotFoundError(f"project not found: {project_id}")
+
+                # 1. Idempotency check BEFORE status / active_room / version checks!
+                if p_row["complete_request_id"] == req_id:
+                    if p_row["complete_payload_hash"] != comp_hash:
+                        raise ConflictError(
+                            "idempotency_key_mismatch",
+                            "request_id was already used with different project completion parameters",
+                        )
+                    pview_rep = self._build_project_view(conn, p_row, include_details=True)
+                    conn.execute("COMMIT")
+                    replayed = True
+                    return {
+                        "project": pview_rep,
+                        "completed_by": pview_rep["completed_by"],
+                        "approved_by_reviewer": pview_rep["approved_by_reviewer"],
+                        "replayed": True,
+                    }
+
+                if p_row["status"] == "completed":
+                    raise ConflictError("project_closed", "project is already completed")
+
+                cur_active_rid = p_row["active_room_id"]
+                if cur_active_rid:
+                    ar_check = conn.execute(
+                        "SELECT ball FROM rooms WHERE room_id = ?",
+                        (cur_active_rid,),
+                    ).fetchone()
+                    if ar_check is not None and ar_check["ball"] != "done":
+                        raise ConflictError(
+                            "active_review_in_progress",
+                            f"close active review room {cur_active_rid!r} before completing the project",
+                        )
+
+                if int(p_row["state_version"]) != exp_state_ver:
+                    raise ConflictError(
+                        "project_version_mismatch",
+                        (
+                            f"expected project state_version {exp_state_ver}, "
+                            f"current is {p_row['state_version']}"
+                        ),
+                    )
+
+                cur_done = [str(x) for x in _safe_json_list(p_row["done_items_json"])]
+                cur_rem = [str(x) for x in _safe_json_list(p_row["remaining_items_json"])]
+                cur_def = [
+                    {"item": str(d.get("item", "")), "reason": str(d.get("reason", ""))}
+                    for d in _safe_json_list(p_row["deferred_items_json"])
+                    if isinstance(d, dict)
+                ]
+                eff_done = done_in if done_in is not None else cur_done
+                eff_rem = rem_in if rem_in is not None else cur_rem
+                eff_def = def_in if def_in is not None else cur_def
+                if len(eff_rem) > 0:
+                    raise ValidationError(
+                        "remaining_items must be empty to complete project; move unfinished tasks to deferred_items with a reason"
+                    )
+                if not eff_done and not eff_def:
+                    raise ValidationError("project map must have at least one completed or deferred item")
+
+                latest_op_row = conn.execute(
+                    """
+                    SELECT COALESCE(MAX(message_id), 0) AS m
+                    FROM operator_messages
+                    WHERE project_id = ? AND COALESCE(message_kind, 'operator') = 'operator'
+                    """,
+                    (project_id,),
+                ).fetchone()
+                latest_op_id = int(latest_op_row["m"]) if latest_op_row is not None else 0
+                if latest_op_id > seen_op_id:
+                    raise ConflictError(
+                        "unread_operator_message",
+                        (
+                            f"operator posted message #{latest_op_id} in /p/{project_id}; "
+                            f"read 'status /p/{project_id}' and pass --seen-operator-msg {latest_op_id} "
+                            f"(seen_operator_msg_id={latest_op_id}) before completing project"
+                        ),
+                    )
+
+                conn.execute(
+                    """
+                    UPDATE projects
+                    SET status = 'completed', completed_by = ?, completion_summary = ?,
+                        current_stage = '', active_room_id = NULL,
+                        done_items_json = ?, remaining_items_json = '[]', deferred_items_json = ?,
+                        state_version = state_version + 1,
+                        complete_request_id = ?, complete_payload_hash = ?,
+                        updated_at = ?, completed_at = ?
+                    WHERE project_id = ?
+                    """,
+                    (
+                        actor,
+                        summary_primary,
+                        json.dumps(eff_done, ensure_ascii=False, separators=(",", ":")),
+                        json.dumps(eff_def, ensure_ascii=False, separators=(",", ":")),
+                        req_id,
+                        comp_hash,
+                        now,
+                        now,
+                        project_id,
+                    ),
+                )
+                ev_type = "project_approved" if actor == "reviewer" else "project_closed_by_author"
+                self._record_event(
+                    conn,
+                    None,
+                    ev_type,
+                    now,
+                    project_id=project_id,
+                )
+                updated_p = conn.execute(
+                    "SELECT * FROM projects WHERE project_id = ?",
+                    (project_id,),
+                ).fetchone()
+                assert updated_p is not None
+                pview = self._build_project_view(conn, updated_p, include_details=True)
+                self._sync_next_timeout_deadline_from_conn(conn)
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+            if not replayed:
+                self._refresh_deadline_db_sig()
+                self._bump_write_gen_and_notify()
+
+        return {
+            "project": pview,
+            "completed_by": pview["completed_by"],
+            "approved_by_reviewer": pview["approved_by_reviewer"],
+            "replayed": False,
+        }
+
+    def add_project_operator_message(
+        self,
+        project_id: str,
+        payload: dict[str, Any],
+        token: str | None = None,
+        require_auth: bool = False,
+    ) -> dict[str, Any]:
+        """Record a project-wide human operator message (works both during a review and between reviews)."""
+        if require_auth:
+            self.verify_read_token(token)
+        text = _clean_optional_text(payload.get("text"), "text", MAX_OPERATOR_MSG_CHARS)
+        if not text:
+            raise ValidationError("text must not be empty")
+        author_name = _clean_required_line(
+            payload.get("author_name") or "Оператор",
+            "author_name",
+            MAX_CLIENT_CHARS,
+        )
+        raw_target = payload.get("target_role")
+        explicit_target_norm: str | None = None
+        if raw_target is not None:
+            explicit_target_norm = resolve_operator_message_target(
+                text="",
+                explicit_target=raw_target,
+                developer_client="",
+                reviewer_client="",
+            )
+        request_id = _clean_request_id(payload.get("request_id"))
+        p_hash = _payload_digest(
+            {
+                "v": 2,
+                "author_name": author_name,
+                "explicit_target": explicit_target_norm,
+                "text": text,
+            }
+        )
+
+        now = self._clock()
+        with self._cond:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                p_row = conn.execute(
+                    "SELECT * FROM projects WHERE project_id = ?",
+                    (project_id,),
+                ).fetchone()
+                if p_row is None:
+                    raise NotFoundError(f"project not found: {project_id}")
+
+                # 1. Project-wide idempotency check BEFORE status / active_room checks!
+                existing = conn.execute(
+                    "SELECT * FROM operator_messages WHERE project_id = ? AND request_id = ?",
+                    (project_id, request_id),
+                ).fetchone()
+                if existing is not None:
+                    if existing["payload_hash"] != p_hash:
+                        raise ConflictError(
+                            "idempotency_key_mismatch",
+                            "request_id was already used with a different operator message",
+                        )
+                    pview_rep = self._build_project_view(conn, p_row, include_details=True)
+                    msg_rep = self._operator_msg_row_to_dict(existing)
+                    conn.execute("COMMIT")
+                    return {
+                        "message": msg_rep,
+                        "project": pview_rep,
+                        "room": pview_rep["active_room"],
+                        "replayed": True,
+                    }
+
+                if p_row["status"] == "completed":
+                    raise ConflictError("project_closed", "project is already completed")
+
+                target_role = resolve_operator_message_target(
+                    text=text,
+                    explicit_target=explicit_target_norm,
+                    developer_client=p_row["developer_client"],
+                    reviewer_client=p_row["reviewer_client"],
+                )
+
+                active_rid: str | None = p_row["active_room_id"]
+                after_turn_seq = 0
+                after_rev_num = int(p_row["review_count"])
+                if active_rid:
+                    ar_row = conn.execute(
+                        "SELECT * FROM rooms WHERE room_id = ?",
+                        (active_rid,),
+                    ).fetchone()
+                    if ar_row is not None and ar_row["ball"] != "done":
+                        after_turn_seq = int(ar_row["turn_count"])
+                        after_rev_num = int(ar_row["review_number"] or after_rev_num)
+                    else:
+                        active_rid = None
+
+                cur = conn.execute(
+                    """
+                    INSERT INTO operator_messages (
+                        room_id, project_id, after_turn_seq, after_review_number,
+                        author_name, target_role, text, request_id, payload_hash, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        active_rid,
+                        project_id,
+                        after_turn_seq,
+                        after_rev_num,
+                        author_name,
+                        target_role,
+                        text,
+                        request_id,
+                        p_hash,
+                        now,
+                    ),
+                )
+                msg_id = int(cur.lastrowid)
+                self._record_event(
+                    conn,
+                    active_rid,
+                    "operator_message",
+                    now,
+                    project_id=project_id,
+                )
+                updated_p = conn.execute(
+                    "SELECT * FROM projects WHERE project_id = ?",
+                    (project_id,),
+                ).fetchone()
+                inserted_msg = conn.execute(
+                    "SELECT * FROM operator_messages WHERE message_id = ?",
+                    (msg_id,),
+                ).fetchone()
+                assert updated_p is not None and inserted_msg is not None
+                pview = self._build_project_view(conn, updated_p, include_details=True)
+                msg_dict = self._operator_msg_row_to_dict(inserted_msg)
+                self._sync_next_timeout_deadline_from_conn(conn)
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+            self._refresh_deadline_db_sig()
+            self._bump_write_gen_and_notify()
+
+        return {
+            "message": msg_dict,
+            "project": pview,
+            "room": pview["active_room"],
+            "replayed": False,
+        }
+
+    def list_projects(
+        self,
+        token: str | None = None,
+        require_auth: bool = False,
+    ) -> list[dict[str, Any]]:
+        if require_auth:
+            self.verify_read_token(token)
+        with self._read_tx() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM projects
+                ORDER BY CASE WHEN status = 'completed' THEN 1 ELSE 0 END ASC,
+                         updated_at DESC
+                """
+            ).fetchall()
+            return [self._build_project_view(conn, row, include_details=False) for row in rows]
+
+    def list_dashboard_snapshot(
+        self,
+        token: str | None = None,
+        require_auth: bool = False,
+    ) -> tuple[int, list[dict[str, Any]], list[dict[str, Any]]]:
+        """Read global event_seq, room summaries, and project summaries in one consistent read transaction."""
+        if require_auth:
+            self.verify_read_token(token)
+        with self._read_tx() as conn:
+            seq_row = conn.execute(
+                "SELECT COALESCE(MAX(event_seq), 0) AS m FROM room_events"
+            ).fetchone()
+            seq = int(seq_row["m"]) if seq_row is not None else 0
+            r_rows = conn.execute(
+                """
+                SELECT * FROM rooms
+                ORDER BY CASE WHEN ball = 'done' THEN 1 ELSE 0 END ASC,
+                         updated_at DESC
+                """
+            ).fetchall()
+            p_rows = conn.execute(
+                """
+                SELECT * FROM projects
+                ORDER BY CASE WHEN status = 'completed' THEN 1 ELSE 0 END ASC,
+                         updated_at DESC
+                """
+            ).fetchall()
+            r_views = [self._build_room_view(conn, r, include_turns=False) for r in r_rows]
+            p_views = [self._build_project_view(conn, p, include_details=False) for p in p_rows]
+            return seq, r_views, p_views
+
+    def get_project(
+        self,
+        project_id: str,
+        token: str | None = None,
+        require_auth: bool = False,
+    ) -> dict[str, Any]:
+        if require_auth:
+            self.verify_read_token(token)
+        with self._read_tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM projects WHERE project_id = ?",
+                (project_id,),
+            ).fetchone()
+            if row is None:
+                raise NotFoundError(f"project not found: {project_id}")
+            return self._build_project_view(conn, row, include_details=True)
+
+    def get_project_snapshot(
+        self,
+        project_id: str,
+        token: str | None = None,
+        require_auth: bool = False,
+    ) -> tuple[int, dict[str, Any]]:
+        if require_auth:
+            self.verify_read_token(token)
+        with self._read_tx() as conn:
+            seq_row = conn.execute(
+                "SELECT COALESCE(MAX(event_seq), 0) AS m FROM room_events"
+            ).fetchone()
+            seq = int(seq_row["m"]) if seq_row is not None else 0
+            row = conn.execute(
+                "SELECT * FROM projects WHERE project_id = ?",
+                (project_id,),
+            ).fetchone()
+            if row is None:
+                raise NotFoundError(f"project not found: {project_id}")
+            pview = self._build_project_view(conn, row, include_details=True)
+            return max(seq, int(pview["event_seq"])), pview
 
     def list_rooms(
         self,
@@ -1778,36 +4380,61 @@ class ReviewStore:
         self,
         after_seq: int,
         room_id: str | None = None,
+        project_id: str | None = None,
         include_turns: bool = False,
-    ) -> tuple[bool, int, dict[str, Any] | list[dict[str, Any]] | None, list[dict[str, Any]]]:
+    ) -> tuple[bool, int, Any, list[dict[str, Any]]]:
         """Replay historical events after `after_seq`, or signal a fresh snapshot reset if legacy rows lack snapshots."""
         with self._read_tx() as conn:
-            if room_id is not None:
+            if project_id is not None:
                 rows = conn.execute(
                     """
-                    SELECT event_seq, room_id, event_type, snapshot_json
+                    SELECT event_seq, room_id, project_id, event_type, snapshot_json, project_snapshot_json
+                    FROM room_events
+                    WHERE project_id = ? AND event_seq > ?
+                    ORDER BY event_seq ASC
+                    """,
+                    (project_id, after_seq),
+                ).fetchall()
+                missing_snap = any(not ev["project_snapshot_json"] for ev in rows)
+            elif room_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT event_seq, room_id, project_id, event_type, snapshot_json, project_snapshot_json
                     FROM room_events
                     WHERE room_id = ? AND event_seq > ?
                     ORDER BY event_seq ASC
                     """,
                     (room_id, after_seq),
                 ).fetchall()
+                missing_snap = any(not ev["snapshot_json"] for ev in rows)
             else:
                 rows = conn.execute(
                     """
-                    SELECT event_seq, room_id, event_type, snapshot_json
+                    SELECT event_seq, room_id, project_id, event_type, snapshot_json, project_snapshot_json
                     FROM room_events
                     WHERE event_seq > ?
                     ORDER BY event_seq ASC
                     """,
                     (after_seq,),
                 ).fetchall()
+                missing_snap = any(
+                    (not ev["snapshot_json"] and not ev["project_snapshot_json"]) for ev in rows
+                )
 
-            if any(not ev["snapshot_json"] for ev in rows):
+            if missing_snap:
                 seq_row = conn.execute(
                     "SELECT COALESCE(MAX(event_seq), 0) AS m FROM room_events"
                 ).fetchone()
                 latest_seq = int(seq_row["m"]) if seq_row is not None else 0
+                if project_id is not None:
+                    p_row = conn.execute(
+                        "SELECT * FROM projects WHERE project_id = ?",
+                        (project_id,),
+                    ).fetchone()
+                    if p_row is None:
+                        raise NotFoundError(f"project not found: {project_id}")
+                    p_snap = self._build_project_view(conn, p_row, include_details=True)
+                    return True, max(latest_seq, int(p_snap["event_seq"])), p_snap, []
                 if room_id is not None:
                     r_row = conn.execute(
                         "SELECT * FROM rooms WHERE room_id = ?", (room_id,)
@@ -1828,33 +4455,51 @@ class ReviewStore:
 
             results: list[dict[str, Any]] = []
             for ev in rows:
-                snap_obj = json.loads(ev["snapshot_json"])
-                room_view = self._hydrate_historical_snapshot(
-                    conn, snap_obj, include_turns=include_turns
-                )
-                results.append(
-                    {
-                        "event_seq": int(ev["event_seq"]),
-                        "event_type": ev["event_type"],
-                        "room": room_view,
-                    }
-                )
+                item: dict[str, Any] = {
+                    "event_seq": int(ev["event_seq"]),
+                    "event_type": ev["event_type"],
+                }
+                if ev["snapshot_json"]:
+                    snap_obj = json.loads(ev["snapshot_json"])
+                    item["room"] = self._hydrate_historical_snapshot(
+                        conn, snap_obj, include_turns=include_turns
+                    )
+                if ev["project_snapshot_json"]:
+                    psnap_obj = json.loads(ev["project_snapshot_json"])
+                    p_hydrated = self._hydrate_historical_project_snapshot(
+                        conn, psnap_obj, include_details=include_turns
+                    )
+                    item["project"] = p_hydrated
+                    if "room" not in item and p_hydrated.get("active_room") is not None:
+                        item["room"] = p_hydrated["active_room"]
+                results.append(item)
             return False, after_seq, None, results
 
     def events_since(
         self,
         after_seq: int,
         room_id: str | None = None,
+        project_id: str | None = None,
         include_turns: bool = False,
     ) -> list[dict[str, Any]]:
-        """Return historical room update events strictly after after_seq."""
+        """Return historical room or project update events strictly after after_seq."""
         need_reset, reset_seq, reset_snap, events = self.events_since_or_reset(
             after_seq=after_seq,
             room_id=room_id,
+            project_id=project_id,
             include_turns=include_turns,
         )
         if not need_reset:
             return events
+        if project_id is not None and isinstance(reset_snap, dict):
+            return [
+                {
+                    "event_seq": reset_seq,
+                    "event_type": "snapshot_reset",
+                    "project": reset_snap,
+                    "room": reset_snap.get("active_room"),
+                }
+            ]
         if room_id is not None and isinstance(reset_snap, dict):
             return [
                 {
@@ -1875,8 +4520,8 @@ class ReviewStore:
         return []
 
     def check_expired_opponent_timeouts(self) -> list[dict[str, Any]]:
-        """Emit a one-shot system timeout message and SSE event for rooms silent for `opponent_timeout_sec`."""
-        if self._closed or self.opponent_timeout_sec <= 0:
+        """Emit one-shot `pickup_timeout` (for unclaimed project reviews) or `opponent_timeout` (for 4h silence)."""
+        if self._closed or (self.opponent_timeout_sec <= 0 and self.pickup_timeout_sec <= 0):
             return []
 
         now = self._clock()
@@ -1887,42 +4532,71 @@ class ReviewStore:
         if not sig_changed and (next_dl is None or now < next_dl):
             return []
 
-        cutoff = now - self.opponent_timeout_sec
+        opp_cutoff = (now - self.opponent_timeout_sec) if self.opponent_timeout_sec > 0 else None
+        pick_cutoff = (now - self.pickup_timeout_sec) if self.pickup_timeout_sec > 0 else None
+
+        candidate_ids: list[str] = []
         with self._read_tx() as conn:
-            cand_rows = conn.execute(
-                """
-                SELECT room_id
-                FROM rooms
-                WHERE ball IN ('developer', 'reviewer')
-                  AND timeout_notified_activity_at IS NULL
-                  AND (ball = 'reviewer' OR turn_count > 0 OR reviewer_client != '')
-                  AND COALESCE(
-                      ball_activity_at,
-                      CASE
-                          WHEN ball_claimed_turn_seq = turn_count THEN ball_claimed_at
-                          ELSE NULL
-                      END,
-                      ball_updated_at
-                  ) <= ?
-                """,
-                (cutoff,),
-            ).fetchall()
-            if not cand_rows:
+            if opp_cutoff is not None:
+                opp_rows = conn.execute(
+                    """
+                    SELECT room_id
+                    FROM rooms
+                    WHERE ball IN ('developer', 'reviewer')
+                      AND timeout_notified_activity_at IS NULL
+                      AND (ball = 'reviewer' OR turn_count > 0 OR reviewer_client != '')
+                      AND COALESCE(
+                          ball_activity_at,
+                          CASE
+                              WHEN ball_claimed_turn_seq = turn_count THEN ball_claimed_at
+                              ELSE NULL
+                          END,
+                          ball_updated_at
+                      ) <= ?
+                    """,
+                    (opp_cutoff,),
+                ).fetchall()
+                for r in opp_rows:
+                    rid = str(r["room_id"])
+                    if rid not in candidate_ids:
+                        candidate_ids.append(rid)
+
+            if pick_cutoff is not None:
+                pick_rows = conn.execute(
+                    """
+                    SELECT room_id
+                    FROM rooms
+                    WHERE project_id IS NOT NULL
+                      AND ball IN ('developer', 'reviewer')
+                      AND ball_claimed_turn_seq IS NULL
+                      AND pickup_notified_activity_at IS NULL
+                      AND timeout_notified_activity_at IS NULL
+                      AND COALESCE(ball_activity_at, ball_updated_at) <= ?
+                    """,
+                    (pick_cutoff,),
+                ).fetchall()
+                for r in pick_rows:
+                    rid = str(r["room_id"])
+                    if rid not in candidate_ids:
+                        candidate_ids.append(rid)
+
+            if not candidate_ids:
                 self._sync_next_timeout_deadline_from_conn(conn)
 
-        if not cand_rows:
+        if not candidate_ids:
             self._refresh_deadline_db_sig()
             return []
 
-        candidate_ids = [str(r["room_id"]) for r in cand_rows]
         fired: list[dict[str, Any]] = []
-        label = _format_timeout_duration(self.opponent_timeout_sec)
+        opp_label = _format_timeout_duration(self.opponent_timeout_sec) if self.opponent_timeout_sec > 0 else ""
+        pick_label = _format_timeout_duration(self.pickup_timeout_sec) if self.pickup_timeout_sec > 0 else ""
 
         with self._cond:
             if self._closed:
                 return []
             now = self._clock()
-            cutoff = now - self.opponent_timeout_sec
+            opp_cutoff = (now - self.opponent_timeout_sec) if self.opponent_timeout_sec > 0 else None
+            pick_cutoff = (now - self.pickup_timeout_sec) if self.pickup_timeout_sec > 0 else None
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
@@ -1937,11 +4611,9 @@ class ReviewStore:
                     cur_turn = int(room_row["turn_count"])
                     if ball not in ("developer", "reviewer"):
                         continue
-                    if room_row["timeout_notified_activity_at"] is not None:
-                        continue
-                    if ball == "developer" and cur_turn == 0 and not room_row["reviewer_client"]:
-                        continue
 
+                    proj_id: str | None = room_row["project_id"]
+                    rev_num = int(room_row["review_number"] or 0) if proj_id else 0
                     raw_claimed_seq = room_row["ball_claimed_turn_seq"]
                     claimed_seq = int(raw_claimed_seq) if raw_claimed_seq is not None else None
                     raw_claimed_at = room_row["ball_claimed_at"]
@@ -1956,7 +4628,26 @@ class ReviewStore:
                         if raw_act is not None
                         else (claimed_at if claimed_at is not None else float(room_row["ball_updated_at"]))
                     )
-                    if eff_act > cutoff:
+
+                    fire_kind: str | None = None
+                    if (
+                        opp_cutoff is not None
+                        and room_row["timeout_notified_activity_at"] is None
+                        and (ball == "reviewer" or cur_turn > 0 or bool(room_row["reviewer_client"]))
+                        and eff_act <= opp_cutoff
+                    ):
+                        fire_kind = "opponent_timeout"
+                    elif (
+                        pick_cutoff is not None
+                        and proj_id is not None
+                        and claimed_seq is None
+                        and room_row["pickup_notified_activity_at"] is None
+                        and room_row["timeout_notified_activity_at"] is None
+                        and eff_act <= pick_cutoff
+                    ):
+                        fire_kind = "pickup_timeout"
+
+                    if fire_kind is None:
                         continue
 
                     waiting_target = "author" if ball == "reviewer" else "reviewer"
@@ -1965,47 +4656,91 @@ class ReviewStore:
                         if ball == "reviewer"
                         else (room_row["developer_client"] or "Автор")
                     )
-                    msg_text = (
-                        f"Тайм-аут ожидания ({label}): от {opponent_name} нет ответа. "
-                        "Проверьте, жив ли чат оппонента — возможно, закончились токены "
-                        "или сессия перезагрузилась."
-                    )
-                    req_id = f"sys-timeout-t{cur_turn}-{int(round(eff_act * 1000))}"
+                    if fire_kind == "pickup_timeout":
+                        msg_text = (
+                            f"Не подтверждено начало работы ({pick_label}) в проекте /p/{proj_id}: "
+                            f"{opponent_name} ещё не вызвал progress по ревью № {rev_num}. "
+                            f"Проверьте чат {opponent_name} по ссылке /p/{proj_id}."
+                        )
+                        req_id = f"sys-pickup-t{cur_turn}-{int(round(eff_act * 1000))}"
+                    else:
+                        proj_hint = f" (проект /p/{proj_id})" if proj_id else ""
+                        msg_text = (
+                            f"Тайм-аут ожидания ({opp_label}){proj_hint}: от {opponent_name} нет ответа. "
+                            "Проверьте, жив ли чат оппонента — возможно, закончились токены "
+                            "или сессия перезагрузилась."
+                        )
+                        req_id = f"sys-timeout-t{cur_turn}-{int(round(eff_act * 1000))}"
+
                     p_hash = _payload_digest(
                         {
                             "v": 2,
-                            "kind": "opponent_timeout",
+                            "kind": fire_kind,
                             "target_role": waiting_target,
                             "text": msg_text,
                         }
                     )
-                    existing_msg = conn.execute(
-                        "SELECT message_id FROM operator_messages WHERE room_id = ? AND request_id = ?",
-                        (room_id, req_id),
-                    ).fetchone()
+                    if proj_id:
+                        existing_msg = conn.execute(
+                            "SELECT message_id FROM operator_messages WHERE project_id = ? AND request_id = ?",
+                            (proj_id, req_id),
+                        ).fetchone()
+                    else:
+                        existing_msg = conn.execute(
+                            "SELECT message_id FROM operator_messages WHERE room_id = ? AND project_id IS NULL AND request_id = ?",
+                            (room_id, req_id),
+                        ).fetchone()
                     if existing_msg is not None:
                         msg_id = int(existing_msg["message_id"])
                     else:
                         cur = conn.execute(
                             """
                             INSERT INTO operator_messages (
-                                room_id, after_turn_seq, author_name, target_role, message_kind,
+                                room_id, project_id, after_turn_seq, after_review_number,
+                                author_name, target_role, message_kind,
                                 text, request_id, payload_hash, created_at
-                            ) VALUES (?, ?, 'Сервер', ?, 'opponent_timeout', ?, ?, ?, ?)
+                            ) VALUES (?, ?, ?, ?, 'Сервер', ?, 'opponent_timeout', ?, ?, ?, ?)
                             """,
-                            (room_id, cur_turn, waiting_target, msg_text, req_id, p_hash, now),
+                            (
+                                room_id,
+                                proj_id,
+                                cur_turn,
+                                rev_num,
+                                waiting_target,
+                                msg_text,
+                                req_id,
+                                p_hash,
+                                now,
+                            ),
                         )
                         msg_id = int(cur.lastrowid)
 
-                    conn.execute(
-                        """
-                        UPDATE rooms
-                        SET timeout_notified_activity_at = ?, timeout_message_id = ?
-                        WHERE room_id = ?
-                        """,
-                        (eff_act, msg_id, room_id),
+                    if fire_kind == "pickup_timeout":
+                        conn.execute(
+                            """
+                            UPDATE rooms
+                            SET pickup_notified_activity_at = ?, timeout_message_id = ?, timeout_kind = 'pickup_timeout'
+                            WHERE room_id = ?
+                            """,
+                            (eff_act, msg_id, room_id),
+                        )
+                    else:
+                        conn.execute(
+                            """
+                            UPDATE rooms
+                            SET timeout_notified_activity_at = ?, timeout_message_id = ?, timeout_kind = 'opponent_timeout'
+                            WHERE room_id = ?
+                            """,
+                            (eff_act, msg_id, room_id),
+                        )
+                    self._record_event(
+                        conn,
+                        room_id,
+                        fire_kind,
+                        now,
+                        turn_seq=cur_turn,
+                        project_id=proj_id,
                     )
-                    self._record_event(conn, room_id, "opponent_timeout", now, turn_seq=cur_turn)
                     updated_room = conn.execute(
                         "SELECT * FROM rooms WHERE room_id = ?",
                         (room_id,),
@@ -2026,8 +4761,10 @@ class ReviewStore:
 
         for view in fired:
             LOGGER.warning(
-                "opponent_timeout_notified room_id=%s ball=%s waiting_role=%s msg_id=%s",
+                "timeout_notified kind=%s room_id=%s project_id=%s ball=%s waiting_role=%s msg_id=%s",
+                view.get("timeout_kind"),
                 view["room_id"],
+                view.get("project_id"),
                 view["ball"],
                 view["timeout_waiting_role"],
                 view["timeout_message_id"],
@@ -2039,6 +4776,7 @@ class ReviewStore:
         after_seq: int,
         timeout_sec: float = 15.0,
         room_id: str | None = None,
+        project_id: str | None = None,
         include_turns: bool = False,
         stop_event: threading.Event | None = None,
         abort_check: Callable[[], bool] | None = None,
@@ -2052,15 +4790,20 @@ class ReviewStore:
             seen_gen = self._write_gen
         seen_sig = self._db_file_signature()
         immediate = self.events_since(
-            after_seq, room_id=room_id, include_turns=include_turns
+            after_seq,
+            room_id=room_id,
+            project_id=project_id,
+            include_turns=include_turns,
         )
         if immediate or timeout_sec <= 0:
             return immediate
 
         deadline = time.monotonic() + timeout_sec
+        pos_timeouts = [t for t in (self.opponent_timeout_sec, self.pickup_timeout_sec) if t > 0]
+        min_pos_tmo = min(pos_timeouts) if pos_timeouts else 0.0
         timeout_poll_sec = (
-            min(1.0, max(0.03, self.opponent_timeout_sec / 2.0))
-            if self.opponent_timeout_sec > 0
+            min(1.0, max(0.03, min_pos_tmo / 2.0))
+            if min_pos_tmo > 0
             else 0.5
         )
         next_timeout_check = time.monotonic() + timeout_poll_sec
@@ -2071,7 +4814,7 @@ class ReviewStore:
             and not (abort_check and abort_check())
         ):
             now_mono = time.monotonic()
-            if self.opponent_timeout_sec > 0 and now_mono >= next_timeout_check:
+            if min_pos_tmo > 0 and now_mono >= next_timeout_check:
                 self.check_expired_opponent_timeouts()
                 next_timeout_check = time.monotonic() + timeout_poll_sec
 
@@ -2081,7 +4824,10 @@ class ReviewStore:
                     seen_gen = self._write_gen
                     seen_sig = curr_sig
                     found = self.events_since(
-                        after_seq, room_id=room_id, include_turns=include_turns
+                        after_seq,
+                        room_id=room_id,
+                        project_id=project_id,
+                        include_turns=include_turns,
                     )
                     if found:
                         return found
@@ -2096,6 +4842,9 @@ class ReviewStore:
             fired_end = self.check_expired_opponent_timeouts()
             if fired_end:
                 return self.events_since(
-                    after_seq, room_id=room_id, include_turns=include_turns
+                    after_seq,
+                    room_id=room_id,
+                    project_id=project_id,
+                    include_turns=include_turns,
                 )
         return []

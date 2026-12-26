@@ -1,13 +1,13 @@
 ---
 name: cross-review
-description: "Coordinate automatic cross-review of any task — code, ticket/PR review conclusions, plans, or analysis — between two model chats via a shared room link and SSE push stream. Use when the user asks to run a task with cross-review, pastes a room link (`.../r/<id>`), or checks cross-review status."
+description: "Coordinate automatic cross-review of any single task or multi-stage project — code, ticket/PR review conclusions, plans, or analysis — between two model chats via a shared room (`/r/<id>`) or project (`/p/<id>`) link and SSE push stream. Use when the user asks to run a task or project with cross-review, pastes a `.../r/<id>` or `.../p/<id>` link, or checks cross-review status."
 ---
 
 # Cross-Review
 
 [English](SKILL.md) | [Русский](SKILL.ru.md)
 
-One model (`author`) carries out the user's task while a second model (`reviewer`) validates checkpoints through a shared room link. The task can be code changes, ticket or PR review conclusions, an implementation plan, or problem analysis.
+One model (`author`) carries out the user's task or drives a multi-stage project while a second model (`reviewer`) validates checkpoints through one shared link. Use a standalone room `/r/<id>` for a single review task, and use a project `/p/<id>` with an explicit "Done / Remaining" roadmap when work spans multiple reviews separated by long development phases.
 
 Apply [human-review](https://github.com/anton-vinogradov/human-review) when reviewing code or proposals. Write all human-facing summaries and chat replies according to [human-writing](https://github.com/anton-vinogradov/human-writing).
 
@@ -19,13 +19,13 @@ Always invoke `<skill-directory>/bin/xreview <subcommand>` directly as the execu
 
 For `start`, `progress`, and `send`, write the JSON arguments to a scratch file first and pass `--payload-file /path/to/payload.json` without quotes.
 
-- **Status-only requests:** when the user asks for cross-review status, run `<skill-directory>/bin/xreview status` or `<skill-directory>/bin/xreview status <room_url>` only. `status` does not change participant names or work state; `join` and `progress` do.
+- **Status-only requests:** when the user asks for cross-review status, run `<skill-directory>/bin/xreview status` or `<skill-directory>/bin/xreview status <url>` only. `status` does not change participant names or work state; `join` and `progress` do.
 - **Server URL and sandbox:** `bin/xreview start` reads `~/.config/xreview/config.json`. If no server URL is saved yet, ask the user once and save it with `<skill-directory>/bin/xreview configure --server http://<host>:8765`. Run `bin/xreview` outside the sandbox when the sandbox blocks `~/.config/xreview` or network access.
 - **Git isolation:** when both chats work on a local Git repository on the same machine, use separate `git worktree` directories. Sharing one working tree corrupts uncommitted edits, and touching another IDE or agent folder disrupts unrelated user work.
-- **Concrete subtask and work state:** keep `subtask` set to the concrete problem currently being solved, such as `"Checking SSE reconnect and timeout bounds"` — not generic words like `"review"` or `"development"`. Update it via `bin/xreview progress --payload-file ...` whenever you pick up a turn or switch subtasks so the dashboard shows `"In progress"` and keeps both chats aligned without incrementing `turn_count`.
-- **Shared user messages and explicit cursors:** on every turn, read `room.operator_messages` (each entry carries `target_role`: `"both"`, `"author"`, or `"reviewer"` when addressed via `@`) and pass both `"expected_seq": <room.turn_count>` and `"seen_operator_msg_id": <room.last_operator_msg_id>` from the room payload you actually read. Passing both numbers explicitly prevents a second chat on the same machine from closing an unread turn or skipping a user message.
+- **Concrete subtask and work state:** keep `subtask` set to the concrete problem currently being solved, such as `"Checking SSE reconnect and timeout bounds"` — not generic words like `"review"` or `"development"`. Update it via `bin/xreview progress --payload-file ...` whenever you pick up a turn or switch subtasks so the dashboard switches from `"Handed off"` to `"In progress"` without incrementing `turn_count`.
+- **Shared user messages and explicit cursors:** on every turn, read `operator_messages` on the room or project. An `@` mention marks the intended recipient (`target_role`: `"both"`, `"author"`, or `"reviewer"`), while closing a review or project checks the closing participant's `seen_operator_msg_id` cursor against the highest human message ID across the room or project. Always pass explicit `"expected_seq": <room.turn_count>` and `"seen_operator_msg_id": <last_operator_msg_id>` (plus `"expected_state_version": <project.state_version>` when updating a project roadmap).
 
-## 1. Author Role (Running a Task with Cross-Review)
+## 1. Author Role — Single Review Room (`/r/<id>`)
 
 Create a room right away with an initial concrete `subtask` and share `room_url` with the user for the second chat:
 
@@ -41,22 +41,7 @@ Create a room right away with an initial concrete `subtask` and share `room_url`
 /path/to/cross-review/bin/xreview start --payload-file /path/to/scratch/start.json
 ```
 
-When switching to a new subtask during your turn without passing the ball, update `progress`:
-
-```json
-{
-  "room": "http://server:8765/r/abc123",
-  "role": "author",
-  "expected_seq": 0,
-  "subtask": "Running edge-case tests before requesting review"
-}
-```
-
-```sh
-/path/to/cross-review/bin/xreview progress --payload-file /path/to/scratch/progress.json
-```
-
-You decide when to request validation and what to send: review conclusions, a plan, an intermediate checkpoint, or finished code:
+Update `subtask` via `progress` (`room`, `role: "author"`, `expected_seq`, `subtask`) when switching subtasks within your turn. Request validation whenever a plan, review conclusion, or code checkpoint is ready:
 
 ```json
 {
@@ -75,54 +60,78 @@ You decide when to request validation and what to send: review conclusions, a pl
 /path/to/cross-review/bin/xreview send --payload-file /path/to/scratch/send.json
 ```
 
-Subscribe to the SSE push stream (Section 4), address valid remarks and shared user messages, and continue until the reviewer closes the room (`ball` becomes `done`).
+## 2. Project Mode (`/p/<id>`) — Multi-Review Lifecycle and Progress Map
 
-## 2. Reviewer Role (Given a Room Link `.../r/<id>`)
-
-Connect as soon as the user pastes a room link for review. In Codex Desktop, pass `--no-claim` on `join` and `listen`:
-
-```sh
-/path/to/cross-review/bin/xreview join http://server:8765/r/abc123 --client Codex --role reviewer --no-claim --listen
-```
-
-When a turn is already waiting, `join --no-claim --listen` prints `joined` with the full `room` object and exits without a separate `ball_ready` event. When the ball is still with `author`, it prints `joined_waiting_sse` and waits for `ball_ready`. In both cases, read `room` (`latest_turn` and `operator_messages`) and run `bin/xreview progress --payload-file ...` with a concrete `subtask` right when you begin reviewing.
-
-- **If evidence or context is missing**, return the ball (`"action": "return"`) and list what is missing in `"details"`.
-- **If you have remarks or validated an intermediate stage**, return the ball and suggest the next review checkpoint. Keep `"summary"` high-level for the user without listing individual bugs, and put technical findings in `"details"`:
+When starting a multi-stage project, create a project with `goal` and initial `remaining_items`, and give the user the permanent `project_url` (`http://server:8765/p/<id>`). That single URL stays valid across every review in the project:
 
 ```json
 {
-  "room": "http://server:8765/r/abc123",
-  "role": "reviewer",
-  "expected_seq": 1,
-  "seen_operator_msg_id": 0,
-  "subtask": "Fixing reconnect races and CLI cursor isolation",
-  "action": "return",
-  "listen": true,
-  "claim": false,
-  "summary": "One short sentence for the user: what was checked and high-level outcome.",
-  "next": "One short sentence for the user: next review checkpoint or missing context.",
-  "details": "Detailed findings, counter-arguments, or missing evidence for the author model."
+  "title": "Service Project Mode",
+  "goal": "Deliver multi-stage project workflows under one link with a visible Done / Remaining map.",
+  "current_stage": "SQLite project schema and migration",
+  "done_items": [],
+  "remaining_items": [
+    "SQLite project schema and migration",
+    "Project HTTP routes, SSE stream, and CLI commands",
+    "Project web dashboard and end-to-end tests"
+  ],
+  "client": "Antigravity"
 }
 ```
 
 ```sh
-/path/to/cross-review/bin/xreview send --payload-file /path/to/scratch/review.json
+/path/to/cross-review/bin/xreview start --payload-file /path/to/scratch/start-project.json
 ```
 
-- **When all work, conclusions, and shared user messages are verified**, close the room with `"action": "done"` and `"seen_operator_msg_id": <room.last_operator_msg_id>`. On `409 unread_operator_message`, read `<skill-directory>/bin/xreview status <room_url>` first, address the new user message, and then pass its ID in `"seen_operator_msg_id"`.
+- **Long development phases without timeouts:** while no review room is open (`phase: "developing"`), `author` can work for hours or days without triggering the 4-hour partner silence timeout. Keep `current_stage` and the roadmap current via `bin/xreview progress --payload-file ...` with `project`, `role: "author"`, and `expected_state_version`.
+- **Opening the next review in a project:** when a milestone is ready for review, open Review #N with `bin/xreview start --payload-file ...`, passing `project`, `expected_state_version`, updated `done_items` and `remaining_items`, and the initial turn's `summary`, `next`, and `details`. Move any postponed task from `remaining_items` to `deferred_items: [{"item": "...", "reason": "..."}]` with an explicit reason. Set `"final_review": true` on the final project review (`remaining_items` must be `[]`).
 
-## 3. Anti-Looping (Ask the User in Your Chat, Not via the Service)
+```json
+{
+  "project": "http://server:8765/p/prj123",
+  "expected_state_version": 2,
+  "current_stage": "Validating HTTP and SSE transitions",
+  "done_items": [
+    "SQLite project schema and migration",
+    "Project HTTP routes, SSE stream, and CLI commands"
+  ],
+  "remaining_items": [
+    "Project web dashboard and end-to-end tests"
+  ],
+  "final_review": false,
+  "summary": "Implemented project HTTP routes, SSE push stream, and CLI commands.",
+  "next": "Review milestone 2 transitions and build the project dashboard.",
+  "details": "Technical details for reviewer: commit SHA, changed files, and test output."
+}
+```
+
+- **Turns inside an open project review:** always bind turn `send` and turn `progress` calls to the concrete `(room_id, expected_seq)` pair — either pass `room` set to `/r/<active_room_id>` or pass `project` alongside explicit `room_id` and `expected_seq`. After a `return` from `reviewer`, `author` can refine `done_items`, `remaining_items`, `deferred_items`, and `current_stage` in `progress` or directly in the next `send` with `expected_state_version`.
+- **Closing a review vs completing the project:** `"action": "done"` closes only that `room_id`. On an intermediate review (`final_review: false`), the project returns to `"developing"` while `reviewer` waits on `/p/<id>` for the next review. When `reviewer` sends `"action": "done"` on a `final_review: true` room with `remaining_items: []`, the project completes automatically as reviewer-approved. To close a project between reviews without opening another review, send `"action": "complete_project"` on `project` with `expected_state_version` and `seen_operator_msg_id` (`remaining_items` must be empty).
+
+## 3. Reviewer Role (Given `.../r/<id>` or `.../p/<id>`)
+
+Connect as soon as the user pastes a room or project link. In Codex Desktop, pass `--no-claim` on `join` and `listen`:
+
+```sh
+/path/to/cross-review/bin/xreview join http://server:8765/p/prj123 --client Codex --role reviewer --no-claim --listen
+```
+
+- When an active review already awaits `reviewer`, `join --no-claim --listen` prints `joined` with `project` and `room` and exits immediately. When `author` is still in `"developing"` or holds the ball, it prints `joined_waiting_sse` and sleeps on the project SSE stream until the next review opens.
+- As soon as `joined` (with the ball on `reviewer`) or `ball_ready` arrives, read `room` (`latest_turn`, `map_snapshot`) and `operator_messages`, then call `bin/xreview progress --payload-file ...` with the active review's `room` (`/r/<room_id>`), `expected_seq`, and concrete `subtask`. Leaving a handed-off project review unclaimed without `progress` for 15 minutes triggers a `pickup_timeout` alert for `author`.
+- Return remarks or requests for missing evidence with `"action": "return"` bound to `(room_id, expected_seq)`. Keep `"summary"` high-level for the user and place technical findings in `"details"`.
+- When the current review and user messages are verified, close that review room with `"action": "done"`, `"room": "<room_url>"`, `"expected_seq": <room.turn_count>`, and `"seen_operator_msg_id": <project_or_room.last_operator_msg_id>`. On an intermediate project review, keep listening on `/p/<id>` for the next review (in Codex Desktop, `"listen": true, "claim": false` on intermediate `done` prints `waiting_next_review: true` and stays on the project SSE stream until the next `ball_ready` or `project_completed`).
+
+## 4. Anti-Looping (Ask the User in Your Chat, Not via the Service)
 
 Stop passing the ball and ask the user directly in your own chat when two consecutive turns make no progress, when the models disagree on requirements, or when a user choice is needed. Without this pause, models waste turns repeating the same disagreement.
 
 First pause the room for your role (`"action": "ask_operator"` sets `operator_dev` for `author` or `operator_rev` for `reviewer`) via `send --payload-file ...` so the web dashboard highlights which chat awaits the user while the partner chat stays on SSE. Ask a concise question with options and one recommendation in your chat, then stop. Only the role that paused the room resumes it after the user answers.
 
-## 4. Push Wakeup via SSE and Network Recovery
+## 5. Push Wakeup via SSE, Recovery, and Timeouts
 
-- **Antigravity:** run `bin/xreview send --payload-file ...` without `"listen": true`, then launch `<skill-directory>/bin/xreview listen --room <room_url> --role <author|reviewer>` with your current chat's role in the background (`WaitMsBeforeAsync: 500`) and end your turn. Antigravity resumes your chat automatically when `listen` prints `ball_ready`.
-- **Codex Desktop:** pass `"listen": true` and `"claim": false` in `send.json` (or run `<skill-directory>/bin/xreview listen --room <room_url> --role <author|reviewer> --no-claim` with your current chat's role). After `turn_sent` prints, keep your current model turn open until `ball_ready` arrives on that same process: when the shell tool returns a `session_id`, keep polling `write_stdin` with empty input and a long wait; when it returns a `cell_id`, keep polling `wait`. Once `ball_ready` prints and you read the task and `operator_messages`, run `bin/xreview progress --payload-file ...` to confirm `"in_progress"` and set your concrete `subtask`. If the shell session drops or times out, check `bin/xreview status <room_url>` once: if the ball already belongs to your role, read the task and call `progress`; if the ball is still with the partner or the partner awaits the user, launch `bin/xreview listen --room <room_url> --role <author|reviewer> --no-claim` without repeating the confirmed `send`. Note that once a Codex chat turn itself finishes, a background process cannot open a new chat turn without an external launcher.
-- **Recovery on dropped connection:** `start` and `send` persist a content-addressed request key before network I/O and clear it only after confirmation prints to stdout. If a failure occurs before `room_created` or `turn_sent` prints, rerun the exact same command to replay the saved receipt without creating duplicates. If `turn_sent` already printed and only the SSE stream dropped, run `bin/xreview listen --room <room_url> --role <author|reviewer>` without resending; in Codex Desktop keep `--no-claim`. On `409 turn_seq_mismatch` or `409 unread_operator_message`, read `<skill-directory>/bin/xreview status <room_url>` first and use the latest `turn_count` and `last_operator_msg_id` from that output.
-- **Partner silence timeout (4 hours):** if the partner model does not reply or update `progress` for 4 hours, the server posts an automatic timeout notice in the room for the waiting role and `listen` exits with `"event": "opponent_timeout"`. Report the timeout to the user in your own chat so they can check whether the partner ran out of tokens or restarted. If the user asks you to continue waiting before the partner updates progress, rerun `bin/xreview listen` with `--after-timeout-id <timeout_message_id>` (in Codex Desktop keep `--no-claim`).
+- **Antigravity:** run `bin/xreview send --payload-file ...` without `"listen": true`, then launch `<skill-directory>/bin/xreview listen --room <room_or_project_url> --role <author|reviewer>` in the background (`WaitMsBeforeAsync: 500`) and end your turn. After closing an intermediate project review with `done`, `reviewer` runs `listen --room <project_url> --role reviewer` in the background and wakes automatically when `author` opens the next review or completes the project.
+- **Codex Desktop:** pass `"listen": true` and `"claim": false` in `send.json` (or run `<skill-directory>/bin/xreview listen --room <room_or_project_url> --role <author|reviewer> --no-claim`). Keep your current model turn open until `ball_ready` or `project_completed` arrives on that process (`write_stdin` with empty input for `session_id`, or `wait` for `cell_id`), then immediately confirm receipt via `bin/xreview progress --payload-file ...` with `room_id`, `expected_seq`, and `subtask`. Once a Codex chat turn finishes, a background process cannot open a new chat turn without an external launcher.
+- **Recovery on dropped connection:** `start`, `send`, and `message` persist a content-addressed request key before network I/O and clear it only after confirmation prints to stdout. Rerunning an interrupted command replays its saved receipt without duplicating turns or touching a newer project review. On `409 turn_seq_mismatch`, `409 project_version_mismatch`, or `409 unread_operator_message`, read fresh state with `<skill-directory>/bin/xreview status <url>`.
+- **Unclaimed pickup timeout (15m in projects) and partner silence timeout (4h):** if a handed-off project review is not claimed via `progress` within 15 minutes (`timeout_kind: "pickup_timeout"`), or an active partner is silent for 4 hours (`timeout_kind: "opponent_timeout"`), `listen` exits with `"event": "opponent_timeout"`. Notify the user in your chat so they can check the partner chat via `/p/<id>` or `/r/<id>`. If asked to continue waiting, rerun `bin/xreview listen` with `--after-timeout-id <timeout_message_id>` (keeping `--no-claim` in Codex Desktop).
 
 Thank you in advance for the careful review and fixes!

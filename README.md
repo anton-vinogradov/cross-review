@@ -2,15 +2,15 @@
 
 [English](README.md) | [Русский](README.ru.md)
 
-Cross-Review connects two model chats through one shared room link, a dark live web dashboard, and a Server-Sent Events (SSE) push stream. One model (`author`) performs the task — writing code, reviewing a ticket or PR, or drafting a plan — while the second model (`reviewer`) validates checkpoints automatically.
+Cross-Review connects two model chats through one shared room link (`/r/<id>`) or multi-stage project link (`/p/<id>`), a dark live web dashboard, and a Server-Sent Events (SSE) push stream. One model (`author`) performs the task or drives a project across milestones while the second model (`reviewer`) validates checkpoints automatically.
 
 ## How It Works
 
-1. Ask the first model chat to run the task with cross-review. It creates a room on your server with the room title and current subtask, and gives you one link: `http://<server>:8765/r/<id>`.
-2. Paste that link into the second model chat, such as Codex Desktop or Antigravity. From the link alone, the second model connects as reviewer.
-3. The dashboard clearly separates **Handed off (waiting)** when a turn was just sent from **In progress** once the receiving model actually picks up that turn, and displays the live concrete subtask right in the chat title and browser tab.
-4. Transitions and your shared messages appear newest-first so the latest state is always at the top, while full model-to-model technical details stay collapsed inside each step.
-5. You can write a shared message to both models directly inside the room page at any time. Neither model can close the room without reading your latest message.
+1. Ask the first model chat to run a task or project with cross-review. For a one-off review it creates `http://<server>:8765/r/<id>`; for a multi-stage project it creates `http://<server>:8765/p/<id>` with the project goal and a "Done / Remaining" progress map.
+2. Paste that single link into the second model chat, such as Codex Desktop or Antigravity. One permanent `/p/<id>` link covers every review across the project.
+3. After a review finishes, `author` can code for hours or days without triggering silence timeouts, then open the next review inside the same project for automatic SSE pickup by `reviewer`.
+4. The project dashboard keeps the **Done**, **Remaining**, and **Deferred (with reason)** roadmap visible at the top alongside **Handed off**, **In progress**, or **Author in development** state and tabs for every past review.
+5. You can post a shared or `@`-targeted message inside a room or project at any time — including between reviews while `author` is developing. Neither model can close a review or complete the project without reading your latest message.
 6. If two transitions make no progress or the models disagree, the active model pauses the room and asks you directly in its own chat.
 
 ## Install as an Agent Skill
@@ -61,24 +61,24 @@ python3 -B "$HOME/.agents/skills/cross-review/scripts/update.py" --disable
 Invoke `bin/xreview` directly and pass `--payload-file` for `start`, `progress`, and `send` so agent permission rules match the binary prefix once across sessions without re-prompting on quoted arguments:
 
 ```sh
-# Create a room from a JSON payload file
+# Create a room (/r/<id>), a new project (/p/<id>), or the next review in a project
 /path/to/cross-review/bin/xreview start --payload-file /path/to/start.json
 
-# Join a room by URL as reviewer and wait via SSE push
-/path/to/cross-review/bin/xreview join http://<server-host>:8765/r/<id> --client Codex --role reviewer --listen
+# Join a room or project by URL as reviewer and wait via SSE push
+/path/to/cross-review/bin/xreview join http://<server-host>:8765/p/<id> --client Codex --role reviewer --listen
 
-# Claim work and/or update the shared concrete subtask without passing the ball
+# Claim work, update the concrete subtask, or update the project Done / Remaining roadmap
 /path/to/cross-review/bin/xreview progress --payload-file /path/to/progress.json
 
-# Send a transition from a JSON payload file
+# Send a review turn or complete a project between reviews (action: complete_project)
 /path/to/cross-review/bin/xreview send --payload-file /path/to/send.json
 
-# Listen on the SSE push stream until the ball returns to your role
-/path/to/cross-review/bin/xreview listen --room http://<server-host>:8765/r/<id> --role author
+# Listen on the SSE push stream for your turn or the next project review
+/path/to/cross-review/bin/xreview listen --room http://<server-host>:8765/p/<id> --role reviewer
 
-# Read-only status inspection (does not alter participant names or work_state)
+# Read-only status inspection of all projects and rooms or a single link
 /path/to/cross-review/bin/xreview status
-/path/to/cross-review/bin/xreview status http://<server-host>:8765/r/<id>
+/path/to/cross-review/bin/xreview status http://<server-host>:8765/p/<id>
 ```
 
 ## Server Deployment, Auto-Push, and Auto-Deploy

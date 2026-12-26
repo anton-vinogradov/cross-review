@@ -1063,6 +1063,159 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       font-weight: 650;
     }
 
+    .proj-kind-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      font-weight: 650;
+      background: #132a2e;
+      border: 1px solid #1f6b73;
+      color: #7ef2e0;
+      margin-right: 8px;
+      vertical-align: middle;
+    }
+    .cli-sse-dot {
+      display: inline-block;
+      font-size: 10.5px;
+      font-weight: 650;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: #0f291a;
+      border: 1px solid #236638;
+      color: #7ee787;
+      margin-left: 2px;
+    }
+    .project-map-card {
+      background: #121824;
+      border: 1px solid #232f42;
+      border-radius: 14px;
+      padding: 14px 16px;
+      margin-top: 14px;
+    }
+    .project-goal-line {
+      font-size: 13.5px;
+      color: #c9d4e4;
+      margin: 0 0 10px 0;
+      line-height: 1.45;
+      word-break: break-word;
+    }
+    .project-goal-label {
+      color: #8b9bb0;
+      font-weight: 600;
+    }
+    .map-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 8px;
+    }
+    .map-title {
+      font-size: 14.5px;
+      font-weight: 700;
+      color: #f0f6fc;
+      margin: 0;
+    }
+    .map-progress-track {
+      width: 100%;
+      height: 7px;
+      background: #0b0f17;
+      border: 1px solid #1e293b;
+      border-radius: 999px;
+      overflow: hidden;
+      margin-bottom: 12px;
+    }
+    .map-progress-fill {
+      height: 100%;
+      background: linear-gradient(90deg, #238636, #2dd4bf);
+      border-radius: 999px;
+      transition: width 0.2s ease;
+    }
+    .map-checklist {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-top: 6px;
+    }
+    .map-check-row {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      font-size: 13.2px;
+      line-height: 1.45;
+      color: #e6eef8;
+      word-break: break-word;
+    }
+    .map-check-row.is-done-item {
+      color: #b9d3c3;
+    }
+    .map-check-row.is-current-stage {
+      color: #7ef2e0;
+      font-weight: 600;
+    }
+    .map-check-icon {
+      flex-shrink: 0;
+      font-weight: 700;
+      width: 16px;
+    }
+    .map-check-row.is-done-item .map-check-icon {
+      color: #3fb950;
+    }
+    .map-check-row.is-rem-item .map-check-icon {
+      color: #58a6ff;
+    }
+    .map-deferred-box {
+      margin-top: 12px;
+      padding-top: 10px;
+      border-top: 1px solid #1c2636;
+    }
+    .map-deferred-row {
+      font-size: 12.8px;
+      color: #d9c8a9;
+      margin-top: 5px;
+      line-height: 1.45;
+      word-break: break-word;
+    }
+    .review-tabs-bar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      margin-bottom: 12px;
+    }
+    .review-tab-btn {
+      background: #121824;
+      border: 1px solid #263346;
+      color: #9fb0c7;
+      font-size: 12.5px;
+      font-weight: 600;
+      padding: 6px 12px;
+      border-radius: 9px;
+      cursor: pointer;
+    }
+    .review-tab-btn:hover {
+      color: #f0f6fc;
+      border-color: #3e5270;
+    }
+    .review-tab-btn.active {
+      background: #1b283d;
+      border-color: #388bfd;
+      color: #f0f6fc;
+    }
+    .archive-view-banner {
+      background: #141d2b;
+      border: 1px solid #2b3d59;
+      color: #b7c9e2;
+      border-radius: 10px;
+      padding: 8px 12px;
+      font-size: 12.5px;
+      margin-bottom: 12px;
+    }
+
     @media (max-width: 1120px) {
       .room-workspace {
         grid-template-columns: 1fr;
@@ -1181,10 +1334,15 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
   <script>
     let rooms = [];
+    let projects = [];
     let activeRoomDetail = null;
     let activeRoomMissing = false;
     let historyLoadError = "";
     let detailReqCounter = 0;
+    let activeProjectDetail = null;
+    let activeProjectMissing = false;
+    let projectLoadError = "";
+    let projectReqCounter = 0;
     let needsLogin = false;
     let eventSource = null;
     let overviewFilter = "active";
@@ -1196,6 +1354,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     const sendingMessageRooms = new Set();
     const messageErrorByRoom = new Map();
     const pendingMessageReqIds = new Map();
+    const selectedProjectReviewByProject = new Map();
 
     function makeClientRequestId() {
       return "ui-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10);
@@ -1301,11 +1460,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       return { query: query.toLowerCase(), start: atStart, end: pos };
     }
 
-    function makeRoleBadgesNodes(room) {
+    function makeRoleBadgesNodes(room, opts) {
+      const options = opts || {};
       const devName = room.developer_client || "Автор";
       const revName = room.reviewer_client || "ждёт подключения";
-      const authorActive = (room.ball === "developer" || room.ball === "operator_dev");
-      const revActive = (room.ball === "reviewer" || room.ball === "operator_rev");
+      const ball = options.effectiveBall !== undefined ? options.effectiveBall : room.ball;
+      const authorActive = (ball === "developer" || ball === "operator_dev" || options.phase === "developing");
+      const revActive = (ball === "reviewer" || ball === "operator_rev");
 
       const aBadge = document.createElement("span");
       aBadge.className = "role-badge-pair is-author" + (authorActive ? " is-active-holder" : "");
@@ -1316,6 +1477,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       aVal.className = "role-badge-val";
       aVal.textContent = devName;
       aBadge.append(aKey, aVal);
+      if (options.cliAuthorConnected) {
+        const aSse = document.createElement("span");
+        aSse.className = "cli-sse-dot";
+        aSse.textContent = "SSE";
+        aBadge.appendChild(aSse);
+      }
 
       const rBadge = document.createElement("span");
       rBadge.className = "role-badge-pair is-reviewer" + (revActive ? " is-active-holder" : "");
@@ -1326,6 +1493,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       rVal.className = "role-badge-val";
       rVal.textContent = revName;
       rBadge.append(rKey, rVal);
+      if (options.cliReviewerConnected) {
+        const rSse = document.createElement("span");
+        rSse.className = "cli-sse-dot";
+        rSse.textContent = "SSE";
+        rBadge.appendChild(rSse);
+      }
 
       return [aBadge, rBadge];
     }
@@ -1333,6 +1506,43 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     function currentRouteRoomId() {
       const m = window.location.pathname.match(/^\\/r\\/([A-Za-z0-9._-]{2,64})\\/?$/);
       return m ? m[1] : null;
+    }
+
+    function currentRouteProjectId() {
+      const m = window.location.pathname.match(/^\\/p\\/([A-Za-z0-9._-]{2,64})\\/?$/);
+      return m ? m[1] : null;
+    }
+
+    function formatProjectHeading(proj) {
+      if (!proj) return "";
+      const base = String(proj.title || "").trim();
+      const ar = proj.active_room;
+      const stage = String((ar && ar.subtask) || proj.current_stage || "").trim();
+      return stage ? (base + " · " + stage) : base;
+    }
+
+    function populateProjectHeadingNode(el, proj, withPill) {
+      if (withPill) {
+        const pill = document.createElement("span");
+        pill.className = "proj-kind-pill";
+        pill.textContent = "Проект";
+        el.appendChild(pill);
+      }
+      const base = String(proj.title || "").trim();
+      const ar = proj.active_room;
+      const stage = String((ar && ar.subtask) || proj.current_stage || "").trim();
+      const baseSpan = document.createElement("span");
+      baseSpan.textContent = base;
+      el.appendChild(baseSpan);
+      if (stage) {
+        const sepSpan = document.createElement("span");
+        sepSpan.className = "subtask-sep";
+        sepSpan.textContent = " · ";
+        const subSpan = document.createElement("span");
+        subSpan.className = "subtask-part";
+        subSpan.textContent = stage;
+        el.append(sepSpan, subSpan);
+      }
     }
 
     function formatChatHeading(room) {
@@ -1365,6 +1575,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         document.title = "Вход — Cross-Review";
         return;
       }
+      const routeProjId = currentRouteProjectId();
+      if (routeProjId) {
+        const proj = mergeProjectForDetailView(routeProjId);
+        if (proj) {
+          document.title = formatProjectHeading(proj) + " — Cross-Review";
+          return;
+        }
+      }
       const routeId = currentRouteRoomId();
       if (routeId) {
         const room = mergeRoomForDetailView(routeId);
@@ -1373,7 +1591,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           return;
         }
       }
-      const activeWithSub = rooms.find((r) => r.ball !== "done" && String(r.subtask || "").trim());
+      const activeProj = projects.find((p) => p.status !== "completed");
+      if (activeProj) {
+        document.title = formatProjectHeading(activeProj) + " — Cross-Review";
+        return;
+      }
+      const activeWithSub = rooms.find((r) => !r.project_id && r.ball !== "done" && String(r.subtask || "").trim());
       if (activeWithSub) {
         document.title = formatChatHeading(activeWithSub) + " — Cross-Review";
         return;
@@ -1381,15 +1604,23 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       document.title = "Cross-Review — Чаты и переходы";
     }
 
-    function applyRouteChange(roomId) {
+    function applyRouteChange(roomId, projectId) {
       detailReqCounter += 1;
+      projectReqCounter += 1;
       activeRoomMissing = false;
       historyLoadError = "";
+      activeProjectMissing = false;
+      projectLoadError = "";
       if (!roomId || !activeRoomDetail || activeRoomDetail.room_id !== roomId) {
         activeRoomDetail = null;
       }
+      if (!projectId || !activeProjectDetail || activeProjectDetail.project_id !== projectId) {
+        activeProjectDetail = null;
+      }
       render();
-      if (roomId) {
+      if (projectId) {
+        loadProjectDetail(projectId);
+      } else if (roomId) {
         loadRoomDetail(roomId);
       }
     }
@@ -1399,11 +1630,19 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       if (window.location.pathname !== targetPath) {
         window.history.pushState(null, "", targetPath);
       }
-      applyRouteChange(roomId);
+      applyRouteChange(roomId, null);
+    }
+
+    function navigateToProject(projectId) {
+      const targetPath = projectId ? ("/p/" + encodeURIComponent(projectId)) : "/";
+      if (window.location.pathname !== targetPath) {
+        window.history.pushState(null, "", targetPath);
+      }
+      applyRouteChange(null, projectId);
     }
 
     window.addEventListener("popstate", () => {
-      applyRouteChange(currentRouteRoomId());
+      applyRouteChange(currentRouteRoomId(), currentRouteProjectId());
     });
 
     function formatClock(tsSec) {
@@ -1466,6 +1705,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
       if (room.opponent_timed_out && (room.ball === "reviewer" || room.ball === "developer")) {
         const silentWho = room.ball === "reviewer" ? rev : dev;
+        if (room.timeout_kind === "pickup_timeout") {
+          return {
+            tone: "tone-op",
+            hollowDot: false,
+            since: room.ball_activity_at || room.ball_updated_at || room.updated_at,
+            badge: "Не подхвачено · ждёт " + silentWho,
+            bannerTitle: "Задание ещё не взято в работу · нет progress от " + silentWho + turnSuffix,
+            hint: "Открой чат " + silentWho + ": ревью ещё не подтверждено через progress."
+          };
+        }
         return {
           tone: "tone-op",
           hollowDot: false,
@@ -1649,6 +1898,306 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       };
     }
 
+    function describeProjectStatus(proj) {
+      const dev = proj.developer_client || "Автор";
+      const rev = proj.reviewer_client || "";
+      const revCount = Number(proj.review_count || 0);
+      if (proj.status === "completed" || proj.phase === "completed") {
+        if (proj.approved_by_reviewer) {
+          return {
+            tone: "tone-done",
+            hollowDot: false,
+            since: proj.completed_at || proj.updated_at,
+            badge: "Проект завершён · одобрено ревьюером",
+            bannerTitle: "Проект завершён · одобрено ревьюером",
+            hint: proj.completion_summary || ""
+          };
+        }
+        return {
+          tone: "tone-op",
+          hollowDot: false,
+          since: proj.completed_at || proj.updated_at,
+          badge: "Проект закрыт автором без финального одобрения ревьюера",
+          bannerTitle: "Проект закрыт автором без финального одобрения ревьюера",
+          hint: proj.completion_summary || "Автор закрыл проект между ревью без финального подтверждения ревьюера."
+        };
+      }
+
+      const ar = proj.active_room;
+      if (ar && ar.ball !== "done") {
+        const base = describeBall(ar);
+        const rNum = Number(ar.review_number || revCount || 1);
+        const revPrefix = "Ревью № " + rNum + (ar.is_final_review ? " (финальное)" : "") + " · ";
+        return {
+          tone: base.tone,
+          hollowDot: base.hollowDot,
+          since: base.since,
+          badge: revPrefix + base.badge,
+          bannerTitle: revPrefix + (base.bannerTitle || base.badge),
+          hint: base.hint
+        };
+      }
+
+      const afterLabel = revCount > 0 ? (" · после ревью № " + revCount) : "";
+      let devHint = "";
+      if (!rev) {
+        devHint = "Передай постоянную ссылку /p/" + proj.project_id + " во второй чат — она действует на все ревью проекта.";
+      } else if (proj.cli_reviewer_connected) {
+        devHint = "Ревьюер " + rev + " слушает SSE проекта и автоматически подхватит следующее ревью.";
+      } else {
+        devHint = "Пауза на разработку без тайм-аута. Когда автор откроет следующее ревью, " + rev + " продолжит по этой же ссылке.";
+      }
+      return {
+        tone: "tone-dev",
+        hollowDot: false,
+        since: proj.updated_at,
+        badge: "Автор в разработке · " + dev + afterLabel,
+        bannerTitle: "Автор в разработке · " + dev + afterLabel,
+        hint: devHint
+      };
+    }
+
+    function sortProjects(list) {
+      return list.slice().sort((a, b) => {
+        const aDone = a.status === "completed" ? 1 : 0;
+        const bDone = b.status === "completed" ? 1 : 0;
+        if (aDone !== bDone) return aDone - bDone;
+        return (b.updated_at || 0) - (a.updated_at || 0);
+      });
+    }
+
+    function upsertProjectSummary(updated) {
+      if (!updated || !updated.project_id) return;
+      if (updated.active_room) {
+        upsertRoomSummary(updated.active_room);
+      }
+      if (updated.latest_room) {
+        upsertRoomSummary(updated.latest_room);
+      }
+      (updated.reviews || []).forEach((r) => upsertRoomSummary(r));
+      const idx = projects.findIndex((p) => p.project_id === updated.project_id);
+      if (idx >= 0) {
+        const prev = projects[idx];
+        const prevSeq = Number(prev.event_seq || 0);
+        const nextSeq = Number(updated.event_seq || 0);
+        if (nextSeq < prevSeq) {
+          return;
+        }
+        const merged = Object.assign({}, prev, updated);
+        if (!updated.reviews && prev.reviews) {
+          const accRevs = prev.reviews.slice();
+          [updated.active_room, updated.latest_room].forEach((cand) => {
+            if (cand && cand.room_id) {
+              const rIdx = accRevs.findIndex((x) => x.room_id === cand.room_id);
+              if (rIdx >= 0) accRevs[rIdx] = Object.assign({}, accRevs[rIdx], cand);
+              else accRevs.unshift(cand);
+            }
+          });
+          merged.reviews = accRevs;
+        }
+        if (!updated.operator_messages && prev.operator_messages) {
+          const accOps = prev.operator_messages.slice();
+          if (updated.latest_operator_message && !accOps.some((m) => m.id === updated.latest_operator_message.id)) {
+            accOps.push(updated.latest_operator_message);
+            accOps.sort((a, b) => a.id - b.id);
+          }
+          merged.operator_messages = accOps;
+        }
+        projects[idx] = merged;
+      } else {
+        projects.push(updated);
+      }
+      projects = sortProjects(projects);
+    }
+
+    function mergeProjectForDetailView(projectId) {
+      const sumProj = projects.find((p) => p.project_id === projectId) || null;
+      const detProj = (activeProjectDetail && activeProjectDetail.project_id === projectId) ? activeProjectDetail : null;
+      if (!sumProj && !detProj) return null;
+      if (!sumProj) return detProj;
+      if (!detProj) {
+        const fbRevs = sumProj.reviews
+          ? sumProj.reviews
+          : (sumProj.active_room ? [sumProj.active_room] : (sumProj.latest_room ? [sumProj.latest_room] : []));
+        const fbOps = sumProj.operator_messages
+          ? sumProj.operator_messages
+          : (sumProj.latest_operator_message ? [sumProj.latest_operator_message] : []);
+        return Object.assign({}, sumProj, { reviews: fbRevs, operator_messages: fbOps });
+      }
+      const sumSeq = Number(sumProj.event_seq || 0);
+      const detSeq = Number(detProj.event_seq || 0);
+      const fresher = sumSeq >= detSeq ? sumProj : detProj;
+
+      const revMap = new Map();
+      (detProj.reviews || []).forEach((r) => {
+        if (r && r.room_id) revMap.set(r.room_id, r);
+      });
+      (sumProj.reviews || []).forEach((r) => {
+        if (r && r.room_id) {
+          const prev = revMap.get(r.room_id);
+          if (!prev || Number(r.event_seq || 0) >= Number(prev.event_seq || 0)) {
+            revMap.set(r.room_id, Object.assign({}, prev || {}, r));
+          }
+        }
+      });
+      [fresher.active_room, fresher.latest_room].forEach((cand) => {
+        if (cand && cand.room_id) {
+          const prev = revMap.get(cand.room_id);
+          const mergedRoom = mergeRoomForDetailView(cand.room_id) || cand;
+          revMap.set(cand.room_id, Object.assign({}, prev || {}, mergedRoom));
+        }
+      });
+      const mergedReviews = Array.from(revMap.values()).sort(
+        (a, b) => (Number(b.review_number || 0) - Number(a.review_number || 0)) || ((b.created_at || 0) - (a.created_at || 0))
+      );
+
+      const baseOps = (detProj.operator_messages || []).slice();
+      (sumProj.operator_messages || []).forEach((m) => {
+        if (!baseOps.some((x) => x.id === m.id)) baseOps.push(m);
+      });
+      const latestOp = fresher.latest_operator_message;
+      if (latestOp && !baseOps.some((m) => m.id === latestOp.id)) {
+        baseOps.push(latestOp);
+      }
+      baseOps.sort((a, b) => a.id - b.id);
+
+      const mergedActiveRoom = fresher.active_room_id
+        ? (mergeRoomForDetailView(fresher.active_room_id) || fresher.active_room)
+        : null;
+      return Object.assign({}, detProj, fresher, {
+        active_room: mergedActiveRoom,
+        reviews: mergedReviews,
+        operator_messages: baseOps
+      });
+    }
+
+    async function submitProjectOperatorMessage(projectId) {
+      const draftKey = "p:" + projectId;
+      if (sendingMessageRooms.has(draftKey)) return;
+      const sentRawDraft = draftMessages.get(draftKey) || "";
+      const trimmed = sentRawDraft.trim();
+      if (!trimmed) return;
+
+      const prevPending = pendingMessageReqIds.get(draftKey);
+      const projObj = mergeProjectForDetailView(projectId);
+      const targetRole = inferDraftTargetRole(projObj, trimmed);
+      const reqId = (prevPending && prevPending.text === trimmed && prevPending.targetRole === targetRole)
+        ? prevPending.reqId
+        : makeClientRequestId();
+      pendingMessageReqIds.set(draftKey, { text: trimmed, targetRole: targetRole, reqId: reqId });
+      sendingMessageRooms.add(draftKey);
+      messageErrorByRoom.delete(draftKey);
+      render();
+
+      try {
+        const resp = await fetch("/api/projects/" + encodeURIComponent(projectId) + "/messages", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text: trimmed, target_role: targetRole, request_id: reqId })
+        });
+        if (resp.status === 401) {
+          sendingMessageRooms.delete(draftKey);
+          needsLogin = true;
+          render();
+          return;
+        }
+        let data = null;
+        let bodyReadFailed = false;
+        try {
+          data = await resp.json();
+        } catch (e) {
+          bodyReadFailed = true;
+          data = {};
+        }
+        sendingMessageRooms.delete(draftKey);
+        if (!resp.ok) {
+          const latestProj = mergeProjectForDetailView(projectId);
+          const gotProjectClosedCode = resp.status === 409 && Boolean(data && data.code === "project_closed");
+          const isClosed409 = gotProjectClosedCode || (
+            resp.status === 409 && Boolean(latestProj && latestProj.status === "completed")
+          );
+          if (gotProjectClosedCode) {
+            const pIdx = projects.findIndex((p) => p.project_id === projectId);
+            if (pIdx >= 0) {
+              projects[pIdx] = Object.assign({}, projects[pIdx], {
+                status: "completed",
+                phase: "completed",
+                active_room_id: null,
+                active_room: null
+              });
+            }
+            if (activeProjectDetail && activeProjectDetail.project_id === projectId) {
+              activeProjectDetail = Object.assign({}, activeProjectDetail, {
+                status: "completed",
+                phase: "completed",
+                active_room_id: null,
+                active_room: null
+              });
+            }
+            loadProjectDetail(projectId);
+          }
+          messageErrorByRoom.set(
+            draftKey,
+            isClosed409
+              ? "Проект завершён. Сообщение не отправлено."
+              : ((data && data.error) || ("HTTP " + resp.status))
+          );
+          render();
+          return;
+        }
+        if (bodyReadFailed || !data || typeof data !== "object") {
+          const latestProj = mergeProjectForDetailView(projectId);
+          messageErrorByRoom.set(
+            draftKey,
+            (latestProj && latestProj.status === "completed")
+              ? "Проект завершён, связь оборвалась до подтверждения доставки."
+              : "Ответ сервера оборвался — нажми ещё раз для безопасного повтора."
+          );
+          render();
+          return;
+        }
+        const curPending = pendingMessageReqIds.get(draftKey);
+        if (curPending && curPending.reqId === reqId) {
+          pendingMessageReqIds.delete(draftKey);
+        }
+        messageErrorByRoom.delete(draftKey);
+        const currentDraftNow = draftMessages.get(draftKey) || "";
+        if (currentDraftNow === sentRawDraft) {
+          draftMessages.delete(draftKey);
+          expandedComposerRooms.delete(draftKey);
+        }
+        if (data && data.project) {
+          upsertProjectSummary(data.project);
+          if (currentRouteProjectId() === projectId) {
+            const curSeq = (activeProjectDetail && activeProjectDetail.project_id === projectId)
+              ? Number(activeProjectDetail.event_seq || 0)
+              : 0;
+            if (!activeProjectDetail || activeProjectDetail.project_id !== projectId || Number(data.project.event_seq || 0) >= curSeq) {
+              activeProjectDetail = data.project;
+            } else if (activeProjectDetail && data.message) {
+              const ops = (activeProjectDetail.operator_messages || []).slice();
+              if (!ops.some((m) => m.id === data.message.id)) {
+                ops.push(data.message);
+                ops.sort((a, b) => a.id - b.id);
+                activeProjectDetail = Object.assign({}, activeProjectDetail, { operator_messages: ops });
+              }
+            }
+          }
+        }
+        render();
+      } catch (e) {
+        sendingMessageRooms.delete(draftKey);
+        const latestProj = mergeProjectForDetailView(projectId);
+        messageErrorByRoom.set(
+          draftKey,
+          (latestProj && latestProj.status === "completed")
+            ? "Проект завершён, связь оборвалась до подтверждения доставки."
+            : "Ошибка сети — нажми ещё раз для безопасного повтора."
+        );
+        render();
+      }
+    }
+
     function sortRooms(list) {
       return list.slice().sort((a, b) => {
         const aDone = a.ball === "done" ? 1 : 0;
@@ -1772,10 +2321,20 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         sendingMessageRooms.delete(roomId);
         if (!resp.ok) {
           const latestNow = mergeRoomForDetailView(roomId);
-          const isClosed409 = resp.status === 409 && (
-            (data && data.code === "room_closed") ||
-            Boolean(latestNow && latestNow.ball === "done")
+          const gotRoomClosedCode = resp.status === 409 && Boolean(data && data.code === "room_closed");
+          const isClosed409 = gotRoomClosedCode || (
+            resp.status === 409 && Boolean(latestNow && latestNow.ball === "done")
           );
+          if (gotRoomClosedCode) {
+            const rIdx = rooms.findIndex((r) => r.room_id === roomId);
+            if (rIdx >= 0) {
+              rooms[rIdx] = Object.assign({}, rooms[rIdx], { ball: "done", work_state: "done" });
+            }
+            if (activeRoomDetail && activeRoomDetail.room_id === roomId) {
+              activeRoomDetail = Object.assign({}, activeRoomDetail, { ball: "done", work_state: "done" });
+            }
+            loadRoomDetail(roomId);
+          }
           messageErrorByRoom.set(
             roomId,
             isClosed409
@@ -2019,20 +2578,36 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
 
     function renderTopBar() {
-      const activeList = rooms.filter((r) => r.ball !== "done");
-      const doneCount = rooms.length - activeList.length;
+      const standaloneRooms = rooms.filter((r) => !r.project_id);
+      const activeRoomsList = standaloneRooms.filter((r) => r.ball !== "done");
+      const activeProjList = projects.filter((p) => p.status !== "completed");
+      const activeTotal = activeRoomsList.length + activeProjList.length;
+      const doneTotal = (standaloneRooms.length - activeRoomsList.length) + (projects.length - activeProjList.length);
       const countTag = document.getElementById("topCountTag");
       if (needsLogin) {
         countTag.textContent = "требуется вход";
       } else {
-        countTag.textContent = "активных: " + activeList.length + " · завершено: " + doneCount;
+        countTag.textContent = "активных: " + activeTotal + " · завершено: " + doneTotal;
       }
 
       const topRoles = document.getElementById("topRoomRoles");
       if (topRoles) {
         topRoles.replaceChildren();
+        const routeProjId = currentRouteProjectId();
         const routeId = currentRouteRoomId();
-        if (!needsLogin && routeId) {
+        if (!needsLogin && routeProjId) {
+          const proj = mergeProjectForDetailView(routeProjId);
+          if (proj) {
+            const ar = proj.active_room;
+            const badges = makeRoleBadgesNodes(proj, {
+              effectiveBall: ar ? ar.ball : null,
+              phase: proj.phase,
+              cliAuthorConnected: Boolean(proj.cli_author_connected),
+              cliReviewerConnected: Boolean(proj.cli_reviewer_connected)
+            });
+            badges.forEach((b) => topRoles.appendChild(b));
+          }
+        } else if (!needsLogin && routeId) {
           const room = mergeRoomForDetailView(routeId);
           if (room) {
             const badges = makeRoleBadgesNodes(room);
@@ -2087,13 +2662,63 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       root.appendChild(card);
     }
 
+    function describeProjectOverviewSummary(proj) {
+      const doneItems = proj.done_items || [];
+      const remItems = proj.remaining_items || [];
+      const defItems = proj.deferred_items || [];
+      const doneText = doneItems.length > 0
+        ? doneItems.slice(-2).map((x) => "✓ " + x).join(" · ")
+        : "Пока нет закрытых пунктов карты — первый этап в работе.";
+      let remText = "";
+      if (remItems.length > 0) {
+        remText = remItems.slice(0, 2).map((x) => "○ " + x).join(" · ");
+        if (remItems.length > 2) remText += " (и ещё " + (remItems.length - 2) + ")";
+      } else if (defItems.length > 0) {
+        remText = "Обязательные пункты выполнены · отложено с причиной: " + defItems.length;
+      } else {
+        remText = "Все пункты карты проекта выполнены ✓";
+      }
+      return {
+        leftLabel: "Сделано по проекту (" + doneItems.length + " из " + (doneItems.length + remItems.length) + ")",
+        leftText: doneText,
+        rightLabel: "Осталось сделать (" + remItems.length + ")",
+        rightText: remText
+      };
+    }
+
     function renderOverview(root) {
-      const activeRooms = rooms.filter((r) => r.ball !== "done");
-      const doneCount = rooms.length - activeRooms.length;
-      const pausedCount = activeRooms.filter((r) => r.ball === "operator_dev" || r.ball === "operator_rev").length;
-      const inProgressCount = activeRooms.filter((r) => resolveWorkState(r) === "in_progress").length;
-      const waitingPickupCount = activeRooms.filter((r) => resolveWorkState(r) === "handed_off").length;
-      const visibleRooms = overviewFilter === "active" ? activeRooms : rooms;
+      const standaloneRooms = rooms.filter((r) => !r.project_id);
+      const activeRooms = standaloneRooms.filter((r) => r.ball !== "done");
+      const activeProjects = projects.filter((p) => p.status !== "completed");
+      const totalItemsCount = standaloneRooms.length + projects.length;
+      const activeTotalCount = activeRooms.length + activeProjects.length;
+      const doneCount = totalItemsCount - activeTotalCount;
+
+      const pausedRoomsCount = activeRooms.filter((r) => r.ball === "operator_dev" || r.ball === "operator_rev").length;
+      const pausedProjCount = activeProjects.filter((p) => {
+        const ar = p.active_room;
+        return Boolean(ar && (ar.ball === "operator_dev" || ar.ball === "operator_rev"));
+      }).length;
+      const pausedCount = pausedRoomsCount + pausedProjCount;
+
+      const inProgressRooms = activeRooms.filter((r) => resolveWorkState(r) === "in_progress").length;
+      const inProgressProjs = activeProjects.filter((p) => {
+        if (!p.active_room) return true;
+        return resolveWorkState(p.active_room) === "in_progress";
+      }).length;
+      const waitingPickupRooms = activeRooms.filter((r) => resolveWorkState(r) === "handed_off").length;
+      const waitingPickupProjs = activeProjects.filter((p) => p.active_room && resolveWorkState(p.active_room) === "handed_off").length;
+
+      const visibleRooms = overviewFilter === "active" ? activeRooms : standaloneRooms;
+      const visibleProjects = overviewFilter === "active" ? activeProjects : projects;
+      const combinedFeed = [];
+      visibleProjects.forEach((p) => {
+        combinedFeed.push({ kind: "project", isDone: p.status === "completed" ? 1 : 0, updatedAt: p.updated_at || 0, proj: p });
+      });
+      visibleRooms.forEach((r) => {
+        combinedFeed.push({ kind: "room", isDone: r.ball === "done" ? 1 : 0, updatedAt: r.updated_at || 0, room: r });
+      });
+      combinedFeed.sort((a, b) => (a.isDone - b.isDone) || (b.updatedAt - a.updatedAt));
 
       const head = document.createElement("div");
       head.className = "section-head";
@@ -2104,7 +2729,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const headRight = document.createElement("div");
       headRight.className = "section-head-right";
 
-      if (activeRooms.length > 0) {
+      if (activeTotalCount > 0) {
         const stats = document.createElement("div");
         stats.className = "overview-stats";
         if (pausedCount > 0) {
@@ -2115,7 +2740,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         }
         const pWork = document.createElement("span");
         pWork.className = "stat-pill";
-        pWork.textContent = "В работе: " + inProgressCount + " · ожидает подхвата: " + waitingPickupCount;
+        pWork.textContent = "В работе: " + (inProgressRooms + inProgressProjs) + " · ожидает подхвата: " + (waitingPickupRooms + waitingPickupProjs);
         stats.appendChild(pWork);
         headRight.appendChild(stats);
       }
@@ -2126,7 +2751,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       btnActive.type = "button";
       btnActive.id = "filterActiveBtn";
       btnActive.className = "filter-tab" + (overviewFilter === "active" ? " active" : "");
-      btnActive.textContent = "Только активные (" + activeRooms.length + ")";
+      btnActive.textContent = "Только активные (" + activeTotalCount + ")";
       btnActive.addEventListener("click", () => {
         overviewFilter = "active";
         render();
@@ -2136,7 +2761,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       btnAll.type = "button";
       btnAll.id = "filterAllBtn";
       btnAll.className = "filter-tab" + (overviewFilter === "all" ? " active" : "");
-      btnAll.textContent = "Все чаты (" + rooms.length + ")";
+      btnAll.textContent = "Все чаты (" + totalItemsCount + ")";
       btnAll.addEventListener("click", () => {
         overviewFilter = "all";
         render();
@@ -2147,15 +2772,15 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       head.append(h1, headRight);
       root.appendChild(head);
 
-      if (rooms.length === 0) {
+      if (totalItemsCount === 0) {
         const empty = document.createElement("div");
         empty.className = "empty-card";
-        empty.textContent = "Чатов пока нет. Попроси модель вести задачу через кросс-ревью — она создаст комнату и даст ссылку для второй модели.";
+        empty.textContent = "Чатов пока нет. Попроси модель вести задачу или проект через кросс-ревью — она создаст комнату или проект и даст ссылку для второй модели.";
         root.appendChild(empty);
         return;
       }
 
-      if (visibleRooms.length === 0) {
+      if (combinedFeed.length === 0) {
         const emptyActive = document.createElement("div");
         emptyActive.className = "empty-card";
         const msgSpan = document.createElement("span");
@@ -2176,7 +2801,84 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const list = document.createElement("div");
       list.className = "room-list";
 
-      visibleRooms.forEach((room) => {
+      combinedFeed.forEach((entry) => {
+        if (entry.kind === "project") {
+          const proj = entry.proj;
+          const info = describeProjectStatus(proj);
+          const sum = describeProjectOverviewSummary(proj);
+          const ar = proj.active_room;
+
+          const card = document.createElement("div");
+          card.className = "room-card" + (info.tone === "tone-op" && proj.status !== "completed" ? " is-op" : "");
+          card.addEventListener("click", () => navigateToProject(proj.project_id));
+
+          const top = document.createElement("div");
+          top.className = "room-top";
+
+          const titleWrap = document.createElement("div");
+          titleWrap.className = "room-title-wrap";
+          const title = document.createElement("h2");
+          title.className = "room-title";
+          populateProjectHeadingNode(title, proj, true);
+          const meta = document.createElement("div");
+          meta.className = "room-meta";
+          makeRoleBadgesNodes(proj, {
+            effectiveBall: ar ? ar.ball : null,
+            phase: proj.phase,
+            cliAuthorConnected: Boolean(proj.cli_author_connected),
+            cliReviewerConnected: Boolean(proj.cli_reviewer_connected)
+          }).forEach((b) => meta.appendChild(b));
+          titleWrap.append(title, meta);
+
+          const badge = document.createElement("div");
+          badge.className = "ball-badge " + info.tone;
+          const dot = document.createElement("span");
+          dot.className = "ball-chip-dot" + (info.hollowDot ? " is-hollow" : "");
+          const bText = document.createElement("span");
+          bText.className = "ball-chip-who";
+          bText.textContent = info.badge;
+          const bTime = document.createElement("span");
+          bTime.className = "ball-badge-time mono ball-chip-who";
+          if (proj.status === "completed") {
+            bTime.textContent = "(ревью: " + proj.review_count + ")";
+          } else {
+            bTime.classList.add("js-elapsed");
+            bTime.dataset.since = String(info.since || "");
+            bTime.textContent = "(" + formatDuration(info.since) + ")";
+          }
+          badge.append(dot, bText, bTime);
+          top.append(titleWrap, badge);
+
+          const grid = makeSummaryGrid(sum.leftLabel, sum.leftText, sum.rightLabel, sum.rightText);
+          card.append(top, grid);
+
+          const latestOp = proj.latest_operator_message;
+          if (latestOp) {
+            const isTimeoutMsg = latestOp.kind === "opponent_timeout";
+            const arTimedOut = Boolean(ar && ar.opponent_timed_out);
+            if (!isTimeoutMsg || arTimedOut) {
+              const opStrip = document.createElement("div");
+              opStrip.className = "op-note-strip" + (isTimeoutMsg ? " is-timeout-strip" : "");
+              opStrip.textContent = (isTimeoutMsg ? "Автопроверка: " : "Твоё сообщение в проект: ") + String(latestOp.text || "").replace(/\\s+/g, " ");
+              card.appendChild(opStrip);
+            }
+          }
+
+          const foot = document.createElement("div");
+          foot.className = "room-foot";
+          const fLeft = document.createElement("span");
+          fLeft.textContent = "Обновлено в " + formatClock(proj.updated_at) + " · ревью проведено: " + proj.review_count;
+          const fRight = document.createElement("span");
+          fRight.className = "drill-link";
+          fRight.textContent = "Открыть проект →";
+          foot.append(fLeft, fRight);
+
+          card.appendChild(foot);
+          list.appendChild(card);
+          return;
+        }
+
+        const room = entry.room;
         const info = describeBall(room);
         const sum = describeOverviewSummary(room);
 
@@ -2260,8 +2962,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const backBtn = document.createElement("button");
       backBtn.type = "button";
       backBtn.className = "back-btn";
-      backBtn.textContent = "← Ко всем чатам";
-      backBtn.addEventListener("click", () => navigateTo(null));
+      if (room && room.project_id) {
+        backBtn.textContent = "← К проекту";
+        backBtn.addEventListener("click", () => navigateToProject(room.project_id));
+      } else {
+        backBtn.textContent = "← Ко всем чатам";
+        backBtn.addEventListener("click", () => navigateTo(null));
+      }
       backLeft.appendChild(backBtn);
 
       if (room) {
@@ -2907,6 +3614,869 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       root.appendChild(workspace);
     }
 
+    function makeProjectMapCard(proj) {
+      const doneItems = proj.done_items || [];
+      const remItems = proj.remaining_items || [];
+      const defItems = proj.deferred_items || [];
+      const total = doneItems.length + remItems.length;
+      const pct = total > 0 ? Math.round((doneItems.length / total) * 100) : (doneItems.length > 0 ? 100 : 0);
+
+      const card = document.createElement("div");
+      card.className = "project-map-card";
+
+      if (proj.goal) {
+        const goalP = document.createElement("div");
+        goalP.className = "project-goal-line";
+        const gLab = document.createElement("span");
+        gLab.className = "project-goal-label";
+        gLab.textContent = "Цель проекта: ";
+        const gTxt = document.createElement("span");
+        gTxt.textContent = proj.goal;
+        goalP.append(gLab, gTxt);
+        card.appendChild(goalP);
+      }
+
+      const head = document.createElement("div");
+      head.className = "map-head";
+      const h2 = document.createElement("h2");
+      h2.className = "map-title";
+      h2.textContent = "Карта проекта · Сделано и осталось";
+      const progTag = document.createElement("span");
+      progTag.className = "stat-pill";
+      progTag.textContent = "Выполнено " + doneItems.length + " из " + total + " (" + pct + "%) · версия v" + (proj.state_version || 1);
+      head.append(h2, progTag);
+      card.appendChild(head);
+
+      const track = document.createElement("div");
+      track.className = "map-progress-track";
+      const fill = document.createElement("div");
+      fill.className = "map-progress-fill";
+      fill.style.width = pct + "%";
+      track.appendChild(fill);
+      card.appendChild(track);
+
+      const grid = document.createElement("div");
+      grid.className = "summary-grid";
+
+      const doneCol = document.createElement("div");
+      doneCol.className = "summary-col";
+      const doneLab = document.createElement("div");
+      doneLab.className = "sum-item-label";
+      doneLab.textContent = "Сделано по проекту (" + doneItems.length + ")";
+      doneCol.appendChild(doneLab);
+      const doneList = document.createElement("div");
+      doneList.className = "map-checklist";
+      if (doneItems.length === 0) {
+        const emptyD = document.createElement("div");
+        emptyD.className = "section-sub";
+        emptyD.textContent = "Пока нет завершённых этапов — автор ведёт разработку первого пункта.";
+        doneList.appendChild(emptyD);
+      } else {
+        doneItems.forEach((itemTxt) => {
+          const row = document.createElement("div");
+          row.className = "map-check-row is-done-item";
+          const ic = document.createElement("span");
+          ic.className = "map-check-icon";
+          ic.textContent = "✓";
+          const tx = document.createElement("span");
+          tx.textContent = itemTxt;
+          row.append(ic, tx);
+          doneList.appendChild(row);
+        });
+      }
+      doneCol.appendChild(doneList);
+
+      const remCol = document.createElement("div");
+      remCol.className = "summary-col";
+      const remLab = document.createElement("div");
+      remLab.className = "sum-item-label";
+      remLab.textContent = "Осталось сделать (" + remItems.length + ")";
+      remCol.appendChild(remLab);
+      const remList = document.createElement("div");
+      remList.className = "map-checklist";
+      if (remItems.length === 0) {
+        const emptyR = document.createElement("div");
+        emptyR.className = "section-sub";
+        emptyR.textContent = "Все запланированные пункты выполнены ✓";
+        remList.appendChild(emptyR);
+      } else {
+        const curStage = String(proj.current_stage || "").trim();
+        remItems.forEach((itemTxt) => {
+          const isCurrent = Boolean(curStage && itemTxt.trim() === curStage);
+          const row = document.createElement("div");
+          row.className = "map-check-row is-rem-item" + (isCurrent ? " is-current-stage" : "");
+          const ic = document.createElement("span");
+          ic.className = "map-check-icon";
+          ic.textContent = isCurrent ? "▶" : "○";
+          const tx = document.createElement("span");
+          tx.textContent = itemTxt;
+          row.append(ic, tx);
+          remList.appendChild(row);
+        });
+      }
+      remCol.appendChild(remList);
+
+      grid.append(doneCol, remCol);
+      card.appendChild(grid);
+
+      if (defItems.length > 0) {
+        const defBox = document.createElement("div");
+        defBox.className = "map-deferred-box";
+        const defLab = document.createElement("div");
+        defLab.className = "sum-item-label";
+        defLab.textContent = "Отложено с причиной (" + defItems.length + ")";
+        defBox.appendChild(defLab);
+        defItems.forEach((d) => {
+          const dRow = document.createElement("div");
+          dRow.className = "map-deferred-row";
+          dRow.textContent = "— " + (d.item || "") + " · Причина: " + (d.reason || "");
+          defBox.appendChild(dRow);
+        });
+        card.appendChild(defBox);
+      }
+
+      return card;
+    }
+
+    function renderProject(root, projectId) {
+      activeMentionRefreshFn = null;
+      const proj = mergeProjectForDetailView(projectId);
+
+      const backRow = document.createElement("div");
+      backRow.className = "back-row";
+      const backLeft = document.createElement("div");
+      backLeft.className = "back-left";
+
+      const backBtn = document.createElement("button");
+      backBtn.type = "button";
+      backBtn.className = "back-btn";
+      backBtn.textContent = "← Ко всем чатам";
+      backBtn.addEventListener("click", () => navigateTo(null));
+      backLeft.appendChild(backBtn);
+
+      if (proj) {
+        const opTotal = (proj.operator_messages || []).filter((m) => m.kind !== "opponent_timeout").length;
+        const statsTag = document.createElement("span");
+        statsTag.className = "stat-pill";
+        statsTag.textContent = "Ревью: " + proj.review_count + (opTotal > 0 ? (" · сообщений оператора: " + opTotal) : "");
+        backLeft.appendChild(statsTag);
+      }
+
+      const fullUrl = window.location.origin + "/p/" + projectId;
+      const linkBox = document.createElement("div");
+      linkBox.className = "link-box";
+      const urlSpan = document.createElement("span");
+      urlSpan.className = "mono link-url";
+      urlSpan.textContent = fullUrl;
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.id = "copyProjectLinkBtn";
+      copyBtn.className = "copy-btn";
+      copyBtn.textContent = "Копировать ссылку проекта";
+      copyBtn.addEventListener("click", () => {
+        copyTextToClipboard(fullUrl, () => {
+          copyBtn.textContent = "Скопировано ✓";
+          setTimeout(() => { copyBtn.textContent = "Копировать ссылку проекта"; }, 1400);
+        });
+      });
+      linkBox.append(urlSpan, copyBtn);
+      backRow.append(backLeft, linkBox);
+      root.appendChild(backRow);
+
+      if (activeProjectMissing) {
+        const missing = document.createElement("div");
+        missing.className = "empty-card";
+        missing.textContent = "Проект с кодом «" + projectId + "» не найден.";
+        root.appendChild(missing);
+        return;
+      }
+
+      if (!proj) {
+        if (projectLoadError) {
+          const errBox = document.createElement("div");
+          errBox.className = "history-warn";
+          errBox.textContent = "Не удалось загрузить проект «" + projectId + "» (" + projectLoadError + ").";
+          root.appendChild(errBox);
+          return;
+        }
+        const loading = document.createElement("div");
+        loading.className = "empty-card";
+        loading.textContent = "Загрузка проекта...";
+        root.appendChild(loading);
+        return;
+      }
+
+      const draftKey = "p:" + proj.project_id;
+      const isCompleted = proj.status === "completed";
+      const curDraft = draftMessages.get(draftKey) || "";
+      const isSending = sendingMessageRooms.has(draftKey);
+      const curErr = messageErrorByRoom.get(draftKey) || "";
+      const hasClosedUnsent = Boolean(isCompleted && (curDraft.trim() || isSending || curErr));
+      const showSideCol = !isCompleted || hasClosedUnsent;
+
+      const workspace = document.createElement("div");
+      workspace.className = "room-workspace" + (!showSideCol ? " is-done" : "");
+      const headerArea = document.createElement("div");
+      headerArea.className = "room-header-area";
+      const feedArea = document.createElement("div");
+      feedArea.className = "room-feed-area";
+      const sideCol = document.createElement("aside");
+      sideCol.className = "room-side-col";
+
+      const info = describeProjectStatus(proj);
+      const headerCard = document.createElement("div");
+      headerCard.className = "room-header-card";
+
+      const h1 = document.createElement("h1");
+      h1.className = "room-header-title";
+      populateProjectHeadingNode(h1, proj, true);
+
+      const banner = document.createElement("div");
+      banner.className = "banner-now " + info.tone;
+      const bLeft = document.createElement("div");
+      bLeft.className = "banner-left";
+      const bDot = document.createElement("span");
+      bDot.className = "ball-chip-dot" + (info.hollowDot ? " is-hollow" : "");
+      const bTexts = document.createElement("div");
+      const bTitle = document.createElement("div");
+      bTitle.className = "banner-title ball-chip-who";
+      bTitle.textContent = info.bannerTitle || info.badge;
+      bTexts.appendChild(bTitle);
+      if (info.hint) {
+        const bHint = document.createElement("div");
+        bHint.className = "banner-hint ball-chip-who";
+        bHint.textContent = info.hint;
+        bTexts.appendChild(bHint);
+      }
+      bLeft.append(bDot, bTexts);
+
+      const bRight = document.createElement("span");
+      bRight.className = "mono ball-chip-who banner-timer";
+      if (isCompleted) {
+        bRight.textContent = "ревью: " + proj.review_count;
+      } else {
+        bRight.classList.add("js-elapsed");
+        bRight.dataset.bare = "1";
+        bRight.dataset.since = String(info.since || "");
+        bRight.textContent = formatDuration(info.since);
+      }
+      banner.append(bLeft, bRight);
+      headerCard.append(h1, banner);
+      headerArea.appendChild(headerCard);
+      headerArea.appendChild(makeProjectMapCard(proj));
+
+      if (projectLoadError) {
+        const warn = document.createElement("div");
+        warn.className = "history-warn";
+        warn.textContent = "Не удалось догрузить полную историю проекта (" + projectLoadError + "). Показана актуальная сводка из потока событий.";
+        warn.style.marginTop = "14px";
+        warn.style.marginBottom = "0";
+        headerArea.appendChild(warn);
+      }
+
+      // Composer ALWAYS stays bound to the active project (`draftKey = "p:" + proj.project_id`), never to an archived review tab!
+      if (!isCompleted) {
+        if (expandedComposerRooms.has(draftKey) || Boolean(curDraft) || isSending || Boolean(curErr)) {
+          sideCol.classList.add("is-composer-expanded");
+        }
+
+        const collapsedBar = document.createElement("div");
+        collapsedBar.className = "composer-collapsed-bar";
+        const openBtn = document.createElement("button");
+        openBtn.type = "button";
+        openBtn.id = "openComposerBtn";
+        openBtn.className = "composer-open-btn";
+        openBtn.textContent = "Написать в проект";
+        const collapsedHint = document.createElement("span");
+        collapsedHint.className = "composer-collapsed-hint";
+        collapsedHint.textContent = "Общая мысль или @адресат для моделей";
+        collapsedBar.append(openBtn, collapsedHint);
+        sideCol.appendChild(collapsedBar);
+
+        const comp = document.createElement("form");
+        comp.className = "composer-card";
+
+        const compHead = document.createElement("div");
+        compHead.className = "composer-head";
+        const compTitle = document.createElement("h2");
+        compTitle.className = "composer-title";
+        compTitle.textContent = "Написать сообщение в проект";
+        const collapseBtn = document.createElement("button");
+        collapseBtn.type = "button";
+        collapseBtn.id = "collapseComposerBtn";
+        collapseBtn.className = "composer-collapse-btn";
+        collapseBtn.textContent = "Свернуть";
+        compHead.append(compTitle, collapseBtn);
+
+        const compHint = document.createElement("div");
+        compHint.className = "composer-hint";
+        compHint.style.marginBottom = "8px";
+        const arNow = proj.active_room;
+        if (arNow && arNow.ball === "operator_dev") {
+          compHint.textContent = "Набери @ для выбора адресата · для снятия паузы также ответь в чате " + (proj.developer_client || "Автора");
+        } else if (arNow && arNow.ball === "operator_rev") {
+          compHint.textContent = "Набери @ для выбора адресата · для снятия паузы также ответь в чате " + (proj.reviewer_client || "Ревьюера");
+        } else if (!arNow) {
+          compHint.textContent = "Работает и во время разработки между ревью · обе модели получат сообщение в следующем ревью";
+        } else {
+          compHint.textContent = "Набери @ для автоподстановки · без прочтения твоего сообщения закрыть ревью или проект нельзя";
+        }
+
+        const mentionOptions = getMentionOptions(proj);
+        const quickRow = document.createElement("div");
+        quickRow.className = "mention-chips";
+        const inputWrap = document.createElement("div");
+        inputWrap.className = "composer-input-wrap";
+
+        const ta = document.createElement("textarea");
+        ta.id = "operatorMsgInput";
+        ta.className = "composer-textarea";
+        ta.placeholder = "Мысль по проекту для обеих моделей или @адресат... (⌘/Ctrl + Enter — отправить)";
+        ta.value = curDraft;
+        ta.disabled = isSending;
+
+        openBtn.addEventListener("click", () => {
+          expandedComposerRooms.add(draftKey);
+          sideCol.classList.add("is-composer-expanded");
+          if (!ta.disabled && !sendingMessageRooms.has(draftKey)) ta.focus();
+        });
+        collapseBtn.addEventListener("click", () => {
+          if (!ta.value.trim() && !sendingMessageRooms.has(draftKey) && !messageErrorByRoom.get(draftKey)) {
+            expandedComposerRooms.delete(draftKey);
+            sideCol.classList.remove("is-composer-expanded");
+          }
+        });
+        ta.addEventListener("focus", () => {
+          expandedComposerRooms.add(draftKey);
+          sideCol.classList.add("is-composer-expanded");
+        });
+
+        const menu = document.createElement("div");
+        menu.id = "mentionAutocompleteMenu";
+        menu.className = "mention-menu hidden";
+        inputWrap.append(ta, menu);
+
+        const compFoot = document.createElement("div");
+        compFoot.className = "composer-foot";
+        const leftFoot = document.createElement("div");
+        const targetTag = document.createElement("div");
+        targetTag.id = "composerTargetTag";
+        targetTag.className = "composer-target-tag";
+        const compErr = document.createElement("div");
+        compErr.className = "composer-err";
+        compErr.textContent = messageErrorByRoom.get(draftKey) || "";
+        leftFoot.append(targetTag, compErr);
+
+        const sendBtn = document.createElement("button");
+        sendBtn.type = "submit";
+        sendBtn.id = "projectSendMsgBtn";
+        sendBtn.className = "composer-btn";
+
+        function describeProjTargetFooter(targetRole) {
+          const devLabel = proj.developer_client || "Автор";
+          const revLabel = proj.reviewer_client || "Ревьюер";
+          if (targetRole === "author") {
+            return { tag: "Адресат: Автор (" + devLabel + ")", btn: "Отправить автору" };
+          }
+          if (targetRole === "reviewer") {
+            return { tag: "Адресат: Ревьюер (" + revLabel + ")", btn: "Отправить ревьюеру" };
+          }
+          return { tag: "Адресат: обе модели", btn: "Отправить обоим" };
+        }
+
+        function syncProjComposerTarget() {
+          const currentlySending = sendingMessageRooms.has(draftKey);
+          const tRole = inferDraftTargetRole(proj, ta.value);
+          const labels = describeProjTargetFooter(tRole);
+          targetTag.textContent = labels.tag;
+          sendBtn.textContent = currentlySending ? "Отправка..." : labels.btn;
+          sendBtn.disabled = currentlySending || !ta.value.trim();
+        }
+
+        let currentMatches = [];
+        let currentTokenRange = null;
+
+        function applyProjMentionOption(opt) {
+          if (!opt || ta.disabled || sendingMessageRooms.has(draftKey)) return;
+          const val = ta.value;
+          const insertText = "@" + opt.handle + " ";
+          if (currentTokenRange) {
+            const nextVal = val.slice(0, currentTokenRange.start) + insertText + val.slice(currentTokenRange.end);
+            const nextPos = currentTokenRange.start + insertText.length;
+            ta.value = nextVal;
+            draftMessages.set(draftKey, nextVal);
+            ta.focus();
+            if (typeof ta.setSelectionRange === "function") {
+              try { ta.setSelectionRange(nextPos, nextPos); } catch (e) {}
+            }
+          } else {
+            const prefix = (val && !/\\s$/.test(val)) ? (val + " ") : val;
+            const nextVal = prefix + insertText;
+            ta.value = nextVal;
+            draftMessages.set(draftKey, nextVal);
+            ta.focus();
+            if (typeof ta.setSelectionRange === "function") {
+              try { ta.setSelectionRange(nextVal.length, nextVal.length); } catch (e) {}
+            }
+          }
+          currentMatches = [];
+          currentTokenRange = null;
+          menu.replaceChildren();
+          menu.classList.add("hidden");
+          syncProjComposerTarget();
+        }
+
+        function refreshProjMentionMenu() {
+          const tok = findActiveMentionToken(ta.value, ta.selectionStart);
+          if (!tok || ta.disabled || sendingMessageRooms.has(draftKey)) {
+            currentMatches = [];
+            currentTokenRange = null;
+            menu.replaceChildren();
+            menu.classList.add("hidden");
+            return;
+          }
+          const matches = mentionOptions.filter((opt) => (
+            !tok.query ||
+            opt.handle.toLowerCase().startsWith(tok.query) ||
+            opt.search.includes(tok.query)
+          ));
+          if (matches.length === 0) {
+            currentMatches = [];
+            currentTokenRange = null;
+            menu.replaceChildren();
+            menu.classList.add("hidden");
+            return;
+          }
+          currentMatches = matches;
+          currentTokenRange = tok;
+          if (mentionMenuIndex >= matches.length) mentionMenuIndex = 0;
+
+          menu.replaceChildren();
+          matches.forEach((opt, idx) => {
+            const item = document.createElement("button");
+            item.type = "button";
+            item.className = "mention-option" + (idx === mentionMenuIndex ? " active" : "");
+            const leftSpan = document.createElement("span");
+            leftSpan.className = "mention-opt-handle mono";
+            leftSpan.textContent = opt.label;
+            const rightSpan = document.createElement("span");
+            rightSpan.className = "role-pill " + opt.pillClass;
+            rightSpan.textContent = opt.desc;
+            item.append(leftSpan, rightSpan);
+            item.addEventListener("mousedown", (ev) => {
+              ev.preventDefault();
+              applyProjMentionOption(opt);
+            });
+            item.addEventListener("click", (ev) => {
+              ev.preventDefault();
+              applyProjMentionOption(opt);
+            });
+            menu.appendChild(item);
+          });
+          menu.classList.remove("hidden");
+        }
+
+        mentionOptions.forEach((opt) => {
+          const chip = document.createElement("button");
+          chip.type = "button";
+          chip.className = "mention-chip-btn";
+          chip.disabled = isSending;
+          chip.textContent = opt.label + " (" + opt.desc.split(" · ")[0] + ")";
+          chip.addEventListener("click", () => {
+            if (ta.disabled || sendingMessageRooms.has(draftKey)) return;
+            currentTokenRange = null;
+            applyProjMentionOption(opt);
+          });
+          quickRow.appendChild(chip);
+        });
+
+        syncProjComposerTarget();
+
+        ta.addEventListener("input", () => {
+          if (ta.disabled || sendingMessageRooms.has(draftKey)) return;
+          draftMessages.set(draftKey, ta.value);
+          mentionMenuIndex = 0;
+          syncProjComposerTarget();
+          refreshProjMentionMenu();
+        });
+        ta.addEventListener("click", () => refreshProjMentionMenu());
+        ta.addEventListener("keydown", (ev) => {
+          if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
+            ev.preventDefault();
+            submitProjectOperatorMessage(proj.project_id);
+            return;
+          }
+          if (currentMatches.length > 0) {
+            if (ev.key === "ArrowDown") {
+              ev.preventDefault();
+              mentionMenuIndex = (mentionMenuIndex + 1) % currentMatches.length;
+              refreshProjMentionMenu();
+              return;
+            }
+            if (ev.key === "ArrowUp") {
+              ev.preventDefault();
+              mentionMenuIndex = (mentionMenuIndex + currentMatches.length - 1) % currentMatches.length;
+              refreshProjMentionMenu();
+              return;
+            }
+            if (ev.key === "Tab" || ev.key === "Enter") {
+              ev.preventDefault();
+              applyProjMentionOption(currentMatches[mentionMenuIndex] || currentMatches[0]);
+              return;
+            }
+            if (ev.key === "Escape") {
+              ev.preventDefault();
+              currentMatches = [];
+              currentTokenRange = null;
+              menu.replaceChildren();
+              menu.classList.add("hidden");
+              return;
+            }
+          }
+        });
+        comp.addEventListener("submit", (ev) => {
+          ev.preventDefault();
+          submitProjectOperatorMessage(proj.project_id);
+        });
+
+        compFoot.append(leftFoot, sendBtn);
+        comp.append(compHead, compHint, quickRow, inputWrap, compFoot);
+        activeMentionRefreshFn = refreshProjMentionMenu;
+        sideCol.appendChild(comp);
+      } else if (hasClosedUnsent) {
+        sideCol.classList.add("is-composer-expanded");
+        const closedCard = document.createElement("div");
+        closedCard.className = "composer-card is-closed-unsent";
+
+        const compHead = document.createElement("div");
+        compHead.className = "composer-head";
+        const compTitle = document.createElement("h2");
+        compTitle.className = "composer-title";
+        compTitle.textContent = isSending ? "Проверка доставки сообщения..." : "Неотправленный текст";
+        compHead.appendChild(compTitle);
+
+        if (!isSending) {
+          const dismissBtn = document.createElement("button");
+          dismissBtn.type = "button";
+          dismissBtn.id = "dismissUnsentDraftBtn";
+          dismissBtn.className = "composer-collapse-btn";
+          dismissBtn.style.display = "inline-block";
+          dismissBtn.textContent = "Скрыть";
+          dismissBtn.addEventListener("click", () => {
+            draftMessages.delete(draftKey);
+            messageErrorByRoom.delete(draftKey);
+            pendingMessageReqIds.delete(draftKey);
+            expandedComposerRooms.delete(draftKey);
+            render();
+          });
+          compHead.appendChild(dismissBtn);
+        }
+
+        const notice = document.createElement("div");
+        notice.className = "closed-unsent-notice";
+        notice.textContent = curErr || (
+          isSending
+            ? "Проект завершён во время отправки — ожидаю ответ сервера..."
+            : "Проект завершён. Сообщение не отправлено."
+        );
+
+        const ta = document.createElement("textarea");
+        ta.id = "operatorMsgInput";
+        ta.className = "composer-textarea";
+        ta.value = curDraft;
+        ta.readOnly = true;
+
+        closedCard.append(compHead, notice, ta);
+
+        if (curDraft.trim()) {
+          const foot = document.createElement("div");
+          foot.className = "composer-foot";
+          const hint = document.createElement("span");
+          hint.className = "composer-target-tag";
+          hint.textContent = "Текст доступен для выделения и копирования";
+          const copyDraftBtn = document.createElement("button");
+          copyDraftBtn.type = "button";
+          copyDraftBtn.id = "copyUnsentDraftBtn";
+          copyDraftBtn.className = "copy-btn";
+          copyDraftBtn.textContent = "Копировать текст";
+          copyDraftBtn.addEventListener("click", () => {
+            copyTextToClipboard(curDraft, () => {
+              copyDraftBtn.textContent = "Скопировано ✓";
+              setTimeout(() => { copyDraftBtn.textContent = "Копировать текст"; }, 1400);
+            });
+          });
+          foot.append(hint, copyDraftBtn);
+          closedCard.appendChild(foot);
+        }
+        sideCol.appendChild(closedCard);
+      }
+
+      const reviews = proj.reviews || [];
+      const allProjOps = proj.operator_messages || [];
+      const betweenRevOps = allProjOps.filter(
+        (m) => !m.room_id && Number(m.after_review_number || 0) >= Number(proj.review_count || 0)
+      );
+
+      let selectedRoomId = selectedProjectReviewByProject.get(proj.project_id) || null;
+      if (selectedRoomId && !reviews.some((r) => r.room_id === selectedRoomId)) {
+        selectedRoomId = null;
+      }
+      if (!selectedRoomId) {
+        if (proj.active_room_id && reviews.some((r) => r.room_id === proj.active_room_id)) {
+          selectedRoomId = proj.active_room_id;
+        } else if (reviews.length > 0) {
+          selectedRoomId = reviews[0].room_id;
+        }
+      }
+
+      if (reviews.length > 0) {
+        const tabsBar = document.createElement("div");
+        tabsBar.className = "review-tabs-bar";
+        reviews.forEach((revItem) => {
+          const rNum = Number(revItem.review_number || 1);
+          const isCurrentActive = revItem.room_id === proj.active_room_id && revItem.ball !== "done";
+          const tabBtn = document.createElement("button");
+          tabBtn.type = "button";
+          tabBtn.id = "reviewTab_" + rNum;
+          tabBtn.className = "review-tab-btn" + (revItem.room_id === selectedRoomId ? " active" : "");
+          tabBtn.textContent = "Ревью № " + rNum + (isCurrentActive ? " (активно)" : (revItem.is_final_review ? " (финал)" : ""));
+          tabBtn.addEventListener("click", () => {
+            selectedProjectReviewByProject.set(proj.project_id, revItem.room_id);
+            render();
+          });
+          tabsBar.appendChild(tabBtn);
+        });
+        feedArea.appendChild(tabsBar);
+      }
+
+      if (betweenRevOps.length > 0 && !proj.active_room_id) {
+        const btTimeline = document.createElement("div");
+        btTimeline.className = "timeline";
+        btTimeline.style.marginBottom = "14px";
+        betweenRevOps.slice().sort((a, b) => Number(b.id || 0) - Number(a.id || 0)).forEach((m) => {
+          const tRole = m.target_role || inferDraftTargetRole(proj, m.text);
+          const card = document.createElement("div");
+          card.className = "turn-card turn-user-msg";
+          const head = document.createElement("div");
+          head.className = "turn-head";
+          const who = document.createElement("div");
+          who.className = "turn-who";
+          const authorSpan = document.createElement("span");
+          const pill = document.createElement("span");
+          if (tRole === "author") {
+            authorSpan.textContent = (m.author_name || "Оператор") + " → Автору (" + (proj.developer_client || "Автор") + ")";
+            pill.className = "role-pill role-dev";
+            pill.textContent = "Между ревью · автору #" + m.id;
+          } else if (tRole === "reviewer") {
+            authorSpan.textContent = (m.author_name || "Оператор") + " → Ревьюеру (" + (proj.reviewer_client || "Ревьюер") + ")";
+            pill.className = "role-pill role-rev";
+            pill.textContent = "Между ревью · ревьюеру #" + m.id;
+          } else {
+            authorSpan.textContent = (m.author_name || "Оператор") + " → Обеим моделям";
+            pill.className = "role-pill role-user-msg";
+            pill.textContent = "Между ревью · общее #" + m.id;
+          }
+          who.append(authorSpan, pill);
+          const time = document.createElement("span");
+          time.className = "turn-time mono";
+          time.textContent = formatClock(m.created_at);
+          head.append(who, time);
+          const body = document.createElement("div");
+          body.className = "user-msg-body";
+          body.textContent = m.text;
+          card.append(head, body);
+          btTimeline.appendChild(card);
+        });
+        feedArea.appendChild(btTimeline);
+      }
+
+      const selRoom = selectedRoomId
+        ? (reviews.find((r) => r.room_id === selectedRoomId) || mergeRoomForDetailView(selectedRoomId))
+        : null;
+
+      if (!selRoom) {
+        const waitCard = document.createElement("div");
+        waitCard.className = "empty-card";
+        waitCard.textContent = "Ревью в проекте пока не открывались — автор ведёт разработку по карте проекта выше. Ссылка /p/" + proj.project_id + " уже готова для передачи ревьюеру.";
+        feedArea.appendChild(waitCard);
+        if (!showSideCol) workspace.append(headerArea, feedArea);
+        else workspace.append(headerArea, sideCol, feedArea);
+        root.appendChild(workspace);
+        return;
+      }
+
+      const isArchiveTab = Boolean(proj.active_room_id && selRoom.room_id !== proj.active_room_id)
+        || (!proj.active_room_id && Number(selRoom.review_number || 0) < Number(proj.review_count || 0));
+      if (isArchiveTab) {
+        const archNote = document.createElement("div");
+        archNote.className = "archive-view-banner";
+        archNote.textContent = "Просмотр архива Ревью № " + (selRoom.review_number || 1) + " (завершено). Карта проекта выше и форма сообщения справа относятся к текущему состоянию проекта.";
+        feedArea.appendChild(archNote);
+      }
+
+      const turns = selRoom.turns || [];
+      const opMsgs = selRoom.operator_messages || [];
+      const detailTurns = turns.filter((t) => Boolean(t.details));
+
+      function isEveryProjDetailOpen() {
+        return detailTurns.length > 0 && detailTurns.every((t) => openDetailsKeys.has(selRoom.room_id + ":" + t.seq));
+      }
+
+      const secHead = document.createElement("div");
+      secHead.className = "section-head";
+      const secTitle = document.createElement("h2");
+      secTitle.className = "section-title";
+      secTitle.style.fontSize = "15px";
+      secTitle.textContent = "Ревью № " + (selRoom.review_number || 1) + " · переходы и сообщения";
+
+      const secRight = document.createElement("div");
+      secRight.className = "section-head-right";
+      const secSub = document.createElement("span");
+      secSub.className = "section-sub";
+      secSub.textContent = "Свежие записи сверху";
+      secRight.appendChild(secSub);
+
+      let toggleAllBtn = null;
+      function syncProjToggleAllLabel() {
+        if (toggleAllBtn) {
+          toggleAllBtn.textContent = isEveryProjDetailOpen() ? "Свернуть все детали" : "Развернуть все детали";
+        }
+      }
+      if (detailTurns.length > 0) {
+        toggleAllBtn = document.createElement("button");
+        toggleAllBtn.type = "button";
+        toggleAllBtn.id = "toggleAllDetailsBtn";
+        toggleAllBtn.className = "copy-btn";
+        syncProjToggleAllLabel();
+        toggleAllBtn.addEventListener("click", () => {
+          const collapseNow = isEveryProjDetailOpen();
+          detailTurns.forEach((t) => {
+            const k = selRoom.room_id + ":" + t.seq;
+            if (collapseNow) openDetailsKeys.delete(k);
+            else openDetailsKeys.add(k);
+          });
+          render();
+        });
+        secRight.appendChild(toggleAllBtn);
+      }
+      secHead.append(secTitle, secRight);
+      feedArea.appendChild(secHead);
+
+      const entries = [];
+      turns.forEach((t) => {
+        entries.push({ kind: "turn", anchorSeq: Number(t.seq || 0), subOrder: 0, itemOrder: Number(t.seq || 0), turn: t });
+      });
+      opMsgs.forEach((m) => {
+        const anchor = m.room_id ? Number(m.after_turn_seq || 0) : 0;
+        entries.push({ kind: "operator_msg", anchorSeq: anchor, subOrder: 1, itemOrder: Number(m.id || 0), msg: m });
+      });
+      entries.sort((a, b) => (b.anchorSeq - a.anchorSeq) || (b.subOrder - a.subOrder) || (b.itemOrder - a.itemOrder));
+
+      const timeline = document.createElement("div");
+      timeline.className = "timeline";
+      entries.forEach((entry) => {
+        if (entry.kind === "operator_msg") {
+          const m = entry.msg;
+          const isTimeoutNotice = m.kind === "opponent_timeout";
+          const tRole = m.target_role || inferDraftTargetRole(proj, m.text);
+          const card = document.createElement("div");
+          card.className = isTimeoutNotice ? "turn-card turn-op" : "turn-card turn-user-msg";
+          const head = document.createElement("div");
+          head.className = "turn-head";
+          const who = document.createElement("div");
+          who.className = "turn-who";
+          const authorSpan = document.createElement("span");
+          const pill = document.createElement("span");
+          if (isTimeoutNotice) {
+            if (tRole === "author") {
+              authorSpan.textContent = "Сервер → Автору (" + (proj.developer_client || "Автор") + ")";
+            } else if (tRole === "reviewer") {
+              authorSpan.textContent = "Сервер → Ревьюеру (" + (proj.reviewer_client || "Ревьюер") + ")";
+            } else {
+              authorSpan.textContent = "Сервер → Обеим моделям";
+            }
+            pill.className = "role-pill role-op";
+            pill.textContent = "Автопроверка";
+          } else if (tRole === "author") {
+            authorSpan.textContent = (m.author_name || "Оператор") + " → Автору (" + (proj.developer_client || "Автор") + ")";
+            pill.className = "role-pill role-dev";
+            pill.textContent = "Сообщение автору #" + m.id;
+          } else if (tRole === "reviewer") {
+            authorSpan.textContent = (m.author_name || "Оператор") + " → Ревьюеру (" + (proj.reviewer_client || "Ревьюер") + ")";
+            pill.className = "role-pill role-rev";
+            pill.textContent = "Сообщение ревьюеру #" + m.id;
+          } else {
+            authorSpan.textContent = (m.author_name || "Оператор") + " → Обеим моделям";
+            pill.className = "role-pill role-user-msg";
+            pill.textContent = "Общее сообщение #" + m.id;
+          }
+          who.append(authorSpan, pill);
+          const time = document.createElement("span");
+          time.className = "turn-time mono";
+          time.textContent = formatClock(m.created_at);
+          head.append(who, time);
+          const body = document.createElement("div");
+          body.className = "user-msg-body";
+          body.textContent = m.text;
+          card.append(head, body);
+          timeline.appendChild(card);
+          return;
+        }
+
+        const t = entry.turn;
+        const meta = describeTurnCard(selRoom, t);
+        const card = document.createElement("div");
+        card.className = "turn-card " + meta.cardClass;
+        const head = document.createElement("div");
+        head.className = "turn-head";
+        const who = document.createElement("div");
+        who.className = "turn-who";
+        const numSpan = document.createElement("span");
+        numSpan.textContent = "#" + t.seq + " · " + meta.arrow;
+        const pill = document.createElement("span");
+        pill.className = "role-pill " + meta.pillClass;
+        pill.textContent = meta.badge;
+        who.append(numSpan, pill);
+        const time = document.createElement("span");
+        time.className = "turn-time mono";
+        time.textContent = formatClock(t.created_at);
+        head.append(who, time);
+
+        const grid = makeSummaryGrid(
+          meta.leftLabel,
+          t.summary_primary,
+          meta.rightLabel,
+          t.summary_next
+        );
+        card.append(head, grid);
+
+        if (t.details) {
+          const detKey = selRoom.room_id + ":" + t.seq;
+          const det = document.createElement("details");
+          det.className = "raw-msg";
+          if (openDetailsKeys.has(detKey)) det.open = true;
+          det.addEventListener("toggle", () => {
+            if (det.open) openDetailsKeys.add(detKey);
+            else openDetailsKeys.delete(detKey);
+            syncProjToggleAllLabel();
+          });
+          const sum = document.createElement("summary");
+          sum.textContent = "Техническое сообщение для модели";
+          const rawBody = document.createElement("div");
+          rawBody.className = "raw-body";
+          renderStructuredDetails(rawBody, t.details);
+          det.append(sum, rawBody);
+          card.appendChild(det);
+        }
+        timeline.appendChild(card);
+      });
+
+      feedArea.appendChild(timeline);
+      if (!showSideCol) workspace.append(headerArea, feedArea);
+      else workspace.append(headerArea, sideCol, feedArea);
+      root.appendChild(workspace);
+    }
+
     function render() {
       const prevActive = document.activeElement;
       const restoreComposer = Boolean(prevActive && prevActive.id === "operatorMsgInput");
@@ -2921,8 +4491,23 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         renderLogin(root);
         return;
       }
+      const routeProjId = currentRouteProjectId();
       const routeId = currentRouteRoomId();
-      if (routeId) {
+      if (routeProjId) {
+        renderProject(root, routeProjId);
+        if (restoreComposer) {
+          const nextInput = document.getElementById("operatorMsgInput");
+          if (nextInput && !nextInput.disabled) {
+            nextInput.focus();
+            if (typeof nextInput.setSelectionRange === "function" && selStart !== null && selEnd !== null) {
+              try { nextInput.setSelectionRange(selStart, selEnd); } catch (e) {}
+            }
+            if (typeof activeMentionRefreshFn === "function") {
+              activeMentionRefreshFn();
+            }
+          }
+        }
+      } else if (routeId) {
         renderRoom(root, routeId);
         if (restoreComposer) {
           const nextInput = document.getElementById("operatorMsgInput");
@@ -2996,6 +4581,61 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
     }
 
+    async function loadProjectDetail(projectId) {
+      const reqId = ++projectReqCounter;
+      try {
+        const resp = await fetch("/api/projects/" + encodeURIComponent(projectId));
+        if (currentRouteProjectId() !== projectId || reqId !== projectReqCounter) {
+          return;
+        }
+        if (resp.status === 401) {
+          needsLogin = true;
+          render();
+          return;
+        }
+        if (resp.status === 404) {
+          if (!projects.some((p) => p.project_id === projectId)) {
+            activeProjectMissing = true;
+          } else {
+            projectLoadError = "HTTP 404";
+          }
+          render();
+          return;
+        }
+        if (!resp.ok) {
+          projectLoadError = "HTTP " + resp.status;
+          render();
+          return;
+        }
+        const data = await resp.json();
+        if (currentRouteProjectId() !== projectId || reqId !== projectReqCounter) {
+          return;
+        }
+        if (data && data.project) {
+          upsertProjectSummary(data.project);
+          const curSeq = activeProjectDetail && activeProjectDetail.project_id === projectId
+            ? Number(activeProjectDetail.event_seq || 0)
+            : 0;
+          const gotSeq = Number(data.project.event_seq || 0);
+          if (!activeProjectDetail || activeProjectDetail.project_id !== projectId || gotSeq >= curSeq) {
+            activeProjectDetail = data.project;
+          }
+          const latestKnown = projects.find((p) => p.project_id === projectId);
+          if (!latestKnown || gotSeq >= Number(latestKnown.event_seq || 0)) {
+            projectLoadError = "";
+          }
+          activeProjectMissing = false;
+          render();
+        }
+      } catch (e) {
+        if (currentRouteProjectId() !== projectId || reqId !== projectReqCounter) {
+          return;
+        }
+        projectLoadError = "ошибка сети";
+        render();
+      }
+    }
+
     function setSseIndicator(online) {
       const pill = document.getElementById("ssePill");
       const txt = document.getElementById("sseText");
@@ -3026,9 +4666,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         try {
           const payload = JSON.parse(ev.data);
           (payload.rooms || []).forEach((item) => upsertRoomSummary(item));
+          (payload.projects || []).forEach((item) => upsertProjectSummary(item));
           render();
+          const pid = currentRouteProjectId();
           const rid = currentRouteRoomId();
-          if (rid) loadRoomDetail(rid);
+          if (pid) loadProjectDetail(pid);
+          else if (rid) loadRoomDetail(rid);
         } catch (e) {}
       });
 
@@ -3038,9 +4681,17 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           const payload = JSON.parse(ev.data);
           if (payload.room) {
             upsertRoomSummary(payload.room);
+          }
+          if (payload.project) {
+            upsertProjectSummary(payload.project);
+          }
+          if (payload.room || payload.project) {
             render();
+            const pid = currentRouteProjectId();
             const rid = currentRouteRoomId();
-            if (rid && rid === payload.room.room_id) {
+            if (pid && payload.project && pid === payload.project.project_id) {
+              loadProjectDetail(pid);
+            } else if (rid && payload.room && rid === payload.room.room_id) {
               loadRoomDetail(rid);
             }
           }
@@ -3065,8 +4716,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
       needsLogin = false;
       connectEventStream();
+      const pid = currentRouteProjectId();
       const rid = currentRouteRoomId();
-      if (rid) loadRoomDetail(rid);
+      if (pid) loadProjectDetail(pid);
+      else if (rid) loadRoomDetail(rid);
       else render();
     }
 

@@ -25,6 +25,8 @@ LOGGER = logging.getLogger("xreview.server")
 
 ROOM_API_RE = re.compile(r"^/api/rooms/([A-Za-z0-9._-]{2,64})(?:/([a-z-]+))?$")
 ROOM_PAGE_RE = re.compile(r"^/r/([A-Za-z0-9._-]{2,64})/?$")
+PROJECT_API_RE = re.compile(r"^/api/projects/([A-Za-z0-9._-]{2,64})(?:/([a-z-]+))?$")
+PROJECT_PAGE_RE = re.compile(r"^/p/([A-Za-z0-9._-]{2,64})/?$")
 MAX_BODY_BYTES = 262_144
 AUTH_COOKIE_NAME = "xreview_auth"
 
@@ -217,6 +219,17 @@ class ReviewHTTPApp:
                     return _json_response(200, {"room": room})
                 return self._html_shell_response()
 
+            proj_page_match = PROJECT_PAGE_RE.match(path)
+            if proj_page_match and method == "GET":
+                project_id = proj_page_match.group(1)
+                accept = (_get_header(headers, "Accept") or "").lower()
+                if "application/json" in accept and "text/html" not in accept:
+                    project = self.store.get_project(
+                        project_id, token=read_token, require_auth=self.require_read_auth
+                    )
+                    return _json_response(200, {"project": project})
+                return self._html_shell_response()
+
             if path == "/api/auth":
                 if method == "GET":
                     authed = True
@@ -266,6 +279,115 @@ class ReviewHTTPApp:
                     room_id=None,
                     abort_check=abort_check,
                 )
+
+            if path == "/api/projects":
+                if method == "GET":
+                    projects = self.store.list_projects(
+                        token=read_token, require_auth=self.require_read_auth
+                    )
+                    return _json_response(200, {"projects": projects})
+                if method == "POST":
+                    payload = self._parse_json_body(headers, body)
+                    project = self.store.create_project(
+                        payload,
+                        token=write_token,
+                        require_auth=self.require_write_auth,
+                    )
+                    return _json_response(201, {"project": project})
+                return _json_response(405, {"code": "method_not_allowed", "error": "Method not allowed"})
+
+            proj_api_match = PROJECT_API_RE.match(path)
+            if proj_api_match:
+                project_id, proj_action = proj_api_match.group(1), proj_api_match.group(2)
+                if proj_action is None:
+                    if method != "GET":
+                        return _json_response(405, {"code": "method_not_allowed", "error": "Method not allowed"})
+                    project = self.store.get_project(
+                        project_id, token=read_token, require_auth=self.require_read_auth
+                    )
+                    return _json_response(200, {"project": project})
+
+                if proj_action == "events":
+                    if method != "GET":
+                        return _json_response(405, {"code": "method_not_allowed", "error": "Method not allowed"})
+                    return self._open_sse_stream(
+                        headers=headers,
+                        query=query,
+                        token=read_token,
+                        room_id=None,
+                        project_id=project_id,
+                        abort_check=abort_check,
+                    )
+
+                if method != "POST":
+                    return _json_response(405, {"code": "method_not_allowed", "error": "Method not allowed"})
+
+                payload = self._parse_json_body(headers, body)
+                if proj_action == "join":
+                    return _json_response(
+                        200,
+                        self.store.join_project(
+                            project_id,
+                            payload,
+                            token=write_token,
+                            require_auth=self.require_write_auth,
+                        ),
+                    )
+                if proj_action == "reviews":
+                    rev_res = self.store.start_project_review(
+                        project_id,
+                        payload,
+                        token=write_token,
+                        require_auth=self.require_write_auth,
+                    )
+                    return _json_response(200 if rev_res.get("replayed") else 201, rev_res)
+                if proj_action == "turns":
+                    raw_rid = payload.get("room_id")
+                    if not isinstance(raw_rid, str) or not raw_rid.strip():
+                        raise ValidationError("room_id is required when sending a turn on a project")
+                    patched_turn = dict(payload)
+                    patched_turn["project_id"] = project_id
+                    return _json_response(
+                        200,
+                        self.store.add_turn(
+                            raw_rid.strip(),
+                            patched_turn,
+                            token=write_token,
+                            require_auth=self.require_write_auth,
+                        ),
+                    )
+                if proj_action in ("progress", "claim"):
+                    return _json_response(
+                        200,
+                        self.store.update_project_progress(
+                            project_id,
+                            payload,
+                            token=write_token,
+                            require_auth=self.require_write_auth,
+                        ),
+                    )
+                if proj_action == "complete":
+                    return _json_response(
+                        200,
+                        self.store.complete_project(
+                            project_id,
+                            payload,
+                            token=write_token,
+                            require_auth=self.require_write_auth,
+                        ),
+                    )
+                if proj_action == "messages":
+                    self._verify_browser_origin(headers)
+                    return _json_response(
+                        200,
+                        self.store.add_project_operator_message(
+                            project_id,
+                            payload,
+                            token=read_token,
+                            require_auth=(self.require_write_auth or self.require_read_auth),
+                        ),
+                    )
+                return _json_response(404, {"code": "not_found", "error": "Unknown project action"})
 
             if path == "/api/rooms":
                 if method == "GET":
@@ -392,111 +514,172 @@ class ReviewHTTPApp:
         query: dict[str, list[str]],
         token: str | None,
         room_id: str | None,
+        project_id: str | None = None,
         abort_check: Callable[[], bool] | None = None,
     ) -> SseStreamResponse:
         if self.require_read_auth:
             self.store.verify_read_token(token)
 
         initial_room: dict[str, Any] | None = None
+        initial_project: dict[str, Any] | None = None
         initial_rooms: list[dict[str, Any]] | None = None
+        initial_projects: list[dict[str, Any]] | None = None
 
-        self.store.check_expired_opponent_timeouts()
-        if room_id is not None:
-            snapshot_seq, initial_room = self.store.get_room_snapshot(room_id)
-        else:
-            snapshot_seq, initial_rooms = self.store.list_rooms_snapshot()
+        raw_ck = _get_header(headers, "X-XReview-Client-Kind") or query.get("client_kind", [""])[0]
+        raw_role = _get_header(headers, "X-XReview-Role") or query.get("role", [""])[0]
+        is_cli = raw_ck.strip().lower() == "cli"
+        cli_role = raw_role.strip() if is_cli else ""
+        unregister_cli = (
+            self.store.register_cli_listener(
+                project_id=project_id,
+                room_id=room_id,
+                role=cli_role,
+            )
+            if (is_cli and cli_role)
+            else (lambda: None)
+        )
 
-        raw_after = _get_header(headers, "Last-Event-ID")
-        if raw_after is None and "after_seq" in query:
-            raw_after = query["after_seq"][0]
+        try:
+            self.store.check_expired_opponent_timeouts()
+            if project_id is not None:
+                snapshot_seq, initial_project = self.store.get_project_snapshot(project_id)
+            elif room_id is not None:
+                snapshot_seq, initial_room = self.store.get_room_snapshot(room_id)
+            else:
+                snapshot_seq, initial_rooms, initial_projects = self.store.list_dashboard_snapshot()
 
-        resume_after: int | None = None
-        if raw_after is not None and raw_after.strip() != "":
-            resume_after = max(0, int(raw_after.strip()))
+            raw_after = _get_header(headers, "Last-Event-ID")
+            if raw_after is None and "after_seq" in query:
+                raw_after = query["after_seq"][0]
 
-        max_events: int | None = None
-        if "max_events" in query and query["max_events"][0].strip():
-            max_events = max(1, int(query["max_events"][0].strip()))
+            resume_after: int | None = None
+            if raw_after is not None and raw_after.strip() != "":
+                resume_after = max(0, int(raw_after.strip()))
 
-        include_turns = room_id is not None
+            max_events: int | None = None
+            if "max_events" in query and query["max_events"][0].strip():
+                max_events = max(1, int(query["max_events"][0].strip()))
+        except Exception:
+            unregister_cli()
+            raise
+
+        include_turns = (room_id is not None) or (project_id is not None)
 
         def _generate() -> Iterator[bytes]:
-            emitted = 0
-            yield b"retry: 2000\n\n"
+            try:
+                emitted = 0
+                yield b"retry: 2000\n\n"
 
-            if resume_after is None:
-                if room_id is not None:
-                    assert initial_room is not None
-                    yield _format_sse_frame(
-                        "snapshot",
-                        {"event_seq": snapshot_seq, "room": initial_room},
-                        event_id=snapshot_seq,
-                    )
-                else:
-                    assert initial_rooms is not None
-                    yield _format_sse_frame(
-                        "snapshot",
-                        {"event_seq": snapshot_seq, "rooms": initial_rooms},
-                        event_id=snapshot_seq,
-                    )
-                cursor = snapshot_seq
-                emitted += 1
-                if max_events is not None and emitted >= max_events:
-                    return
-            else:
-                need_reset, reset_seq, reset_snap, initial_replay = self.store.events_since_or_reset(
-                    after_seq=resume_after,
-                    room_id=room_id,
-                    include_turns=include_turns,
-                )
-                if need_reset:
-                    if room_id is not None:
-                        assert isinstance(reset_snap, dict)
+                if resume_after is None:
+                    if project_id is not None:
+                        assert initial_project is not None
                         yield _format_sse_frame(
                             "snapshot",
-                            {"event_seq": reset_seq, "room": reset_snap, "history_reset": True},
-                            event_id=reset_seq,
+                            {
+                                "event_seq": snapshot_seq,
+                                "project": initial_project,
+                                "room": initial_project.get("active_room"),
+                            },
+                            event_id=snapshot_seq,
+                        )
+                    elif room_id is not None:
+                        assert initial_room is not None
+                        yield _format_sse_frame(
+                            "snapshot",
+                            {"event_seq": snapshot_seq, "room": initial_room},
+                            event_id=snapshot_seq,
                         )
                     else:
-                        assert isinstance(reset_snap, list)
+                        assert initial_rooms is not None and initial_projects is not None
                         yield _format_sse_frame(
                             "snapshot",
-                            {"event_seq": reset_seq, "rooms": reset_snap, "history_reset": True},
-                            event_id=reset_seq,
+                            {
+                                "event_seq": snapshot_seq,
+                                "rooms": initial_rooms,
+                                "projects": initial_projects,
+                            },
+                            event_id=snapshot_seq,
                         )
-                    cursor = reset_seq
+                    cursor = snapshot_seq
                     emitted += 1
                     if max_events is not None and emitted >= max_events:
                         return
                 else:
-                    cursor = resume_after
-                    for ev in initial_replay:
+                    need_reset, reset_seq, reset_snap, initial_replay = self.store.events_since_or_reset(
+                        after_seq=resume_after,
+                        room_id=room_id,
+                        project_id=project_id,
+                        include_turns=include_turns,
+                    )
+                    if need_reset:
+                        if project_id is not None:
+                            assert isinstance(reset_snap, dict)
+                            yield _format_sse_frame(
+                                "snapshot",
+                                {
+                                    "event_seq": reset_seq,
+                                    "project": reset_snap,
+                                    "room": reset_snap.get("active_room"),
+                                    "history_reset": True,
+                                },
+                                event_id=reset_seq,
+                            )
+                        elif room_id is not None:
+                            assert isinstance(reset_snap, dict)
+                            yield _format_sse_frame(
+                                "snapshot",
+                                {"event_seq": reset_seq, "room": reset_snap, "history_reset": True},
+                                event_id=reset_seq,
+                            )
+                        else:
+                            r_seq, r_rooms, r_projects = self.store.list_dashboard_snapshot()
+                            reset_seq = r_seq
+                            yield _format_sse_frame(
+                                "snapshot",
+                                {
+                                    "event_seq": reset_seq,
+                                    "rooms": r_rooms,
+                                    "projects": r_projects,
+                                    "history_reset": True,
+                                },
+                                event_id=reset_seq,
+                            )
+                        cursor = reset_seq
+                        emitted += 1
+                        if max_events is not None and emitted >= max_events:
+                            return
+                    else:
+                        cursor = resume_after
+                        for ev in initial_replay:
+                            cursor = int(ev["event_seq"])
+                            yield _format_sse_frame("room_update", ev, event_id=cursor)
+                            emitted += 1
+                            if max_events is not None and emitted >= max_events:
+                                return
+
+                while not self.stop_event.is_set() and not (abort_check and abort_check()):
+                    events = self.store.wait_for_events(
+                        after_seq=cursor,
+                        timeout_sec=self.sse_keepalive_sec,
+                        room_id=room_id,
+                        project_id=project_id,
+                        include_turns=include_turns,
+                        stop_event=self.stop_event,
+                        abort_check=abort_check,
+                    )
+                    if self.stop_event.is_set() or (abort_check and abort_check()):
+                        return
+                    if not events:
+                        yield b": keepalive\n\n"
+                        continue
+                    for ev in events:
                         cursor = int(ev["event_seq"])
                         yield _format_sse_frame("room_update", ev, event_id=cursor)
                         emitted += 1
                         if max_events is not None and emitted >= max_events:
                             return
-
-            while not self.stop_event.is_set() and not (abort_check and abort_check()):
-                events = self.store.wait_for_events(
-                    after_seq=cursor,
-                    timeout_sec=self.sse_keepalive_sec,
-                    room_id=room_id,
-                    include_turns=include_turns,
-                    stop_event=self.stop_event,
-                    abort_check=abort_check,
-                )
-                if self.stop_event.is_set() or (abort_check and abort_check()):
-                    return
-                if not events:
-                    yield b": keepalive\n\n"
-                    continue
-                for ev in events:
-                    cursor = int(ev["event_seq"])
-                    yield _format_sse_frame("room_update", ev, event_id=cursor)
-                    emitted += 1
-                    if max_events is not None and emitted >= max_events:
-                        return
+            finally:
+                unregister_cli()
 
         return SseStreamResponse(
             headers={
@@ -558,8 +741,11 @@ class DaemonThreadingHTTPServer(ThreadingHTTPServer):
         super().__init__(server_address, handler_cls)
         self.app = app
         self._watchdog_thread: threading.Thread | None = None
-        if app.store.opponent_timeout_sec > 0:
-            interval = min(15.0, max(0.05, app.store.opponent_timeout_sec / 4.0))
+        pos_timeouts = [
+            t for t in (app.store.opponent_timeout_sec, app.store.pickup_timeout_sec) if t > 0
+        ]
+        if pos_timeouts:
+            interval = min(15.0, max(0.05, min(pos_timeouts) / 4.0))
 
             def _watchdog() -> None:
                 while not app.stop_event.wait(interval):
@@ -729,6 +915,12 @@ def main(argv: list[str] | None = None) -> int:
         default=float(os.environ.get("XREVIEW_OPPONENT_TIMEOUT_SEC", "14400")),
         help="Seconds of opponent silence before emitting an automatic timeout alert (default 14400 = 4h)",
     )
+    parser.add_argument(
+        "--pickup-timeout-sec",
+        type=float,
+        default=float(os.environ.get("XREVIEW_PICKUP_TIMEOUT_SEC", "900")),
+        help="Seconds before emitting an unclaimed review pickup alert in projects (default 900 = 15m)",
+    )
     args = parser.parse_args(argv)
     if not args.db:
         parser.error("--db (or XREVIEW_DB) is required")
@@ -751,6 +943,7 @@ def main(argv: list[str] | None = None) -> int:
         args.db,
         admin_token=admin_token,
         opponent_timeout_sec=args.opponent_timeout_sec,
+        pickup_timeout_sec=args.pickup_timeout_sec,
     )
     if args.admin_token_file:
         token_path = Path(args.admin_token_file)

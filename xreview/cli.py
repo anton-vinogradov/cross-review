@@ -19,14 +19,25 @@ from .client import ListenTimeoutError, OpponentTimeoutError, RemoteAPIError, Re
 from .store import ROLE_CHOICES, actionable_balls_for_role, normalize_role
 
 ROOM_URL_PATH_RE = re.compile(r"^/(?:r|api/rooms)/([A-Za-z0-9._-]{2,64})/?$")
+PROJECT_URL_PATH_RE = re.compile(r"^/(?:p|api/projects)/([A-Za-z0-9._-]{2,64})/?$")
 
 START_PAYLOAD_KEYS = frozenset(
     {
         "server",
         "token_file",
         "session",
+        "project",
+        "project_id",
         "title",
+        "review_title",
+        "goal",
+        "current_stage",
         "subtask",
+        "done_items",
+        "remaining_items",
+        "deferred_items",
+        "expected_state_version",
+        "final_review",
         "client",
         "reviewer",
         "room_id",
@@ -49,6 +60,7 @@ JOIN_PAYLOAD_KEYS = frozenset(
         "token_file",
         "session",
         "room",
+        "project",
         "client",
         "role",
         "subtask",
@@ -63,10 +75,18 @@ PROGRESS_PAYLOAD_KEYS = frozenset(
         "token_file",
         "session",
         "room",
+        "project",
+        "room_id",
         "role",
         "expected_seq",
         "expected_turn_seq",
+        "expected_state_version",
         "subtask",
+        "current_stage",
+        "done_items",
+        "remaining_items",
+        "deferred_items",
+        "final_review",
         "claim",
         "client",
     }
@@ -77,12 +97,20 @@ SEND_PAYLOAD_KEYS = frozenset(
         "token_file",
         "session",
         "room",
+        "project",
+        "room_id",
         "role",
         "expected_seq",
         "expected_turn_seq",
+        "expected_state_version",
         "seen_operator_msg",
         "seen_operator_msg_id",
         "subtask",
+        "current_stage",
+        "done_items",
+        "remaining_items",
+        "deferred_items",
+        "final_review",
         "summary",
         "summary_primary",
         "next",
@@ -98,11 +126,33 @@ SEND_PAYLOAD_KEYS = frozenset(
     }
 )
 LISTEN_PAYLOAD_KEYS = frozenset(
-    {"server", "token_file", "session", "room", "role", "claim", "timeout", "after_timeout_id"}
+    {
+        "server",
+        "token_file",
+        "session",
+        "room",
+        "project",
+        "room_id",
+        "role",
+        "claim",
+        "timeout",
+        "after_timeout_id",
+    }
 )
-STATUS_PAYLOAD_KEYS = frozenset({"server", "token_file", "session", "room", "role"})
+STATUS_PAYLOAD_KEYS = frozenset({"server", "token_file", "session", "room", "project", "role"})
 MESSAGE_PAYLOAD_KEYS = frozenset(
-    {"server", "token_file", "room", "text", "author", "author_name", "to", "target_role", "request_id"}
+    {
+        "server",
+        "token_file",
+        "room",
+        "project",
+        "text",
+        "author",
+        "author_name",
+        "to",
+        "target_role",
+        "request_id",
+    }
 )
 
 
@@ -185,7 +235,46 @@ def parse_room_target(
             else url_server
         )
         return server_url, match.group(1)
+    r_match = ROOM_URL_PATH_RE.match(raw)
+    if r_match:
+        return resolve_server_url(explicit_server, config_dir), r_match.group(1)
     return resolve_server_url(explicit_server, config_dir), raw
+
+
+def parse_any_target(
+    target: str,
+    explicit_server: str | None = None,
+    config_dir: Path | None = None,
+    default_kind: str = "room",
+) -> tuple[str, str, str]:
+    """Parse `/r/<room_id>`, `/p/<project_id>`, or a bare ID into `(server_url, kind, id)`."""
+    raw = target.strip()
+    if raw.startswith(("http://", "https://")):
+        parsed = urlparse(raw)
+        if not parsed.netloc:
+            raise ValueError(f"invalid target URL: {target!r}")
+        url_server = f"{parsed.scheme}://{parsed.netloc}"
+        server_url = (
+            explicit_server.strip().rstrip("/")
+            if (explicit_server and explicit_server.strip())
+            else url_server
+        )
+        r_match = ROOM_URL_PATH_RE.match(parsed.path)
+        if r_match:
+            return server_url, "room", r_match.group(1)
+        p_match = PROJECT_URL_PATH_RE.match(parsed.path)
+        if p_match:
+            return server_url, "project", p_match.group(1)
+        raise ValueError(
+            f"expected URL ending with /r/<room_id> or /p/<project_id>: {target!r}"
+        )
+    r_rel = ROOM_URL_PATH_RE.match(raw)
+    if r_rel:
+        return resolve_server_url(explicit_server, config_dir), "room", r_rel.group(1)
+    p_rel = PROJECT_URL_PATH_RE.match(raw)
+    if p_rel:
+        return resolve_server_url(explicit_server, config_dir), "project", p_rel.group(1)
+    return resolve_server_url(explicit_server, config_dir), default_kind, raw
 
 
 def load_auth_token(
@@ -564,6 +653,125 @@ def _pick_bool(
     return default
 
 
+def _pick_opt_bool_nullable(
+    cli_val: bool | None,
+    payload: dict[str, Any],
+    key: str,
+) -> bool | None:
+    if cli_val is not None:
+        return bool(cli_val)
+    if key in payload and payload[key] is not None:
+        val = payload[key]
+        if not isinstance(val, bool):
+            raise ValueError(f"payload field {key!r} must be a boolean")
+        return val
+    return None
+
+
+def _pick_opt_str_list(
+    cli_items: list[str] | None,
+    cli_empty: bool,
+    payload: dict[str, Any],
+    key: str,
+) -> list[str] | None:
+    if cli_empty:
+        return []
+    if cli_items:
+        return list(cli_items)
+    if key in payload and payload[key] is not None:
+        val = payload[key]
+        if not isinstance(val, list) or any(not isinstance(x, str) for x in val):
+            raise ValueError(f"payload field {key!r} must be a list of strings")
+        return list(val)
+    return None
+
+
+def _pick_opt_deferred_list(
+    cli_items: list[str] | None,
+    cli_empty: bool,
+    payload: dict[str, Any],
+    key: str = "deferred_items",
+) -> list[dict[str, str]] | None:
+    if cli_empty:
+        return []
+    if cli_items:
+        parsed_cli: list[dict[str, str]] = []
+        for entry in cli_items:
+            if "::" not in entry:
+                raise ValueError(
+                    f"--deferred-item must have format 'task::reason', got {entry!r}"
+                )
+            item_part, reason_part = entry.split("::", 1)
+            parsed_cli.append({"item": item_part.strip(), "reason": reason_part.strip()})
+        return parsed_cli
+    if key in payload and payload[key] is not None:
+        val = payload[key]
+        if not isinstance(val, list):
+            raise ValueError(f"payload field {key!r} must be a list of {{item, reason}} objects")
+        parsed_pl: list[dict[str, str]] = []
+        for idx, entry in enumerate(val):
+            if (
+                not isinstance(entry, dict)
+                or not isinstance(entry.get("item"), str)
+                or not isinstance(entry.get("reason"), str)
+            ):
+                raise ValueError(
+                    f"payload field {key}[{idx}] must be an object with string 'item' and 'reason'"
+                )
+            parsed_pl.append({"item": entry["item"], "reason": entry["reason"]})
+        return parsed_pl
+    return None
+
+
+def _pick_target_and_default_kind(
+    cli_room: str | None,
+    cli_project: str | None,
+    payload: dict[str, Any],
+    flag_label: str | None = None,
+) -> tuple[str | None, str]:
+    if cli_project is not None and cli_project.strip():
+        return cli_project, "project"
+    if cli_room is not None and cli_room.strip():
+        return cli_room, "room"
+    if "project" in payload and payload["project"] is not None:
+        val = payload["project"]
+        if not isinstance(val, str) or not val.strip():
+            raise ValueError("payload field 'project' must be a non-empty string")
+        return val, "project"
+    if "room" in payload and payload["room"] is not None:
+        val = payload["room"]
+        if not isinstance(val, str) or not val.strip():
+            raise ValueError("payload field 'room' must be a non-empty string")
+        return val, "room"
+    if flag_label is not None:
+        raise ValueError(f"{flag_label} is required (via CLI flag or --payload-file)")
+    return None, "room"
+
+
+def _project_view_fields(
+    server_url: str,
+    project: dict[str, Any],
+    explicit_room: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    project_id = str(project["project_id"])
+    fields: dict[str, Any] = {
+        "project_id": project_id,
+        "project_url": f"{server_url}/p/{project_id}",
+        "state_version": project["state_version"],
+        "phase": project["phase"],
+        "project": project,
+        "active_room": project.get("active_room"),
+        "latest_room": project.get("latest_room"),
+    }
+    eff_room = explicit_room if isinstance(explicit_room, dict) else project.get("active_room")
+    if isinstance(eff_room, dict):
+        rid = str(eff_room["room_id"])
+        fields["room_id"] = rid
+        fields["room_url"] = f"{server_url}/r/{rid}"
+        fields["room"] = eff_room
+    return fields
+
+
 def _pick_opt_float(
     cli_val: float | None,
     payload: dict[str, Any],
@@ -592,13 +800,28 @@ def _read_details(args: argparse.Namespace, payload: dict[str, Any], used_payloa
     return ""
 
 
-def _print_listen_timeout(room_url: str, role: str, exc: ListenTimeoutError) -> int:
+def _print_listen_timeout(
+    target_url: str,
+    role: str,
+    exc: ListenTimeoutError,
+    server_url: str | None = None,
+    is_project: bool = False,
+) -> int:
     payload: dict[str, Any] = {
         "event": "listen_timeout",
         "role": role,
-        "room_url": room_url,
     }
+    if is_project:
+        payload["project_url"] = target_url
+    else:
+        payload["room_url"] = target_url
+    if exc.project is not None and server_url:
+        payload["project_url"] = f"{server_url}/p/{exc.project['project_id']}"
+        payload["phase"] = exc.project.get("phase")
+        payload["state_version"] = exc.project.get("state_version")
     if exc.room is not None:
+        if server_url and "room_url" not in payload:
+            payload["room_url"] = f"{server_url}/r/{exc.room['room_id']}"
         payload["ball"] = exc.room.get("ball")
         payload["turn_count"] = exc.room.get("turn_count")
     print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
@@ -606,25 +829,50 @@ def _print_listen_timeout(room_url: str, role: str, exc: ListenTimeoutError) -> 
 
 
 def _print_opponent_timeout(
-    room_url: str,
+    target_url: str,
     role: str,
     exc: OpponentTimeoutError,
     claim: bool = True,
+    server_url: str | None = None,
+    is_project: bool = False,
+    explicit_watched_room_id: str | None = None,
 ) -> int:
     role_flag = "author" if normalize_role(role, "role") == "developer" else "reviewer"
     no_claim_part = "" if claim else " --no-claim"
+    room_id_part = f" --room-id {explicit_watched_room_id}" if (is_project and explicit_watched_room_id) else ""
+    room_url = (
+        f"{server_url}/r/{exc.room['room_id']}"
+        if server_url
+        else (target_url if not is_project else "")
+    )
     payload: dict[str, Any] = {
         "event": "opponent_timeout",
+        "timeout_kind": exc.timeout_kind,
         "role": role_flag,
         "room_url": room_url,
         "timeout_message_id": exc.timeout_message_id,
         "message": exc.message,
         "resume_listen_hint": (
-            f"bin/xreview listen --room {room_url} --role {role_flag}"
-            f"{no_claim_part} --after-timeout-id {exc.timeout_message_id}"
+            f"bin/xreview listen --room {target_url} --role {role_flag}"
+            f"{room_id_part}{no_claim_part} --after-timeout-id {exc.timeout_message_id}"
         ),
         "room": exc.room,
     }
+    proj = exc.project
+    proj_id = (
+        str(proj["project_id"])
+        if isinstance(proj, dict)
+        else (str(exc.room["project_id"]) if exc.room.get("project_id") else None)
+    )
+    if proj_id and server_url:
+        payload["project_id"] = proj_id
+        payload["project_url"] = f"{server_url}/p/{proj_id}"
+    elif is_project:
+        payload["project_url"] = target_url
+    if isinstance(proj, dict):
+        payload["project"] = proj
+        payload["active_room"] = proj.get("active_room")
+        payload["latest_room"] = proj.get("latest_room")
     print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
     return 0
 
@@ -666,6 +914,38 @@ def cmd_show_config(args: argparse.Namespace) -> int:
     return 0
 
 
+def _print_project_listen_outcome(
+    server_url: str,
+    canonical_role: str,
+    outcome: dict[str, Any],
+    cfg_dir: Path,
+    session_id: str | None,
+) -> int:
+    role_out = "author" if canonical_role == "developer" else "reviewer"
+    proj = outcome["project"]
+    room_out = outcome.get("room")
+    body: dict[str, Any] = {
+        "event": outcome["event"],
+        "role": role_out,
+    }
+    if outcome["event"] == "project_completed":
+        body["completed_by"] = proj.get("completed_by")
+        body["approved_by_reviewer"] = proj.get("approved_by_reviewer")
+    body.update(_project_view_fields(server_url, proj, room_out))
+    print(json.dumps(body, ensure_ascii=False, indent=2), flush=True)
+    if isinstance(room_out, dict):
+        record_observed_turn_seq(
+            server_url,
+            str(room_out["room_id"]),
+            canonical_role,
+            int(room_out["turn_count"]),
+            cfg_dir,
+            last_operator_msg_id=int(proj.get("last_operator_msg_id", room_out.get("last_operator_msg_id", 0))),
+            session_id=session_id,
+        )
+    return 0
+
+
 def cmd_start(args: argparse.Namespace) -> int:
     used_pf = bool(args.payload_file)
     payload = _load_payload_file(args.payload_file, "start", START_PAYLOAD_KEYS)
@@ -674,9 +954,42 @@ def cmd_start(args: argparse.Namespace) -> int:
 
     explicit_server = _pick_opt_str(args.server, payload, ("server",))
     token_file = _pick_opt_str(args.token_file, payload, ("token_file",))
-    title = _pick_req_str(args.title, payload, ("title",), "--title")
+    project_target = _pick_opt_str(getattr(args, "project", None), payload, ("project",))
+    project_id_opt = _pick_opt_str(getattr(args, "project_id", None), payload, ("project_id",))
+    goal = _pick_opt_str(getattr(args, "goal", None), payload, ("goal",))
+    current_stage = _pick_opt_str(getattr(args, "current_stage", None), payload, ("current_stage",))
+    review_title = _pick_opt_str(getattr(args, "review_title", None), payload, ("review_title",))
+    done_items = _pick_opt_str_list(
+        getattr(args, "done_items", None),
+        bool(getattr(args, "empty_done", False)),
+        payload,
+        "done_items",
+    )
+    remaining_items = _pick_opt_str_list(
+        getattr(args, "remaining_items", None),
+        bool(getattr(args, "empty_remaining", False)),
+        payload,
+        "remaining_items",
+    )
+    deferred_items = _pick_opt_deferred_list(
+        getattr(args, "deferred_items", None),
+        bool(getattr(args, "empty_deferred", False)),
+        payload,
+    )
+    expected_state_ver = _pick_opt_int(
+        getattr(args, "expected_state_version", None),
+        payload,
+        ("expected_state_version",),
+    )
+    final_review = _pick_bool(
+        getattr(args, "final_review", None),
+        payload,
+        "final_review",
+        default=False,
+    )
+
     subtask = _pick_opt_str(args.subtask, payload, ("subtask",))
-    client_name = _pick_opt_str(args.client, payload, ("client",), default="Antigravity") or "Antigravity"
+    client_name = _pick_opt_str(args.client, payload, ("client",), default="Antigravity")
     reviewer_name = _pick_opt_str(args.reviewer, payload, ("reviewer",), default="") or ""
     room_id = _pick_opt_str(args.room_id, payload, ("room_id",))
     summary = _pick_opt_str(args.summary, payload, ("summary", "summary_primary"))
@@ -688,6 +1001,298 @@ def cmd_start(args: argparse.Namespace) -> int:
     claim = _pick_bool(args.claim, payload, "claim", default=True)
     listen = _pick_bool(args.listen, payload, "listen", default=False)
     timeout = _pick_opt_float(args.timeout, payload, "timeout")
+
+    # Branch 1: Open Review #N inside an existing project (`--project http://.../p/<id>`).
+    if project_target is not None:
+        server_url, t_kind, existing_pid = parse_any_target(
+            project_target, explicit_server, cfg_dir, default_kind="project"
+        )
+        if t_kind != "project":
+            raise ValueError(f"expected project URL /p/<project_id>, got {project_target!r}")
+        if expected_state_ver is None:
+            raise ValueError(
+                "--expected-state-version (expected_state_version) is required when opening a review in a project"
+            )
+        if done_items is None or remaining_items is None:
+            raise ValueError(
+                "done_items and remaining_items are required when opening a review in a project"
+            )
+        if not (summary and next_step):
+            raise ValueError(
+                "--summary and --next are required when opening a review in a project"
+            )
+        if action == "done":
+            raise ValueError("opening a project review only accepts action 'review' or 'ask_operator'")
+        eff_action = action or "review"
+        opt_title = _pick_opt_str(args.title, payload, ("title",)) or review_title
+        explicit_dev_client = _pick_opt_str(args.client, payload, ("client",))
+        details_text = _read_details(args, payload, used_pf)
+        token = load_auth_token(token_file, cfg_dir)
+        client = ReviewClient(base_url=server_url, token=token)
+
+        rev_intent: dict[str, Any] = {
+            "op": "start_project_review",
+            "server": server_url,
+            "project_id": existing_pid,
+            "expected_state_version": expected_state_ver,
+            "room_id": room_id,
+            "title": opt_title or "",
+            "subtask": subtask or "",
+            "current_stage": current_stage or "",
+            "done_items": done_items,
+            "remaining_items": remaining_items,
+            "deferred_items": deferred_items,
+            "final_review": final_review,
+            "action": eff_action,
+            "summary": summary,
+            "next": next_step,
+            "details": details_text,
+            "session": session_id,
+        }
+        req_id, journal_path = acquire_durable_request_id(
+            intent=rev_intent,
+            explicit_request_id=explicit_req_id,
+            prefix="rev",
+            config_dir=cfg_dir,
+            session_id=session_id,
+            server_url=server_url,
+            room_id=existing_pid,
+            canonical_role="developer",
+        )
+        try:
+            rev_res = client.start_project_review(
+                project_id=existing_pid,
+                expected_state_version=expected_state_ver,
+                done_items=done_items,
+                remaining_items=remaining_items,
+                summary_primary=summary,
+                summary_next=next_step,
+                details=details_text,
+                action=eff_action,
+                deferred_items=deferred_items,
+                current_stage=current_stage,
+                subtask=subtask,
+                title=opt_title,
+                final_review=final_review,
+                client_name=explicit_dev_client,
+                room_id=room_id,
+                request_id=req_id,
+            )
+        except RemoteAPIError as exc:
+            if 400 <= exc.status < 500:
+                clear_durable_request_id(journal_path)
+            raise
+
+        proj = rev_res["project"]
+        room = rev_res["room"]
+        replayed_rev = bool(rev_res.get("replayed", False))
+        project_url = f"{server_url}/p/{existing_pid}"
+        out_rev: dict[str, Any] = {
+            "event": "project_review_started",
+            "ball": room["ball"],
+            "work_state": room.get("work_state"),
+            "subtask": room.get("subtask", ""),
+            "replayed": replayed_rev,
+            "request_id": req_id,
+        }
+        out_rev.update(_project_view_fields(server_url, proj, room))
+        print(json.dumps(out_rev, ensure_ascii=False, indent=2), flush=True)
+        if not replayed_rev or int(room["turn_count"]) == 1:
+            record_observed_turn_seq(
+                server_url,
+                room["room_id"],
+                "developer",
+                1,
+                cfg_dir,
+                last_operator_msg_id=(
+                    int(proj.get("last_operator_msg_id", 0)) if not replayed_rev else None
+                ),
+                session_id=session_id,
+            )
+        clear_durable_request_id(journal_path)
+
+        if not listen:
+            return 0
+        if eff_action == "ask_operator" and not replayed_rev:
+            return 0
+        try:
+            outcome = client.listen_for_project(
+                existing_pid,
+                role="developer",
+                watched_room_id=room["room_id"],
+                overall_timeout_sec=timeout,
+                claim_on_ready=claim,
+            )
+        except OpponentTimeoutError as exc:
+            return _print_opponent_timeout(
+                project_url,
+                "author",
+                exc,
+                claim=claim,
+                server_url=server_url,
+                is_project=True,
+                explicit_watched_room_id=room["room_id"],
+            )
+        except ListenTimeoutError as exc:
+            return _print_listen_timeout(
+                project_url, "author", exc, server_url=server_url, is_project=True
+            )
+        return _print_project_listen_outcome(
+            server_url, "developer", outcome, cfg_dir, session_id
+        )
+
+    # Branch 2: Create a new project (`--goal` / `"goal"` provided).
+    if goal is not None:
+        title = _pick_req_str(args.title, payload, ("title",), "--title")
+        if remaining_items is None:
+            raise ValueError("--remaining-item (remaining_items) is required when starting a project")
+        if action == "done":
+            raise ValueError("starting a project only accepts action 'review' or 'ask_operator'")
+        eff_client = client_name or "Antigravity"
+        server_url = resolve_server_url(explicit_server, cfg_dir)
+        token = load_auth_token(token_file, cfg_dir)
+        client = ReviewClient(base_url=server_url, token=token)
+
+        details_text = _read_details(args, payload, used_pf) if (summary or next_step) else ""
+        initial_turn_proj: dict[str, Any] | None = None
+        if summary or next_step:
+            if not (summary and next_step):
+                raise ValueError("--summary and --next must be provided together for an initial review")
+            initial_turn_proj = {
+                "action": action or "review",
+                "summary_primary": summary,
+                "summary_next": next_step,
+                "details": details_text,
+            }
+
+        proj_intent: dict[str, Any] = {
+            "op": "start_project",
+            "server": server_url,
+            "project_id": project_id_opt,
+            "room_id": room_id,
+            "title": title,
+            "review_title": review_title or "",
+            "goal": goal,
+            "current_stage": current_stage or "",
+            "subtask": subtask or "",
+            "client": eff_client,
+            "reviewer": reviewer_name,
+            "done_items": done_items or [],
+            "remaining_items": remaining_items,
+            "deferred_items": deferred_items or [],
+            "final_review": final_review,
+            "initial_turn": initial_turn_proj,
+            "session": session_id,
+        }
+        req_id, journal_path = acquire_durable_request_id(
+            intent=proj_intent,
+            explicit_request_id=explicit_req_id,
+            prefix="proj",
+            config_dir=cfg_dir,
+            session_id=session_id,
+            server_url=server_url,
+            room_id=project_id_opt,
+            canonical_role="developer",
+        )
+        if initial_turn_proj is not None:
+            initial_turn_proj["request_id"] = req_id
+
+        try:
+            proj = client.create_project(
+                title=title,
+                goal=goal,
+                remaining_items=remaining_items,
+                done_items=done_items,
+                deferred_items=deferred_items,
+                current_stage=current_stage,
+                subtask=subtask,
+                developer_client=eff_client,
+                reviewer_client=reviewer_name,
+                project_id=project_id_opt,
+                room_id=room_id,
+                review_title=review_title,
+                final_review=final_review,
+                initial_turn=initial_turn_proj,
+                request_id=req_id,
+            )
+        except RemoteAPIError as exc:
+            if 400 <= exc.status < 500:
+                clear_durable_request_id(journal_path)
+            raise
+
+        project_url = f"{server_url}/p/{proj['project_id']}"
+        active_r = proj.get("active_room")
+        init_r: dict[str, Any] | None = None
+        if initial_turn_proj is not None:
+            init_r = next(
+                (
+                    r
+                    for r in (proj.get("reviews") or [])
+                    if isinstance(r, dict) and r.get("review_number") == 1
+                ),
+                active_r if isinstance(active_r, dict) else None,
+            )
+        else:
+            init_r = active_r if isinstance(active_r, dict) else None
+
+        out_proj: dict[str, Any] = {
+            "event": "project_created",
+            "ball": init_r["ball"] if isinstance(init_r, dict) else None,
+            "work_state": init_r.get("work_state") if isinstance(init_r, dict) else None,
+            "subtask": (
+                init_r.get("subtask", "")
+                if isinstance(init_r, dict)
+                else proj.get("current_stage", "")
+            ),
+            "request_id": req_id,
+        }
+        out_proj.update(_project_view_fields(server_url, proj, init_r))
+        print(json.dumps(out_proj, ensure_ascii=False, indent=2), flush=True)
+        if isinstance(init_r, dict) and int(init_r["turn_count"]) == 1:
+            record_observed_turn_seq(
+                server_url,
+                str(init_r["room_id"]),
+                "developer",
+                1,
+                cfg_dir,
+                last_operator_msg_id=int(proj.get("last_operator_msg_id", 0)),
+                session_id=session_id,
+            )
+        clear_durable_request_id(journal_path)
+
+        if not listen or initial_turn_proj is None or not isinstance(init_r, dict):
+            return 0
+        if initial_turn_proj["action"] == "ask_operator" and init_r["ball"] == "operator_dev":
+            return 0
+        try:
+            outcome = client.listen_for_project(
+                proj["project_id"],
+                role="developer",
+                watched_room_id=str(init_r["room_id"]),
+                overall_timeout_sec=timeout,
+                claim_on_ready=claim,
+            )
+        except OpponentTimeoutError as exc:
+            return _print_opponent_timeout(
+                project_url,
+                "author",
+                exc,
+                claim=claim,
+                server_url=server_url,
+                is_project=True,
+                explicit_watched_room_id=str(init_r["room_id"]),
+            )
+        except ListenTimeoutError as exc:
+            return _print_listen_timeout(
+                project_url, "author", exc, server_url=server_url, is_project=True
+            )
+        return _print_project_listen_outcome(
+            server_url, "developer", outcome, cfg_dir, session_id
+        )
+
+    # Branch 3: Standalone room (`create_room`).
+    title = _pick_req_str(args.title, payload, ("title",), "--title")
+    eff_client = client_name or "Antigravity"
 
     server_url = resolve_server_url(explicit_server, cfg_dir)
     token = load_auth_token(token_file, cfg_dir)
@@ -709,7 +1314,7 @@ def cmd_start(args: argparse.Namespace) -> int:
         "op": "start",
         "server": server_url,
         "title": title,
-        "client": client_name,
+        "client": eff_client,
         "reviewer": reviewer_name,
         "room_id": room_id,
         "initial_turn": initial_turn,
@@ -751,7 +1356,7 @@ def cmd_start(args: argparse.Namespace) -> int:
 
     room = client.create_room(
         title=title,
-        developer_client=client_name,
+        developer_client=eff_client,
         reviewer_client=reviewer_name,
         room_id=room_id,
         subtask=subtask,
@@ -834,7 +1439,13 @@ def cmd_join(args: argparse.Namespace) -> int:
 
     explicit_server = _pick_opt_str(args.server, payload, ("server",))
     token_file = _pick_opt_str(args.token_file, payload, ("token_file",))
-    room_target = _pick_req_str(args.room or args.room_opt, payload, ("room",), "room")
+    raw_target, def_kind = _pick_target_and_default_kind(
+        args.room or args.room_opt,
+        getattr(args, "project", None),
+        payload,
+        "room",
+    )
+    assert raw_target is not None
     client_name = _pick_opt_str(args.client, payload, ("client",), default="Codex") or "Codex"
     role_raw = _pick_opt_str(args.role, payload, ("role",), default="reviewer") or "reviewer"
     subtask = _pick_opt_str(args.subtask, payload, ("subtask",))
@@ -842,11 +1453,112 @@ def cmd_join(args: argparse.Namespace) -> int:
     listen = _pick_bool(args.listen, payload, "listen", default=False)
     timeout = _pick_opt_float(args.timeout, payload, "timeout")
 
-    server_url, room_id = parse_room_target(room_target, explicit_server, cfg_dir)
+    server_url, target_kind, target_id = parse_any_target(
+        raw_target, explicit_server, cfg_dir, default_kind=def_kind
+    )
     token = load_auth_token(token_file, cfg_dir)
     client = ReviewClient(base_url=server_url, token=token)
-
     canonical_role = normalize_role(role_raw, "role")
+
+    if target_kind == "project":
+        project_id = target_id
+        project_url = f"{server_url}/p/{project_id}"
+        joined_p = client.join_project(
+            project_id,
+            client_name=client_name,
+            role=canonical_role,
+            claim=claim,
+            subtask=subtask,
+        )
+        proj = joined_p["project"]
+        active_r = joined_p.get("room")
+        role_out = "author" if canonical_role == "developer" else "reviewer"
+        if canonical_role == "reviewer":
+            ready_now = proj["status"] == "completed" or (
+                isinstance(active_r, dict) and active_r.get("ball") in ("reviewer", "operator_rev")
+            )
+        else:
+            ready_now = (
+                proj["status"] == "completed"
+                or active_r is None
+                or (
+                    isinstance(active_r, dict)
+                    and active_r.get("ball") in ("developer", "operator_dev", "done")
+                )
+            )
+
+        if not listen or ready_now:
+            out_jp: dict[str, Any] = {
+                "event": "joined",
+                "role": role_out,
+                "ball": active_r["ball"] if isinstance(active_r, dict) else None,
+                "work_state": active_r.get("work_state") if isinstance(active_r, dict) else None,
+                "subtask": (
+                    active_r.get("subtask", "")
+                    if isinstance(active_r, dict)
+                    else proj.get("current_stage", "")
+                ),
+            }
+            out_jp.update(_project_view_fields(server_url, proj, active_r))
+            print(json.dumps(out_jp, ensure_ascii=False, indent=2), flush=True)
+            if ready_now and isinstance(active_r, dict):
+                record_observed_turn_seq(
+                    server_url,
+                    str(active_r["room_id"]),
+                    canonical_role,
+                    int(active_r["turn_count"]),
+                    cfg_dir,
+                    last_operator_msg_id=int(proj.get("last_operator_msg_id", 0)),
+                    session_id=session_id,
+                )
+            return 0
+
+        print(
+            json.dumps(
+                {
+                    "event": "joined_waiting_sse",
+                    "role": role_out,
+                    "project_id": project_id,
+                    "project_url": project_url,
+                    "phase": proj["phase"],
+                    "active_room_id": proj.get("active_room_id"),
+                    "ball": active_r["ball"] if isinstance(active_r, dict) else None,
+                },
+                ensure_ascii=False,
+            ),
+            flush=True,
+        )
+        watched_rid = (
+            str(active_r["room_id"])
+            if (canonical_role == "developer" and isinstance(active_r, dict))
+            else None
+        )
+        try:
+            outcome = client.listen_for_project(
+                project_id,
+                role=canonical_role,
+                watched_room_id=watched_rid,
+                overall_timeout_sec=timeout,
+                claim_on_ready=claim,
+            )
+        except OpponentTimeoutError as exc:
+            return _print_opponent_timeout(
+                project_url,
+                role_raw,
+                exc,
+                claim=claim,
+                server_url=server_url,
+                is_project=True,
+            )
+        except ListenTimeoutError as exc:
+            return _print_listen_timeout(
+                project_url, role_raw, exc, server_url=server_url, is_project=True
+            )
+        return _print_project_listen_outcome(
+            server_url, canonical_role, outcome, cfg_dir, session_id
+        )
+
+    room_id = target_id
     joined = client.join_room(
         room_id,
         client_name=client_name,
@@ -941,18 +1653,116 @@ def cmd_progress(args: argparse.Namespace) -> int:
 
     explicit_server = _pick_opt_str(args.server, payload, ("server",))
     token_file = _pick_opt_str(args.token_file, payload, ("token_file",))
-    room_target = _pick_req_str(args.room, payload, ("room",), "--room")
+    raw_target, def_kind = _pick_target_and_default_kind(
+        args.room,
+        getattr(args, "project", None),
+        payload,
+        "--room",
+    )
+    assert raw_target is not None
     role_raw = _pick_req_str(args.role, payload, ("role",), "--role")
     subtask = _pick_opt_str(args.subtask, payload, ("subtask",))
+    current_stage = _pick_opt_str(getattr(args, "current_stage", None), payload, ("current_stage",))
+    explicit_room_id = _pick_opt_str(getattr(args, "room_id", None), payload, ("room_id",))
+    expected_state_ver = _pick_opt_int(
+        getattr(args, "expected_state_version", None),
+        payload,
+        ("expected_state_version",),
+    )
+    done_items = _pick_opt_str_list(
+        getattr(args, "done_items", None),
+        bool(getattr(args, "empty_done", False)),
+        payload,
+        "done_items",
+    )
+    remaining_items = _pick_opt_str_list(
+        getattr(args, "remaining_items", None),
+        bool(getattr(args, "empty_remaining", False)),
+        payload,
+        "remaining_items",
+    )
+    deferred_items = _pick_opt_deferred_list(
+        getattr(args, "deferred_items", None),
+        bool(getattr(args, "empty_deferred", False)),
+        payload,
+    )
+    final_review_opt = _pick_opt_bool_nullable(
+        getattr(args, "final_review", None),
+        payload,
+        "final_review",
+    )
     claim = _pick_bool(args.claim, payload, "claim", default=True)
     client_name = _pick_opt_str(args.client, payload, ("client",))
 
-    server_url, room_id = parse_room_target(room_target, explicit_server, cfg_dir)
+    server_url, target_kind, target_id = parse_any_target(
+        raw_target, explicit_server, cfg_dir, default_kind=def_kind
+    )
     token = load_auth_token(token_file, cfg_dir)
     client = ReviewClient(base_url=server_url, token=token)
     canonical_role = normalize_role(role_raw, "role")
-
     expected_seq = _pick_opt_int(args.expected_seq, payload, ("expected_seq", "expected_turn_seq"))
+
+    if target_kind == "project":
+        project_id = target_id
+        if explicit_room_id is not None:
+            if expected_seq is None:
+                expected_seq = load_observed_turn_seq(
+                    server_url, explicit_room_id, canonical_role, cfg_dir, session_id=session_id
+                )
+            if expected_seq is None:
+                raise ValueError(
+                    "--expected-seq is required when updating turn progress for a project review room"
+                )
+        elif expected_state_ver is None:
+            raise ValueError(
+                "--expected-state-version (or --room-id with --expected-seq) is required for project progress"
+            )
+
+        res_p = client.update_project_progress(
+            project_id=project_id,
+            actor=canonical_role,
+            expected_state_version=expected_state_ver,
+            room_id=explicit_room_id,
+            expected_turn_seq=expected_seq,
+            subtask=subtask,
+            current_stage=current_stage,
+            done_items=done_items,
+            remaining_items=remaining_items,
+            deferred_items=deferred_items,
+            final_review=final_review_opt,
+            claim=claim,
+            client_name=client_name,
+        )
+        proj = res_p["project"]
+        room_p = res_p.get("room")
+        out_pp: dict[str, Any] = {
+            "event": "progress_updated",
+            "changed": bool(res_p.get("changed", False)),
+        }
+        if isinstance(room_p, dict):
+            out_pp["turn_count"] = room_p["turn_count"]
+            out_pp["ball"] = room_p["ball"]
+            out_pp["work_state"] = room_p["work_state"]
+            out_pp["subtask"] = room_p["subtask"]
+        else:
+            out_pp["ball"] = None
+            out_pp["work_state"] = None
+            out_pp["subtask"] = proj.get("current_stage", "")
+        out_pp.update(_project_view_fields(server_url, proj, room_p))
+        print(json.dumps(out_pp, ensure_ascii=False, indent=2), flush=True)
+        if isinstance(room_p, dict):
+            record_observed_turn_seq(
+                server_url,
+                str(room_p["room_id"]),
+                canonical_role,
+                int(room_p["turn_count"]),
+                cfg_dir,
+                last_operator_msg_id=int(proj.get("last_operator_msg_id", 0)),
+                session_id=session_id,
+            )
+        return 0
+
+    room_id = target_id
     if expected_seq is None:
         expected_seq = load_observed_turn_seq(
             server_url, room_id, canonical_role, cfg_dir, session_id=session_id
@@ -962,34 +1772,46 @@ def cmd_progress(args: argparse.Namespace) -> int:
             "--expected-seq is required (via CLI flag, --payload-file, or a bound per-chat --session)"
         )
 
-    res = client.update_progress(
-        room_id=room_id,
-        actor=canonical_role,
-        expected_turn_seq=expected_seq,
-        subtask=subtask,
-        claim=claim,
-        client_name=client_name,
-    )
+    prog_payload: dict[str, Any] = {
+        "actor": canonical_role,
+        "expected_turn_seq": expected_seq,
+        "claim": claim,
+    }
+    if subtask is not None:
+        prog_payload["subtask"] = subtask
+    if client_name is not None:
+        prog_payload["client_name"] = client_name
+    if expected_state_ver is not None:
+        prog_payload["expected_state_version"] = expected_state_ver
+    if current_stage is not None:
+        prog_payload["current_stage"] = current_stage
+    if done_items is not None:
+        prog_payload["done_items"] = done_items
+    if remaining_items is not None:
+        prog_payload["remaining_items"] = remaining_items
+    if deferred_items is not None:
+        prog_payload["deferred_items"] = deferred_items
+    if final_review_opt is not None:
+        prog_payload["final_review"] = final_review_opt
+
+    res = client._request("POST", f"/api/rooms/{room_id}/progress", payload=prog_payload)
     room = res["room"]
     room_url = f"{server_url}/r/{room_id}"
-    print(
-        json.dumps(
-            {
-                "event": "progress_updated",
-                "room_id": room_id,
-                "room_url": room_url,
-                "turn_count": room["turn_count"],
-                "ball": room["ball"],
-                "work_state": room["work_state"],
-                "subtask": room["subtask"],
-                "changed": bool(res.get("changed", False)),
-                "room": room,
-            },
-            ensure_ascii=False,
-            indent=2,
-        ),
-        flush=True,
-    )
+    out_r: dict[str, Any] = {
+        "event": "progress_updated",
+        "room_id": room_id,
+        "room_url": room_url,
+        "turn_count": room["turn_count"],
+        "ball": room["ball"],
+        "work_state": room["work_state"],
+        "subtask": room["subtask"],
+        "changed": bool(res.get("changed", False)),
+        "room": room,
+    }
+    if isinstance(res.get("project"), dict):
+        proj_r = res["project"]
+        out_r.update(_project_view_fields(server_url, proj_r, room))
+    print(json.dumps(out_r, ensure_ascii=False, indent=2), flush=True)
     record_observed_turn_seq(
         server_url,
         room_id,
@@ -1010,26 +1832,161 @@ def cmd_send(args: argparse.Namespace) -> int:
 
     explicit_server = _pick_opt_str(args.server, payload, ("server",))
     token_file = _pick_opt_str(args.token_file, payload, ("token_file",))
-    room_target = _pick_req_str(args.room, payload, ("room",), "--room")
+    raw_target, def_kind = _pick_target_and_default_kind(
+        args.room,
+        getattr(args, "project", None),
+        payload,
+        "--room",
+    )
+    assert raw_target is not None
     role_raw = _pick_req_str(args.role, payload, ("role",), "--role")
-    summary = _pick_req_str(args.summary, payload, ("summary", "summary_primary"), "--summary")
-    next_step = _pick_req_str(args.next, payload, ("next", "summary_next"), "--next")
-    subtask = _pick_opt_str(args.subtask, payload, ("subtask",))
     action = _pick_opt_str(args.action, payload, ("action",))
-    if action is not None and action not in ("review", "return", "ask_operator", "done"):
+    if action is not None and action not in (
+        "review",
+        "return",
+        "ask_operator",
+        "done",
+        "complete_project",
+    ):
         raise ValueError(f"invalid send action: {action!r}")
+
+    summary = _pick_req_str(args.summary, payload, ("summary", "summary_primary"), "--summary")
+    if action == "complete_project":
+        next_step = _pick_opt_str(args.next, payload, ("next", "summary_next"), default="") or ""
+    else:
+        next_step = _pick_req_str(args.next, payload, ("next", "summary_next"), "--next")
+
+    subtask = _pick_opt_str(args.subtask, payload, ("subtask",))
+    current_stage = _pick_opt_str(getattr(args, "current_stage", None), payload, ("current_stage",))
+    explicit_room_id = _pick_opt_str(getattr(args, "room_id", None), payload, ("room_id",))
+    expected_state_ver = _pick_opt_int(
+        getattr(args, "expected_state_version", None),
+        payload,
+        ("expected_state_version",),
+    )
+    done_items = _pick_opt_str_list(
+        getattr(args, "done_items", None),
+        bool(getattr(args, "empty_done", False)),
+        payload,
+        "done_items",
+    )
+    remaining_items = _pick_opt_str_list(
+        getattr(args, "remaining_items", None),
+        bool(getattr(args, "empty_remaining", False)),
+        payload,
+        "remaining_items",
+    )
+    deferred_items = _pick_opt_deferred_list(
+        getattr(args, "deferred_items", None),
+        bool(getattr(args, "empty_deferred", False)),
+        payload,
+    )
+    final_review_opt = _pick_opt_bool_nullable(
+        getattr(args, "final_review", None),
+        payload,
+        "final_review",
+    )
+
     client_name = _pick_opt_str(args.client, payload, ("client",))
     explicit_req_id = _pick_opt_str(args.request_id, payload, ("request_id",))
     claim = _pick_bool(args.claim, payload, "claim", default=True)
     listen = _pick_bool(args.listen, payload, "listen", default=False)
     timeout = _pick_opt_float(args.timeout, payload, "timeout")
 
-    server_url, room_id = parse_room_target(room_target, explicit_server, cfg_dir)
+    server_url, target_kind, target_id = parse_any_target(
+        raw_target, explicit_server, cfg_dir, default_kind=def_kind
+    )
     token = load_auth_token(token_file, cfg_dir)
     client = ReviewClient(base_url=server_url, token=token)
-
     canonical_role = normalize_role(role_raw, "role")
     details = _read_details(args, payload, used_pf)
+
+    seen_op_opt = _pick_opt_int(
+        args.seen_operator_msg,
+        payload,
+        ("seen_operator_msg", "seen_operator_msg_id"),
+    )
+
+    # Branch 1: Explicit project completion between reviews (`action == "complete_project"`).
+    if action == "complete_project":
+        if target_kind != "project":
+            raise ValueError(
+                "action 'complete_project' requires a project target (/p/<project_id>); use 'done' to close a review room"
+            )
+        project_id = target_id
+        if expected_state_ver is None:
+            raise ValueError(
+                "--expected-state-version (expected_state_version) is required for action 'complete_project'"
+            )
+        eff_seen_op = seen_op_opt if seen_op_opt is not None else 0
+        comp_intent: dict[str, Any] = {
+            "op": "complete_project",
+            "server": server_url,
+            "project_id": project_id,
+            "role": canonical_role,
+            "expected_state_version": expected_state_ver,
+            "summary": summary,
+            "next": next_step,
+            "done_items": done_items,
+            "remaining_items": remaining_items,
+            "deferred_items": deferred_items,
+            "session": session_id,
+        }
+        req_id, journal_path = acquire_durable_request_id(
+            intent=comp_intent,
+            explicit_request_id=explicit_req_id,
+            prefix="comp",
+            config_dir=cfg_dir,
+            session_id=session_id,
+            server_url=server_url,
+            room_id=project_id,
+            canonical_role=canonical_role,
+        )
+        try:
+            comp_res = client.complete_project(
+                project_id=project_id,
+                actor=canonical_role,
+                expected_state_version=expected_state_ver,
+                summary_primary=summary,
+                summary_next=next_step,
+                seen_operator_msg_id=eff_seen_op,
+                done_items=done_items,
+                remaining_items=remaining_items,
+                deferred_items=deferred_items,
+                request_id=req_id,
+            )
+        except RemoteAPIError as exc:
+            if 400 <= exc.status < 500:
+                clear_durable_request_id(journal_path)
+            raise
+
+        proj_c = comp_res["project"]
+        out_comp: dict[str, Any] = {
+            "event": "project_completed",
+            "action": "complete_project",
+            "completed_by": comp_res["completed_by"],
+            "approved_by_reviewer": comp_res["approved_by_reviewer"],
+            "replayed": bool(comp_res.get("replayed", False)),
+            "request_id": req_id,
+            "last_operator_msg_id": int(proj_c.get("last_operator_msg_id", 0)),
+        }
+        out_comp.update(_project_view_fields(server_url, proj_c, proj_c.get("latest_room")))
+        print(json.dumps(out_comp, ensure_ascii=False), flush=True)
+        clear_durable_request_id(journal_path)
+        return 0
+
+    # Branch 2: Sending a turn inside a review room (via `/r/<room_id>` or `/p/<project_id>` + `room_id`).
+    project_id_for_turn: str | None = None
+    if target_kind == "project":
+        project_id_for_turn = target_id
+        if not explicit_room_id:
+            raise ValueError(
+                "--room-id (room_id) is required when sending a review turn via /p/<project_id>; "
+                "use action 'complete_project' to close the project between reviews"
+            )
+        room_id = explicit_room_id
+    else:
+        room_id = target_id
 
     expected_seq = _pick_opt_int(args.expected_seq, payload, ("expected_seq", "expected_turn_seq"))
     if expected_seq is None:
@@ -1041,16 +1998,25 @@ def cmd_send(args: argparse.Namespace) -> int:
             "--expected-seq is required (pass `expected_seq` from the turn you read, or bind a per-chat `--session`)"
         )
 
-    seen_op_id = _pick_opt_int(
-        args.seen_operator_msg,
-        payload,
-        ("seen_operator_msg", "seen_operator_msg_id"),
-    )
-    if seen_op_id is None:
-        seen_op_id = load_observed_operator_msg_id(
+    seen_op_id = (
+        seen_op_opt
+        if seen_op_opt is not None
+        else load_observed_operator_msg_id(
             server_url, room_id, canonical_role, cfg_dir, session_id=session_id
         )
+    )
 
+    has_map_fields = any(
+        val is not None
+        for val in (
+            expected_state_ver,
+            done_items,
+            remaining_items,
+            deferred_items,
+            current_stage,
+            final_review_opt,
+        )
+    )
     base_send_intent: dict[str, Any] = {
         "op": "send",
         "server": server_url,
@@ -1062,19 +2028,36 @@ def cmd_send(args: argparse.Namespace) -> int:
         "next": next_step,
         "details": details,
     }
-    legacy_f83_send = dict(base_send_intent)
-    if subtask is not None:
-        legacy_f83_send["subtask"] = subtask
-
-    intent = dict(legacy_f83_send)
-    intent["session"] = session_id
-
+    legacy_f83_send: dict[str, Any] | None = None
     legacy_2f6_send: tuple[str, dict[str, Any]] | None = None
-    if subtask is None:
-        legacy_2f6_send = (
-            f"send|{server_url}|{room_id}|{canonical_role}",
-            dict(base_send_intent),
-        )
+
+    if project_id_for_turn is None and not has_map_fields:
+        legacy_f83_send = dict(base_send_intent)
+        if subtask is not None:
+            legacy_f83_send["subtask"] = subtask
+        intent = dict(legacy_f83_send)
+        intent["session"] = session_id
+        if subtask is None:
+            legacy_2f6_send = (
+                f"send|{server_url}|{room_id}|{canonical_role}",
+                dict(base_send_intent),
+            )
+    else:
+        intent = dict(base_send_intent)
+        if subtask is not None:
+            intent["subtask"] = subtask
+        if project_id_for_turn is not None:
+            intent["project_id"] = project_id_for_turn
+        if has_map_fields:
+            intent["map_edit"] = {
+                "expected_state_version": expected_state_ver,
+                "current_stage": current_stage,
+                "done_items": done_items,
+                "remaining_items": remaining_items,
+                "deferred_items": deferred_items,
+                "final_review": final_review_opt,
+            }
+        intent["session"] = session_id
 
     req_id, journal_path = acquire_durable_request_id(
         intent=intent,
@@ -1090,19 +2073,47 @@ def cmd_send(args: argparse.Namespace) -> int:
     )
 
     try:
-        res = client.send_turn(
-            room_id=room_id,
-            actor=canonical_role,
-            expected_turn_seq=expected_seq,
-            summary_primary=summary,
-            summary_next=next_step,
-            details=details,
-            action=action,
-            client_name=client_name,
-            subtask=subtask,
-            seen_operator_msg_id=seen_op_id,
-            request_id=req_id,
-        )
+        if project_id_for_turn is not None:
+            res = client.send_project_turn(
+                project_id=project_id_for_turn,
+                room_id=room_id,
+                actor=canonical_role,
+                expected_turn_seq=expected_seq,
+                summary_primary=summary,
+                summary_next=next_step,
+                details=details,
+                action=action,
+                client_name=client_name,
+                subtask=subtask,
+                seen_operator_msg_id=seen_op_id,
+                expected_state_version=expected_state_ver,
+                done_items=done_items,
+                remaining_items=remaining_items,
+                deferred_items=deferred_items,
+                current_stage=current_stage,
+                final_review=final_review_opt,
+                request_id=req_id,
+            )
+        else:
+            res = client.send_turn(
+                room_id=room_id,
+                actor=canonical_role,
+                expected_turn_seq=expected_seq,
+                summary_primary=summary,
+                summary_next=next_step,
+                details=details,
+                action=action,
+                client_name=client_name,
+                subtask=subtask,
+                seen_operator_msg_id=seen_op_id,
+                expected_state_version=expected_state_ver,
+                done_items=done_items,
+                remaining_items=remaining_items,
+                deferred_items=deferred_items,
+                current_stage=current_stage,
+                final_review=final_review_opt,
+                request_id=req_id,
+            )
     except RemoteAPIError as exc:
         if 400 <= exc.status < 500:
             clear_durable_request_id(journal_path)
@@ -1110,11 +2121,16 @@ def cmd_send(args: argparse.Namespace) -> int:
 
     room = res["room"]
     turn = res["turn"]
+    proj_after: dict[str, Any] | None = res.get("project") if isinstance(res.get("project"), dict) else None
     replayed = bool(res.get("replayed", False))
     room_url = f"{server_url}/r/{room_id}"
     actionable = actionable_balls_for_role(canonical_role)
 
-    last_op_id = int(room.get("last_operator_msg_id", 0))
+    last_op_id = int(
+        proj_after.get("last_operator_msg_id", room.get("last_operator_msg_id", 0))
+        if proj_after is not None
+        else room.get("last_operator_msg_id", 0)
+    )
     sent_receipt: dict[str, Any] = {
         "event": "turn_sent",
         "room_id": room_id,
@@ -1128,10 +2144,27 @@ def cmd_send(args: argparse.Namespace) -> int:
         "request_id": req_id,
         "last_operator_msg_id": last_op_id,
     }
+    if proj_after is not None:
+        sent_receipt.update(_project_view_fields(server_url, proj_after, room))
+
+    is_intermediate_project_done = bool(
+        proj_after is not None
+        and canonical_role == "reviewer"
+        and turn["action"] == "done"
+        and proj_after.get("status") == "active"
+    )
+    if listen and is_intermediate_project_done:
+        sent_receipt["waiting_next_review"] = True
+
+    op_source = (
+        proj_after.get("operator_messages", [])
+        if (proj_after is not None and isinstance(proj_after.get("operator_messages"), list))
+        else room.get("operator_messages", [])
+    )
     if last_op_id > seen_op_id:
         sent_receipt["unread_operator_messages"] = [
             m
-            for m in room.get("operator_messages", [])
+            for m in op_source
             if int(m.get("id", 0)) > seen_op_id and m.get("kind", "operator") == "operator"
         ]
 
@@ -1152,7 +2185,81 @@ def cmd_send(args: argparse.Namespace) -> int:
     if not listen:
         return 0
 
-    # If this send paused for own operator or closed the room, do not wait for partner.
+    if proj_after is not None:
+        proj_id_str = str(proj_after["project_id"])
+        proj_url_str = f"{server_url}/p/{proj_id_str}"
+        if turn["action"] == "ask_operator" and not replayed:
+            return 0
+        if turn["action"] == "done":
+            if canonical_role != "reviewer":
+                return 0
+            if proj_after.get("status") == "completed":
+                if replayed:
+                    return _print_project_listen_outcome(
+                        server_url,
+                        canonical_role,
+                        {
+                            "event": "project_completed",
+                            "project": proj_after,
+                            "room": proj_after.get("latest_room"),
+                        },
+                        cfg_dir,
+                        session_id,
+                    )
+                return 0
+            # Reviewer finished an intermediate project review (`project.status == "active"`) -> wait for next review!
+            try:
+                outcome_next = client.listen_for_project(
+                    proj_id_str,
+                    role="reviewer",
+                    overall_timeout_sec=timeout,
+                    claim_on_ready=claim,
+                )
+            except OpponentTimeoutError as exc:
+                return _print_opponent_timeout(
+                    proj_url_str,
+                    role_raw,
+                    exc,
+                    claim=claim,
+                    server_url=server_url,
+                    is_project=True,
+                )
+            except ListenTimeoutError as exc:
+                return _print_listen_timeout(
+                    proj_url_str, role_raw, exc, server_url=server_url, is_project=True
+                )
+            return _print_project_listen_outcome(
+                server_url, canonical_role, outcome_next, cfg_dir, session_id
+            )
+
+        watched_for_role = room_id if canonical_role == "developer" else None
+        try:
+            outcome_turn = client.listen_for_project(
+                proj_id_str,
+                role=canonical_role,
+                watched_room_id=watched_for_role,
+                overall_timeout_sec=timeout,
+                claim_on_ready=claim,
+            )
+        except OpponentTimeoutError as exc:
+            return _print_opponent_timeout(
+                proj_url_str,
+                role_raw,
+                exc,
+                claim=claim,
+                server_url=server_url,
+                is_project=True,
+                explicit_watched_room_id=watched_for_role,
+            )
+        except ListenTimeoutError as exc:
+            return _print_listen_timeout(
+                proj_url_str, role_raw, exc, server_url=server_url, is_project=True
+            )
+        return _print_project_listen_outcome(
+            server_url, canonical_role, outcome_turn, cfg_dir, session_id
+        )
+
+    # Standalone room `--listen` handling:
     if turn["action"] in ("ask_operator", "done") and not replayed:
         return 0
 
@@ -1228,7 +2335,14 @@ def cmd_listen(args: argparse.Namespace) -> int:
 
     explicit_server = _pick_opt_str(args.server, payload, ("server",))
     token_file = _pick_opt_str(args.token_file, payload, ("token_file",))
-    room_target = _pick_req_str(args.room, payload, ("room",), "--room")
+    raw_target, def_kind = _pick_target_and_default_kind(
+        args.room,
+        getattr(args, "project", None),
+        payload,
+        "--room",
+    )
+    assert raw_target is not None
+    explicit_room_id = _pick_opt_str(getattr(args, "room_id", None), payload, ("room_id",))
     role_raw = _pick_req_str(args.role, payload, ("role",), "--role")
     claim = _pick_bool(args.claim, payload, "claim", default=True)
     timeout = _pick_opt_float(args.timeout, payload, "timeout")
@@ -1238,11 +2352,45 @@ def cmd_listen(args: argparse.Namespace) -> int:
         ("after_timeout_id",),
     )
 
-    server_url, room_id = parse_room_target(room_target, explicit_server, cfg_dir)
+    server_url, target_kind, target_id = parse_any_target(
+        raw_target, explicit_server, cfg_dir, default_kind=def_kind
+    )
     token = load_auth_token(token_file, cfg_dir)
     client = ReviewClient(base_url=server_url, token=token)
-    room_url = f"{server_url}/r/{room_id}"
     canonical_role = normalize_role(role_raw, "role")
+
+    if target_kind == "project":
+        project_id = target_id
+        project_url = f"{server_url}/p/{project_id}"
+        try:
+            outcome = client.listen_for_project(
+                project_id,
+                role=canonical_role,
+                watched_room_id=explicit_room_id,
+                overall_timeout_sec=timeout,
+                claim_on_ready=claim,
+                ignore_timeout_msg_id=int(after_timeout_id or 0),
+            )
+        except OpponentTimeoutError as exc:
+            return _print_opponent_timeout(
+                project_url,
+                role_raw,
+                exc,
+                claim=claim,
+                server_url=server_url,
+                is_project=True,
+                explicit_watched_room_id=explicit_room_id,
+            )
+        except ListenTimeoutError as exc:
+            return _print_listen_timeout(
+                project_url, role_raw, exc, server_url=server_url, is_project=True
+            )
+        return _print_project_listen_outcome(
+            server_url, canonical_role, outcome, cfg_dir, session_id
+        )
+
+    room_id = target_id
+    room_url = f"{server_url}/r/{room_id}"
 
     try:
         ready_room = client.listen_for_ball(
@@ -1253,18 +2401,23 @@ def cmd_listen(args: argparse.Namespace) -> int:
             ignore_timeout_msg_id=int(after_timeout_id or 0),
         )
     except OpponentTimeoutError as exc:
-        return _print_opponent_timeout(room_url, role_raw, exc, claim=claim)
+        return _print_opponent_timeout(
+            room_url, role_raw, exc, claim=claim, server_url=server_url
+        )
     except ListenTimeoutError as exc:
-        return _print_listen_timeout(room_url, role_raw, exc)
+        return _print_listen_timeout(
+            room_url, role_raw, exc, server_url=server_url
+        )
 
-    print(
-        json.dumps(
-            {"event": "ball_ready", "room_url": room_url, "room": ready_room},
-            ensure_ascii=False,
-            indent=2,
-        ),
-        flush=True,
-    )
+    out_ready: dict[str, Any] = {
+        "event": "ball_ready",
+        "room_url": room_url,
+        "room": ready_room,
+    }
+    if ready_room.get("project_id"):
+        proj_l = client.get_project(str(ready_room["project_id"]))
+        out_ready.update(_project_view_fields(server_url, proj_l, ready_room))
+    print(json.dumps(out_ready, ensure_ascii=False, indent=2), flush=True)
     record_observed_turn_seq(
         server_url,
         room_id,
@@ -1284,22 +2437,45 @@ def cmd_status(args: argparse.Namespace) -> int:
 
     explicit_server = _pick_opt_str(args.server, payload, ("server",))
     token_file = _pick_opt_str(args.token_file, payload, ("token_file",))
-    target = _pick_opt_str(args.room_arg or args.room_opt, payload, ("room",))
+    raw_target, def_kind = _pick_target_and_default_kind(
+        args.room_arg or args.room_opt,
+        getattr(args, "project", None),
+        payload,
+        None,
+    )
     role_raw = _pick_opt_str(args.role, payload, ("role",))
     token = load_auth_token(token_file, cfg_dir)
 
-    if target:
-        server_url, room_id = parse_room_target(target, explicit_server, cfg_dir)
-        client = ReviewClient(base_url=server_url, token=token)
-        room = client.get_room(room_id)
-        print(
-            json.dumps(
-                {"room_url": f"{server_url}/r/{room_id}", "room": room},
-                ensure_ascii=False,
-                indent=2,
-            ),
-            flush=True,
+    if raw_target:
+        server_url, target_kind, target_id = parse_any_target(
+            raw_target, explicit_server, cfg_dir, default_kind=def_kind
         )
+        client = ReviewClient(base_url=server_url, token=token)
+        if target_kind == "project":
+            proj = client.get_project(target_id)
+            out_sp = _project_view_fields(server_url, proj, proj.get("active_room"))
+            print(json.dumps(out_sp, ensure_ascii=False, indent=2), flush=True)
+            if role_raw is not None and session_id and isinstance(proj.get("active_room"), dict):
+                canonical_role = normalize_role(role_raw, "role")
+                ar = proj["active_room"]
+                record_observed_turn_seq(
+                    server_url,
+                    str(ar["room_id"]),
+                    canonical_role,
+                    int(ar["turn_count"]),
+                    cfg_dir,
+                    last_operator_msg_id=int(proj.get("last_operator_msg_id", 0)),
+                    session_id=session_id,
+                )
+            return 0
+
+        room_id = target_id
+        room = client.get_room(room_id)
+        out_sr: dict[str, Any] = {"room_url": f"{server_url}/r/{room_id}", "room": room}
+        if room.get("project_id"):
+            proj_r = client.get_project(str(room["project_id"]))
+            out_sr.update(_project_view_fields(server_url, proj_r, room))
+        print(json.dumps(out_sr, ensure_ascii=False, indent=2), flush=True)
         if role_raw is not None and session_id:
             canonical_role = normalize_role(role_raw, "role")
             record_observed_turn_seq(
@@ -1316,7 +2492,21 @@ def cmd_status(args: argparse.Namespace) -> int:
     server_url = resolve_server_url(explicit_server, cfg_dir)
     client = ReviewClient(base_url=server_url, token=token)
     rooms = client.list_rooms()
-    print(json.dumps({"server": server_url, "rooms": rooms}, ensure_ascii=False, indent=2), flush=True)
+    try:
+        projects = client.list_projects()
+    except RemoteAPIError as exc:
+        if exc.status == 404:
+            projects = []
+        else:
+            raise
+    print(
+        json.dumps(
+            {"server": server_url, "projects": projects, "rooms": rooms},
+            ensure_ascii=False,
+            indent=2,
+        ),
+        flush=True,
+    )
     return 0
 
 
@@ -1326,15 +2516,68 @@ def cmd_message(args: argparse.Namespace) -> int:
 
     explicit_server = _pick_opt_str(args.server, payload, ("server",))
     token_file = _pick_opt_str(args.token_file, payload, ("token_file",))
-    room_target = _pick_req_str(args.room, payload, ("room",), "--room")
+    raw_target, def_kind = _pick_target_and_default_kind(
+        args.room,
+        getattr(args, "project", None),
+        payload,
+        "--room",
+    )
+    assert raw_target is not None
     text = _pick_req_str(args.text, payload, ("text",), "--text")
     author_name = _pick_opt_str(args.author, payload, ("author", "author_name"), default="Оператор") or "Оператор"
     target_role = _pick_opt_str(args.to, payload, ("to", "target_role"))
     explicit_req_id = _pick_opt_str(args.request_id, payload, ("request_id",))
 
-    server_url, room_id = parse_room_target(room_target, explicit_server, cfg_dir)
+    server_url, target_kind, target_id = parse_any_target(
+        raw_target, explicit_server, cfg_dir, default_kind=def_kind
+    )
     token = load_auth_token(token_file, cfg_dir)
     client = ReviewClient(base_url=server_url, token=token)
+
+    if target_kind == "project":
+        project_id = target_id
+        proj_msg_intent: dict[str, Any] = {
+            "op": "project_message",
+            "server": server_url,
+            "project_id": project_id,
+            "author_name": author_name,
+            "text": text,
+        }
+        if target_role:
+            proj_msg_intent["target_role"] = target_role
+        req_id, journal_path = acquire_durable_request_id(
+            intent=proj_msg_intent,
+            explicit_request_id=explicit_req_id,
+            prefix="op",
+            config_dir=cfg_dir,
+            server_url=server_url,
+            room_id=project_id,
+        )
+        try:
+            res_pm = client.send_project_operator_message(
+                project_id=project_id,
+                text=text,
+                author_name=author_name,
+                target_role=target_role,
+                request_id=req_id,
+            )
+        except RemoteAPIError as exc:
+            if 400 <= exc.status < 500:
+                clear_durable_request_id(journal_path)
+            raise
+
+        out_pm: dict[str, Any] = {
+            "event": "operator_message_sent",
+            "message": res_pm["message"],
+            "replayed": bool(res_pm.get("replayed", False)),
+            "request_id": req_id,
+        }
+        out_pm.update(_project_view_fields(server_url, res_pm["project"], res_pm.get("room")))
+        print(json.dumps(out_pm, ensure_ascii=False), flush=True)
+        clear_durable_request_id(journal_path)
+        return 0
+
+    room_id = target_id
 
     base_msg_intent: dict[str, Any] = {
         "op": "message",
@@ -1415,8 +2658,21 @@ def main(argv: list[str] | None = None) -> int:
 
     p_start = sub.add_parser("start", parents=[common])
     p_start.add_argument("--payload-file", default=None, help="JSON file with start arguments")
-    p_start.add_argument("--title", default=None, help="Short task title shown in the room list")
-    p_start.add_argument("--subtask", default=None, help="Initial active subtask shown alongside room title")
+    p_start.add_argument("--project", default=None, help="Existing project URL (/p/<id>) to open the next review")
+    p_start.add_argument("--project-id", default=None, help="Optional custom project slug when creating a new project")
+    p_start.add_argument("--title", default=None, help="Short task or project title")
+    p_start.add_argument("--review-title", default=None, help="Optional review room title inside a project")
+    p_start.add_argument("--goal", default=None, help="Project goal (enables project mode when creating)")
+    p_start.add_argument("--current-stage", default=None, help="Current project stage")
+    p_start.add_argument("--subtask", default=None, help="Initial active subtask")
+    p_start.add_argument("--done-item", dest="done_items", action="append", default=None, help="Completed roadmap item (repeatable)")
+    p_start.add_argument("--empty-done", action="store_true", default=False)
+    p_start.add_argument("--remaining-item", dest="remaining_items", action="append", default=None, help="Remaining roadmap item (repeatable)")
+    p_start.add_argument("--empty-remaining", action="store_true", default=False)
+    p_start.add_argument("--deferred-item", dest="deferred_items", action="append", default=None, help="Deferred item as 'task::reason' (repeatable)")
+    p_start.add_argument("--empty-deferred", action="store_true", default=False)
+    p_start.add_argument("--expected-state-version", type=int, default=None, help="Expected project state_version when opening a new review")
+    p_start.add_argument("--final-review", action="store_true", default=None, help="Mark this review as the final project review")
     p_start.add_argument("--client", default=None, help="Author model/chat name")
     p_start.add_argument("--reviewer", default=None, help="Optional reviewer name if already known")
     p_start.add_argument("--room-id", default=None, help="Optional custom room slug")
@@ -1432,8 +2688,9 @@ def main(argv: list[str] | None = None) -> int:
     p_start.add_argument("--timeout", type=float, default=None)
 
     p_join = sub.add_parser("join", parents=[common])
-    p_join.add_argument("room", nargs="?", default=None, help="Room URL (http://.../r/<id>) or room_id")
-    p_join.add_argument("--room", dest="room_opt", default=None, help="Room URL or room_id")
+    p_join.add_argument("room", nargs="?", default=None, help="Room (/r/<id>) or Project (/p/<id>) URL")
+    p_join.add_argument("--room", dest="room_opt", default=None, help="Room or Project URL")
+    p_join.add_argument("--project", default=None, help="Project URL (/p/<id>) or project_id")
     p_join.add_argument("--payload-file", default=None, help="JSON file with join arguments")
     p_join.add_argument("--client", default=None, help="Your model/chat name")
     p_join.add_argument("--role", choices=ROLE_CHOICES, default=None)
@@ -1444,23 +2701,51 @@ def main(argv: list[str] | None = None) -> int:
 
     p_prog = sub.add_parser("progress", parents=[common])
     p_prog.add_argument("--payload-file", default=None, help="JSON file with progress/subtask arguments")
-    p_prog.add_argument("--room", default=None, help="Room URL or room_id")
+    p_prog.add_argument("--room", default=None, help="Room or Project URL")
+    p_prog.add_argument("--project", default=None, help="Project URL (/p/<id>) or project_id")
+    p_prog.add_argument("--room-id", default=None, help="Specific review room_id when updating turn progress on a project")
     p_prog.add_argument("--role", default=None, choices=ROLE_CHOICES)
     p_prog.add_argument("--expected-seq", type=int, default=None, help="Current turn_count being worked on")
+    p_prog.add_argument("--expected-state-version", type=int, default=None, help="Expected project state_version when updating roadmap")
     p_prog.add_argument("--subtask", default=None, help="Concrete subtask currently being solved")
+    p_prog.add_argument("--current-stage", default=None, help="Current project stage")
+    p_prog.add_argument("--done-item", dest="done_items", action="append", default=None)
+    p_prog.add_argument("--empty-done", action="store_true", default=False)
+    p_prog.add_argument("--remaining-item", dest="remaining_items", action="append", default=None)
+    p_prog.add_argument("--empty-remaining", action="store_true", default=False)
+    p_prog.add_argument("--deferred-item", dest="deferred_items", action="append", default=None)
+    p_prog.add_argument("--empty-deferred", action="store_true", default=False)
+    p_prog.add_argument("--final-review", dest="final_review", action="store_true", default=None)
+    p_prog.add_argument("--not-final-review", dest="final_review", action="store_false", default=None)
     p_prog.add_argument("--no-claim", dest="claim", action="store_false", default=None)
     p_prog.add_argument("--client", default=None, help="Optional client display name")
 
     p_send = sub.add_parser("send", parents=[common])
     p_send.add_argument("--payload-file", default=None, help="JSON file with send arguments")
-    p_send.add_argument("--room", default=None, help="Room URL or room_id")
+    p_send.add_argument("--room", default=None, help="Room or Project URL")
+    p_send.add_argument("--project", default=None, help="Project URL (/p/<id>) or project_id")
+    p_send.add_argument("--room-id", default=None, help="Specific review room_id when sending a turn via /p/<id>")
     p_send.add_argument("--role", default=None, choices=ROLE_CHOICES)
     p_send.add_argument("--expected-seq", type=int, default=None, help="Turn count this reply answers")
+    p_send.add_argument("--expected-state-version", type=int, default=None, help="Expected project state_version")
     p_send.add_argument("--seen-operator-msg", type=int, default=None, help="Highest operator message ID already read")
     p_send.add_argument("--subtask", default=None, help="Updated shared subtask formulation")
+    p_send.add_argument("--current-stage", default=None, help="Updated project stage")
+    p_send.add_argument("--done-item", dest="done_items", action="append", default=None)
+    p_send.add_argument("--empty-done", action="store_true", default=False)
+    p_send.add_argument("--remaining-item", dest="remaining_items", action="append", default=None)
+    p_send.add_argument("--empty-remaining", action="store_true", default=False)
+    p_send.add_argument("--deferred-item", dest="deferred_items", action="append", default=None)
+    p_send.add_argument("--empty-deferred", action="store_true", default=False)
+    p_send.add_argument("--final-review", dest="final_review", action="store_true", default=None)
+    p_send.add_argument("--not-final-review", dest="final_review", action="store_false", default=None)
     p_send.add_argument("--summary", default=None, help="1-line human summary: what was done or reviewed")
     p_send.add_argument("--next", default=None, help="1-line human summary: what remains or next review point")
-    p_send.add_argument("--action", choices=["review", "return", "ask_operator", "done"], default=None)
+    p_send.add_argument(
+        "--action",
+        choices=["review", "return", "ask_operator", "done", "complete_project"],
+        default=None,
+    )
     p_send.add_argument("--client", default=None, help="Optional client display name")
     p_send.add_argument("--details", default=None, help="Technical details for partner model")
     p_send.add_argument("--details-file", default=None, help="Read technical details from file")
@@ -1472,7 +2757,9 @@ def main(argv: list[str] | None = None) -> int:
 
     p_listen = sub.add_parser("listen", parents=[common])
     p_listen.add_argument("--payload-file", default=None, help="JSON file with listen arguments")
-    p_listen.add_argument("--room", default=None, help="Room URL or room_id")
+    p_listen.add_argument("--room", default=None, help="Room or Project URL")
+    p_listen.add_argument("--project", default=None, help="Project URL (/p/<id>) or project_id")
+    p_listen.add_argument("--room-id", default=None, help="Specific review room_id to await on /p/<id>")
     p_listen.add_argument("--role", default=None, choices=ROLE_CHOICES)
     p_listen.add_argument("--no-claim", dest="claim", action="store_false", default=None)
     p_listen.add_argument("--timeout", type=float, default=None)
@@ -1486,12 +2773,14 @@ def main(argv: list[str] | None = None) -> int:
     p_status = sub.add_parser("status", parents=[common])
     p_status.add_argument("room_arg", nargs="?", default=None)
     p_status.add_argument("--room", dest="room_opt", default=None)
+    p_status.add_argument("--project", default=None)
     p_status.add_argument("--role", choices=ROLE_CHOICES, default=None, help="Record observed state when --session is set")
     p_status.add_argument("--payload-file", default=None, help="JSON file with status arguments")
 
     p_msg = sub.add_parser("message", parents=[common])
     p_msg.add_argument("--payload-file", default=None, help="JSON file with operator message arguments")
-    p_msg.add_argument("--room", default=None, help="Room URL or room_id")
+    p_msg.add_argument("--room", default=None, help="Room or Project URL")
+    p_msg.add_argument("--project", default=None, help="Project URL (/p/<id>) or project_id")
     p_msg.add_argument("--text", default=None, help="Shared message text for models")
     p_msg.add_argument("--author", default=None, help="Operator display name")
     p_msg.add_argument("--to", choices=["both", "author", "reviewer"], default=None, help="Optional recipient role")
