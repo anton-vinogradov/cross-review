@@ -839,6 +839,7 @@ def make_handler_class(app: ReviewHTTPApp) -> type[BaseHTTPRequestHandler]:
                         "code": "payload_too_large" if length > MAX_BODY_BYTES else "bad_request",
                         "error": "invalid or oversized Content-Length",
                     },
+                    extra_headers={"X-XReview-Version": app.version},
                 )
             else:
                 body = self.rfile.read(length) if length > 0 else b""

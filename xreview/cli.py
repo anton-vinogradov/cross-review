@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -28,22 +29,28 @@ CLI_AUTOSYNC_RETRY_INTERVAL = 600.0
 
 def _is_git_auto_update_disabled_fast(git_dir: Path) -> bool:
     try:
-        cfg_lines = (git_dir / "config").read_text(encoding="utf-8").splitlines()
+        cfg_text = (git_dir / "config").read_text(encoding="utf-8", errors="replace")
     except OSError:
         return False
     in_section = False
-    for raw_line in cfg_lines:
+    disabled = False
+    for raw_line in cfg_text.splitlines():
         line = raw_line.strip()
         if not line or line.startswith(("#", ";")):
             continue
         if line.startswith("[") and line.endswith("]"):
             in_section = line[1:-1].strip().lower() == "cross-review"
             continue
-        if in_section and "=" in line:
-            key, val = line.split("=", 1)
+        if in_section:
+            cleaned = line.split("#", 1)[0].split(";", 1)[0].strip()
+            if "=" not in cleaned:
+                if cleaned.lower() == "autoupdate":
+                    disabled = False
+                continue
+            key, val = cleaned.split("=", 1)
             if key.strip().lower() == "autoupdate":
-                return val.strip().strip('"').lower() in ("false", "0", "no", "off")
-    return False
+                disabled = val.strip().strip('"').lower() in ("false", "0", "no", "off")
+    return disabled
 
 
 def _read_git_head_sha_fast(repo_root: Path) -> str | None:
@@ -51,7 +58,7 @@ def _read_git_head_sha_fast(repo_root: Path) -> str | None:
     if not git_dir.is_dir():
         return None
     try:
-        head_txt = (git_dir / "HEAD").read_text(encoding="utf-8").strip()
+        head_txt = (git_dir / "HEAD").read_text(encoding="utf-8", errors="replace").strip()
     except OSError:
         return None
     if COMMIT_SHA_RE.match(head_txt):
@@ -59,13 +66,14 @@ def _read_git_head_sha_fast(repo_root: Path) -> str | None:
     if head_txt.startswith("ref: "):
         ref_rel = head_txt[5:].strip()
         try:
-            sha = (git_dir / ref_rel).read_text(encoding="utf-8").strip()
+            sha = (git_dir / ref_rel).read_text(encoding="utf-8", errors="replace").strip()
             if COMMIT_SHA_RE.match(sha):
                 return sha
         except OSError:
             pass
         try:
-            for line in (git_dir / "packed-refs").read_text(encoding="utf-8").splitlines():
+            packed_txt = (git_dir / "packed-refs").read_text(encoding="utf-8", errors="replace")
+            for line in packed_txt.splitlines():
                 if not line or line.startswith(("#", "^")):
                     continue
                 parts = line.split(" ", 1)
@@ -82,68 +90,75 @@ def maybe_sync_skill_to_server_version(
     skill_root: Path | None = None,
 ) -> dict[str, Any] | None:
     """Best-effort fast-forward of a standalone Git skill clone when the live server runs a newer commit."""
-    if os.environ.get("XREVIEW_DISABLE_AUTO_UPDATE", "").strip() == "1":
-        return None
-    srv_ver = (client.last_server_version or "").strip() if client is not None else ""
-    if not COMMIT_SHA_RE.match(srv_ver):
-        return None
-    root = skill_root or SKILL_REPO_ROOT
-    git_dir = root / ".git"
-    local_sha = _read_git_head_sha_fast(root)
-    if local_sha is None or local_sha == srv_ver:
-        return None
-    if _is_git_auto_update_disabled_fast(git_dir):
-        return None
     try:
-        if (git_dir / "cross-review-last-server-sha").read_text(encoding="utf-8").strip() == srv_ver:
+        if os.environ.get("XREVIEW_DISABLE_AUTO_UPDATE", "").strip() == "1":
             return None
-    except OSError:
-        pass
-    retry_stamp = git_dir / "cross-review-cli-autosync"
-    now = time.time()
-    try:
-        stamp_parts = retry_stamp.read_text(encoding="utf-8").strip().split()
-        if (
-            len(stamp_parts) == 2
-            and stamp_parts[0] == srv_ver
-            and 0 <= now - float(stamp_parts[1]) < CLI_AUTOSYNC_RETRY_INTERVAL
-        ):
+        srv_ver = (client.last_server_version or "").strip() if client is not None else ""
+        if not COMMIT_SHA_RE.match(srv_ver):
             return None
-    except (OSError, ValueError):
-        pass
-    updater = root / "scripts" / "update.py"
-    if not updater.is_file():
-        return None
-    cmd = [sys.executable, "-B", str(updater), "--server-version", srv_ver]
-    if server_url:
-        cmd.extend(["--server", server_url])
-    try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-        parsed = json.loads((proc.stdout or "").strip())
-    except (OSError, subprocess.SubprocessError, json.JSONDecodeError, ValueError):
+        root = skill_root or SKILL_REPO_ROOT
+        git_dir = root / ".git"
+        local_sha = _read_git_head_sha_fast(root)
+        if local_sha is None or local_sha == srv_ver:
+            return None
+        if _is_git_auto_update_disabled_fast(git_dir):
+            return None
+        try:
+            last_srv = (git_dir / "cross-review-last-server-sha").read_text(
+                encoding="utf-8",
+                errors="replace",
+            ).strip()
+            if last_srv == srv_ver:
+                return None
+        except OSError:
+            pass
+        retry_stamp = git_dir / "cross-review-cli-autosync"
+        now = time.time()
+        try:
+            stamp_parts = retry_stamp.read_text(encoding="utf-8", errors="replace").strip().split()
+            if (
+                len(stamp_parts) == 2
+                and stamp_parts[0] == srv_ver
+                and 0 <= now - float(stamp_parts[1]) < CLI_AUTOSYNC_RETRY_INTERVAL
+            ):
+                return None
+        except (OSError, ValueError):
+            pass
+        updater = root / "scripts" / "update.py"
+        if not updater.is_file():
+            return None
+        cmd = [sys.executable, "-B", str(updater), "--server-version", srv_ver]
+        if server_url:
+            cmd.extend(["--server", server_url])
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            parsed = json.loads((proc.stdout or "").strip())
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError, ValueError):
+            try:
+                retry_stamp.write_text(f"{srv_ver} {now}\n", encoding="utf-8")
+            except OSError:
+                pass
+            return None
+        if isinstance(parsed, dict) and parsed.get("status") == "updated":
+            return {
+                "old": parsed.get("old", local_sha),
+                "new": parsed.get("new"),
+                "server_version": srv_ver,
+                "action": "reread SKILL.md before continuing",
+            }
         try:
             retry_stamp.write_text(f"{srv_ver} {now}\n", encoding="utf-8")
         except OSError:
             pass
         return None
-    if isinstance(parsed, dict) and parsed.get("status") == "updated":
-        return {
-            "old": parsed.get("old", local_sha),
-            "new": parsed.get("new"),
-            "server_version": srv_ver,
-            "action": "reread SKILL.md before continuing",
-        }
-    try:
-        retry_stamp.write_text(f"{srv_ver} {now}\n", encoding="utf-8")
-    except OSError:
-        pass
-    return None
+    except Exception:
+        return None
 
 
 def _attach_skill_update_if_any(
@@ -151,7 +166,10 @@ def _attach_skill_update_if_any(
     client: ReviewClient | None,
     server_url: str | None = None,
 ) -> dict[str, Any]:
-    updated_info = maybe_sync_skill_to_server_version(client, server_url=server_url)
+    try:
+        updated_info = maybe_sync_skill_to_server_version(client, server_url=server_url)
+    except Exception:
+        updated_info = None
     if updated_info is not None:
         out_payload["skill_updated"] = updated_info
     return out_payload
@@ -979,12 +997,20 @@ def _read_details(args: argparse.Namespace, payload: dict[str, Any], used_payloa
     return ""
 
 
+def _resolve_xreview_hint_bin() -> str:
+    candidate = SKILL_REPO_ROOT / "bin" / "xreview"
+    if candidate.is_file():
+        return shlex.quote(str(candidate.resolve()))
+    return "bin/xreview"
+
+
 def _print_listen_timeout(
     target_url: str,
     role: str,
     exc: ListenTimeoutError,
     server_url: str | None = None,
     is_project: bool = False,
+    client: ReviewClient | None = None,
 ) -> int:
     payload: dict[str, Any] = {
         "event": "listen_timeout",
@@ -1003,6 +1029,7 @@ def _print_listen_timeout(
             payload["room_url"] = f"{server_url}/r/{exc.room['room_id']}"
         payload["ball"] = exc.room.get("ball")
         payload["turn_count"] = exc.room.get("turn_count")
+    _attach_skill_update_if_any(payload, client, server_url)
     print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
     return 2
 
@@ -1015,6 +1042,7 @@ def _print_opponent_timeout(
     server_url: str | None = None,
     is_project: bool = False,
     explicit_watched_room_id: str | None = None,
+    client: ReviewClient | None = None,
 ) -> int:
     canonical_role = normalize_role(role, "role")
     role_flag = "author" if canonical_role == "developer" else "reviewer"
@@ -1041,6 +1069,7 @@ def _print_opponent_timeout(
         if server_url
         else (target_url if not is_project else "")
     )
+    hint_bin = _resolve_xreview_hint_bin()
     payload: dict[str, Any] = {
         "event": "opponent_timeout",
         "timeout_kind": exc.timeout_kind,
@@ -1049,7 +1078,7 @@ def _print_opponent_timeout(
         "timeout_message_id": exc.timeout_message_id,
         "message": exc.message,
         "resume_listen_hint": (
-            f"bin/xreview listen --room {target_url} --role {role_flag}"
+            f"{hint_bin} listen --room {target_url} --role {role_flag}"
             f"{room_id_part}{no_claim_part} --after-timeout-id {exc.timeout_message_id}"
         ),
         "room": _compact_primary_room(exc.room),
@@ -1070,6 +1099,7 @@ def _print_opponent_timeout(
         payload["project"] = proj_c
         payload["active_room"] = proj_c.get("active_room")
         payload["latest_room"] = proj_c.get("latest_room")
+    _attach_skill_update_if_any(payload, client, server_url)
     print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
     return 0
 
@@ -1332,13 +1362,19 @@ def cmd_start(args: argparse.Namespace) -> int:
                 server_url=server_url,
                 is_project=True,
                 explicit_watched_room_id=room["room_id"],
+                client=client,
             )
         except ListenTimeoutError as exc:
             return _print_listen_timeout(
-                project_url, "author", exc, server_url=server_url, is_project=True
+                project_url,
+                "author",
+                exc,
+                server_url=server_url,
+                is_project=True,
+                client=client,
             )
         return _print_project_listen_outcome(
-            server_url, "developer", outcome, cfg_dir, session_id
+            server_url, "developer", outcome, cfg_dir, session_id, client=client
         )
 
     # Branch 2: Create a new project (`--goal` / `"goal"` provided).
@@ -1482,13 +1518,19 @@ def cmd_start(args: argparse.Namespace) -> int:
                 server_url=server_url,
                 is_project=True,
                 explicit_watched_room_id=str(init_r["room_id"]),
+                client=client,
             )
         except ListenTimeoutError as exc:
             return _print_listen_timeout(
-                project_url, "author", exc, server_url=server_url, is_project=True
+                project_url,
+                "author",
+                exc,
+                server_url=server_url,
+                is_project=True,
+                client=client,
             )
         return _print_project_listen_outcome(
-            server_url, "developer", outcome, cfg_dir, session_id
+            server_url, "developer", outcome, cfg_dir, session_id, client=client
         )
 
     # Guard against project-only fields passed without `project` or `goal`.
@@ -1637,13 +1679,23 @@ def cmd_start(args: argparse.Namespace) -> int:
             claim_on_ready=claim,
         )
     except OpponentTimeoutError as exc:
-        return _print_opponent_timeout(room_url, "author", exc, claim=claim)
+        return _print_opponent_timeout(
+            room_url, "author", exc, claim=claim, server_url=server_url, client=client
+        )
     except ListenTimeoutError as exc:
-        return _print_listen_timeout(room_url, "author", exc)
+        return _print_listen_timeout(
+            room_url, "author", exc, server_url=server_url, client=client
+        )
 
+    out_start_ready: dict[str, Any] = {
+        "event": "ball_ready",
+        "room_url": room_url,
+        "room": _compact_primary_room(ready_room),
+    }
+    _attach_skill_update_if_any(out_start_ready, client, server_url)
     print(
         json.dumps(
-            {"event": "ball_ready", "room_url": room_url, "room": _compact_primary_room(ready_room)},
+            out_start_ready,
             ensure_ascii=False,
             indent=2,
         ),
@@ -1743,17 +1795,19 @@ def cmd_join(args: argparse.Namespace) -> int:
                 )
             return 0
 
+        out_jwp: dict[str, Any] = {
+            "event": "joined_waiting_sse",
+            "role": role_out,
+            "project_id": project_id,
+            "project_url": project_url,
+            "phase": proj["phase"],
+            "active_room_id": proj.get("active_room_id"),
+            "ball": active_r["ball"] if isinstance(active_r, dict) else None,
+        }
+        _attach_skill_update_if_any(out_jwp, client, server_url)
         print(
             json.dumps(
-                {
-                    "event": "joined_waiting_sse",
-                    "role": role_out,
-                    "project_id": project_id,
-                    "project_url": project_url,
-                    "phase": proj["phase"],
-                    "active_room_id": proj.get("active_room_id"),
-                    "ball": active_r["ball"] if isinstance(active_r, dict) else None,
-                },
+                out_jwp,
                 ensure_ascii=False,
             ),
             flush=True,
@@ -1780,13 +1834,19 @@ def cmd_join(args: argparse.Namespace) -> int:
                 server_url=server_url,
                 is_project=True,
                 explicit_watched_room_id=watched_rid,
+                client=client,
             )
         except ListenTimeoutError as exc:
             return _print_listen_timeout(
-                project_url, role_raw, exc, server_url=server_url, is_project=True
+                project_url,
+                role_raw,
+                exc,
+                server_url=server_url,
+                is_project=True,
+                client=client,
             )
         return _print_project_listen_outcome(
-            server_url, canonical_role, outcome, cfg_dir, session_id
+            server_url, canonical_role, outcome, cfg_dir, session_id, client=client
         )
 
     room_id = target_id
@@ -1834,15 +1894,17 @@ def cmd_join(args: argparse.Namespace) -> int:
             )
         return 0
 
+    out_jwr: dict[str, Any] = {
+        "event": "joined_waiting_sse",
+        "role": role,
+        "room_id": room_id,
+        "room_url": room_url,
+        "ball": room["ball"],
+    }
+    _attach_skill_update_if_any(out_jwr, client, server_url)
     print(
         json.dumps(
-            {
-                "event": "joined_waiting_sse",
-                "role": role,
-                "room_id": room_id,
-                "room_url": room_url,
-                "ball": room["ball"],
-            },
+            out_jwr,
             ensure_ascii=False,
         ),
         flush=True,
@@ -1855,18 +1917,24 @@ def cmd_join(args: argparse.Namespace) -> int:
             claim_on_ready=claim,
         )
     except OpponentTimeoutError as exc:
-        return _print_opponent_timeout(room_url, role_raw, exc, claim=claim)
+        return _print_opponent_timeout(
+            room_url, role_raw, exc, claim=claim, server_url=server_url, client=client
+        )
     except ListenTimeoutError as exc:
-        return _print_listen_timeout(room_url, role_raw, exc)
+        return _print_listen_timeout(
+            room_url, role_raw, exc, server_url=server_url, client=client
+        )
 
+    out_jr_ready: dict[str, Any] = {
+        "event": "ball_ready",
+        "role": role,
+        "room_url": room_url,
+        "room": _compact_primary_room(ready_room),
+    }
+    _attach_skill_update_if_any(out_jr_ready, client, server_url)
     print(
         json.dumps(
-            {
-                "event": "ball_ready",
-                "role": role,
-                "room_url": room_url,
-                "room": _compact_primary_room(ready_room),
-            },
+            out_jr_ready,
             ensure_ascii=False,
             indent=2,
         ),
@@ -2452,6 +2520,7 @@ def cmd_send(args: argparse.Namespace) -> int:
                         },
                         cfg_dir,
                         session_id,
+                        client=client,
                     )
                 return 0
             # Reviewer finished an intermediate project review (`project.status == "active"`) -> wait for next review!
@@ -2470,13 +2539,19 @@ def cmd_send(args: argparse.Namespace) -> int:
                     claim=claim,
                     server_url=server_url,
                     is_project=True,
+                    client=client,
                 )
             except ListenTimeoutError as exc:
                 return _print_listen_timeout(
-                    proj_url_str, role_raw, exc, server_url=server_url, is_project=True
+                    proj_url_str,
+                    role_raw,
+                    exc,
+                    server_url=server_url,
+                    is_project=True,
+                    client=client,
                 )
             return _print_project_listen_outcome(
-                server_url, canonical_role, outcome_next, cfg_dir, session_id
+                server_url, canonical_role, outcome_next, cfg_dir, session_id, client=client
             )
 
         watched_for_role = room_id if canonical_role == "developer" else None
@@ -2497,13 +2572,19 @@ def cmd_send(args: argparse.Namespace) -> int:
                 server_url=server_url,
                 is_project=True,
                 explicit_watched_room_id=watched_for_role,
+                client=client,
             )
         except ListenTimeoutError as exc:
             return _print_listen_timeout(
-                proj_url_str, role_raw, exc, server_url=server_url, is_project=True
+                proj_url_str,
+                role_raw,
+                exc,
+                server_url=server_url,
+                is_project=True,
+                client=client,
             )
         return _print_project_listen_outcome(
-            server_url, canonical_role, outcome_turn, cfg_dir, session_id
+            server_url, canonical_role, outcome_turn, cfg_dir, session_id, client=client
         )
 
     # Standalone room `--listen` handling:
@@ -2522,15 +2603,19 @@ def cmd_send(args: argparse.Namespace) -> int:
                 last_seen_room=room,
             )
         except ListenTimeoutError as exc:
-            return _print_listen_timeout(room_url, role_raw, exc)
+            return _print_listen_timeout(
+                room_url, role_raw, exc, server_url=server_url, client=client
+            )
         if ok:
+            out_send_rep_ready: dict[str, Any] = {
+                "event": "ball_ready",
+                "room_url": room_url,
+                "room": _compact_primary_room(verified_room),
+            }
+            _attach_skill_update_if_any(out_send_rep_ready, client, server_url)
             print(
                 json.dumps(
-                    {
-                        "event": "ball_ready",
-                        "room_url": room_url,
-                        "room": _compact_primary_room(verified_room),
-                    },
+                    out_send_rep_ready,
                     ensure_ascii=False,
                     indent=2,
                 ),
@@ -2555,13 +2640,23 @@ def cmd_send(args: argparse.Namespace) -> int:
             claim_on_ready=claim,
         )
     except OpponentTimeoutError as exc:
-        return _print_opponent_timeout(room_url, role_raw, exc, claim=claim)
+        return _print_opponent_timeout(
+            room_url, role_raw, exc, claim=claim, server_url=server_url, client=client
+        )
     except ListenTimeoutError as exc:
-        return _print_listen_timeout(room_url, role_raw, exc)
+        return _print_listen_timeout(
+            room_url, role_raw, exc, server_url=server_url, client=client
+        )
 
+    out_send_ready: dict[str, Any] = {
+        "event": "ball_ready",
+        "room_url": room_url,
+        "room": _compact_primary_room(ready_room),
+    }
+    _attach_skill_update_if_any(out_send_ready, client, server_url)
     print(
         json.dumps(
-            {"event": "ball_ready", "room_url": room_url, "room": _compact_primary_room(ready_room)},
+            out_send_ready,
             ensure_ascii=False,
             indent=2,
         ),
@@ -2631,10 +2726,16 @@ def cmd_listen(args: argparse.Namespace) -> int:
                 server_url=server_url,
                 is_project=True,
                 explicit_watched_room_id=explicit_room_id,
+                client=client,
             )
         except ListenTimeoutError as exc:
             return _print_listen_timeout(
-                project_url, role_raw, exc, server_url=server_url, is_project=True
+                project_url,
+                role_raw,
+                exc,
+                server_url=server_url,
+                is_project=True,
+                client=client,
             )
         return _print_project_listen_outcome(
             server_url, canonical_role, outcome, cfg_dir, session_id, client=client
@@ -2653,11 +2754,11 @@ def cmd_listen(args: argparse.Namespace) -> int:
         )
     except OpponentTimeoutError as exc:
         return _print_opponent_timeout(
-            room_url, role_raw, exc, claim=claim, server_url=server_url
+            room_url, role_raw, exc, claim=claim, server_url=server_url, client=client
         )
     except ListenTimeoutError as exc:
         return _print_listen_timeout(
-            room_url, role_raw, exc, server_url=server_url
+            room_url, role_raw, exc, server_url=server_url, client=client
         )
 
     out_ready: dict[str, Any] = {
@@ -2829,6 +2930,7 @@ def cmd_message(args: argparse.Namespace) -> int:
             "request_id": req_id,
         }
         out_pm.update(_project_view_fields(server_url, res_pm["project"], res_pm.get("room")))
+        _attach_skill_update_if_any(out_pm, client, server_url)
         print(json.dumps(out_pm, ensure_ascii=False), flush=True)
         clear_durable_request_id(journal_path)
         return 0
@@ -2879,16 +2981,18 @@ def cmd_message(args: argparse.Namespace) -> int:
             clear_durable_request_id(journal_path)
         raise
 
+    out_rm: dict[str, Any] = {
+        "event": "operator_message_sent",
+        "room_id": room_id,
+        "room_url": f"{server_url}/r/{room_id}",
+        "message": res["message"],
+        "replayed": bool(res.get("replayed", False)),
+        "request_id": req_id,
+    }
+    _attach_skill_update_if_any(out_rm, client, server_url)
     print(
         json.dumps(
-            {
-                "event": "operator_message_sent",
-                "room_id": room_id,
-                "room_url": f"{server_url}/r/{room_id}",
-                "message": res["message"],
-                "replayed": bool(res.get("replayed", False)),
-                "request_id": req_id,
-            },
+            out_rm,
             ensure_ascii=False,
         ),
         flush=True,

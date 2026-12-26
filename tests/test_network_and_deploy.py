@@ -312,6 +312,30 @@ class NetworkAndDeployTest(unittest.TestCase):
             )
             self.assertEqual(res_skip.outcome, "skipped_failed_sha")
 
+    def test_oversized_content_length_413_response_includes_xreview_version_header(self) -> None:
+        expected_sha = "b" * 40
+        with tempfile.TemporaryDirectory() as tmp_str:
+            harness = SwappableServerHarness(Path(tmp_str) / "413.db", version=expected_sha)
+            try:
+                captured_headers: list[Any] = []
+                transport = socketpair_http_transport(
+                    lambda: harness.app,
+                    on_response_headers=captured_headers.append,
+                )
+                status, raw = transport(
+                    "POST",
+                    "/api/rooms",
+                    {"Content-Type": "application/json", "Content-Length": "999999999"},
+                    None,
+                    5.0,
+                )
+                self.assertEqual(status, 413)
+                self.assertEqual(json.loads(raw)["code"], "payload_too_large")
+                self.assertEqual(len(captured_headers), 1)
+                self.assertEqual(captured_headers[0].get("X-XReview-Version"), expected_sha)
+            finally:
+                harness.close()
+
 
 if __name__ == "__main__":
     unittest.main()

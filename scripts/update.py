@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+import http.client
 import json
 import os
 from pathlib import Path
@@ -69,8 +70,8 @@ def resolve_configured_server(explicit_server: str | None = None) -> str | None:
     raw_cfg_dir = os.environ.get("XREVIEW_CONFIG_DIR", "~/.config/xreview")
     cfg_file = Path(raw_cfg_dir).expanduser() / "config.json"
     try:
-        data = json.loads(cfg_file.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        data = json.loads(cfg_file.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError, ValueError):
         return None
     server = data.get("server") if isinstance(data, dict) else None
     return server.strip().rstrip("/") if isinstance(server, str) and server.strip() else None
@@ -90,11 +91,11 @@ def probe_server_version(server_url: str | None) -> str | None:
             if getattr(resp, "status", 200) != 200:
                 return None
             raw = resp.read(16_384)
-    except (URLError, TimeoutError, OSError, ValueError):
+    except (URLError, TimeoutError, OSError, ValueError, http.client.HTTPException):
         return None
     try:
         payload = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
         return None
     version = payload.get("version") if isinstance(payload, dict) else None
     if isinstance(version, str) and COMMIT_SHA_RE.match(version.strip()):
@@ -118,7 +119,9 @@ def check_source() -> None:
         accepted.update(
             {
                 "git@github.com:anton-vinogradov/cross-review.git",
-                "ssh://git@github.com:anton-vinogradov/cross-review.git",
+                "git@github.com:anton-vinogradov/cross-review",
+                "ssh://git@github.com/anton-vinogradov/cross-review.git",
+                "ssh://git@github.com/anton-vinogradov/cross-review",
             }
         )
     if origin not in accepted:
@@ -200,12 +203,13 @@ def update(
         before = git("rev-parse", "HEAD").stdout.strip()
         checked = ROOT / ".git" / "cross-review-last-check"
         last_srv_file = ROOT / ".git" / LAST_SERVER_SHA_NAME
+        cli_retry_file = ROOT / ".git" / "cross-review-cli-autosync"
         try:
-            last_check = float(checked.read_text(encoding="utf-8"))
+            last_check = float(checked.read_text(encoding="utf-8", errors="replace"))
         except (OSError, ValueError):
             last_check = 0.0
         try:
-            last_checked_srv = last_srv_file.read_text(encoding="utf-8").strip()
+            last_checked_srv = last_srv_file.read_text(encoding="utf-8", errors="replace").strip()
         except OSError:
             last_checked_srv = ""
         now = time.time()
@@ -233,11 +237,14 @@ def update(
             return
 
         git("fetch", "--quiet", "--no-tags", UPSTREAM, BRANCH)
-        checked.write_text(str(now), encoding="utf-8")
-        if server_version is not None:
-            last_srv_file.write_text(server_version, encoding="utf-8")
         target = git("rev-parse", "FETCH_HEAD").stdout.strip()
         if target == before:
+            if server_version is None or server_version == before or (
+                git("merge-base", "--is-ancestor", server_version, before, check=False).returncode == 0
+            ):
+                checked.write_text(str(now), encoding="utf-8")
+                if server_version is not None:
+                    last_srv_file.write_text(server_version, encoding="utf-8")
             details: dict[str, str] = {"version": before}
             if server_version:
                 details["server_version"] = server_version
@@ -264,6 +271,16 @@ def update(
             "--no-edit",
             target,
         )
+        checked.write_text(str(now), encoding="utf-8")
+        if server_version is not None and (
+            server_version == target
+            or git("merge-base", "--is-ancestor", server_version, target, check=False).returncode == 0
+        ):
+            last_srv_file.write_text(server_version, encoding="utf-8")
+        try:
+            cli_retry_file.unlink()
+        except OSError:
+            pass
         out_details: dict[str, str] = {"old": before, "new": target}
         if server_version:
             out_details["server_version"] = server_version

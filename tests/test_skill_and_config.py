@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import importlib.util
 import io
 import json
@@ -11,6 +12,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -381,8 +384,328 @@ class SkillAndConfigTest(unittest.TestCase):
         self.assertIn("Гарантия качества и ответственность ревьюера", ru_text)
         self.assertIn("Предварительное согласование этапов ревью", ru_text)
         self.assertIn("Запрет закрывать проект до достижения цели", ru_text)
+        self.assertIn("done_items", ru_text)
+        self.assertIn("done_items", en_text)
         self.assertIn("resume_listen_hint", ru_text)
         self.assertIn("skill_updated", ru_text)
+
+    def test_cli_start_preserves_receipt_and_honors_opt_out_when_git_config_contains_latin1_bytes(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            upstream, clone = _setup_skill_clone_and_upstream(tmp)
+            sha_v1 = run_git(clone, "rev-parse", "HEAD")
+            _run_updater(clone, "--disable")
+
+            # Prepend a Latin-1 comment (`# Café`) into `.git/config`, which Git accepts as valid syntax.
+            git_cfg_path = clone / ".git" / "config"
+            git_cfg_path.write_bytes(b"# Caf\xe9\n" + git_cfg_path.read_bytes())
+
+            update_src = (clone / "scripts" / "update.py").read_text(encoding="utf-8")
+            sha_v2 = commit_files(
+                upstream,
+                {"SKILL.md": "# Cross-Review v2\n", "scripts/update.py": update_src},
+                "v2",
+            )
+
+            cfg_dir = tmp / "cli-latin1-cfg"
+            cfg_dir.mkdir()
+            harness = SwappableServerHarness(tmp / "latin1.db", version=sha_v2)
+            try:
+                def _make_harness_client(base_url: str = "http://127.0.0.1:8765", token: str | None = None):
+                    c = harness.client(token=token)
+                    c.base_url = base_url.rstrip("/")
+                    return c
+
+                out = io.StringIO()
+                with (
+                    patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir)}, clear=False),
+                    patch.object(cli, "SKILL_REPO_ROOT", clone),
+                    patch.object(cli, "ReviewClient", side_effect=_make_harness_client),
+                    patch("sys.stdout", out),
+                ):
+                    rc = cli.main(["start", "--title", "Latin1 Config Room", "--server", "http://127.0.0.1:8765"])
+                self.assertEqual(rc, 0)
+                receipt = json.loads(out.getvalue())
+                self.assertEqual(receipt["event"], "room_created")
+                self.assertNotIn("skill_updated", receipt)
+                self.assertEqual(run_git(clone, "rev-parse", "HEAD"), sha_v1)
+            finally:
+                harness.close()
+
+    def test_failed_fast_forward_due_to_index_lock_retries_and_succeeds_without_force_after_lock_clears(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            upstream, clone = _setup_skill_clone_and_upstream(tmp)
+            sha_v1 = run_git(clone, "rev-parse", "HEAD")
+
+            update_src = (clone / "scripts" / "update.py").read_text(encoding="utf-8")
+            sha_v2 = commit_files(
+                upstream,
+                {"SKILL.md": "# Cross-Review v2\n", "scripts/update.py": update_src},
+                "v2",
+            )
+
+            index_lock = clone / ".git" / "index.lock"
+            index_lock.write_text("locked", encoding="utf-8")
+
+            # Direct update.py run while index.lock is held skips without marking sha_v2 synced.
+            failed_direct = _run_updater(clone, "--server-version", sha_v2)
+            self.assertEqual(failed_direct["status"], "skipped")
+            self.assertEqual(run_git(clone, "rev-parse", "HEAD"), sha_v1)
+
+            # CLI run while index.lock is held records only a short retry stamp, not permanent last-server-sha.
+            cfg_dir = tmp / "cli-lock-cfg"
+            cfg_dir.mkdir()
+            harness = SwappableServerHarness(tmp / "lock.db", version=sha_v2)
+            try:
+                def _make_harness_client(base_url: str = "http://127.0.0.1:8765", token: str | None = None):
+                    c = harness.client(token=token)
+                    c.base_url = base_url.rstrip("/")
+                    return c
+
+                out_locked = io.StringIO()
+                with (
+                    patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir)}, clear=False),
+                    patch.object(cli, "SKILL_REPO_ROOT", clone),
+                    patch.object(cli, "ReviewClient", side_effect=_make_harness_client),
+                    patch("sys.stdout", out_locked),
+                ):
+                    self.assertEqual(cli.main(["status", "--server", "http://127.0.0.1:8765"]), 0)
+                self.assertNotIn("skill_updated", json.loads(out_locked.getvalue()))
+                self.assertFalse((clone / ".git" / "cross-review-last-server-sha").exists())
+
+                # Remove `.git/index.lock` -> direct update.py WITHOUT --force immediately fast-forwards to sha_v2!
+                index_lock.unlink()
+                recovered_direct = _run_updater(clone, "--server-version", sha_v2)
+                self.assertEqual(recovered_direct["status"], "updated")
+                self.assertEqual(recovered_direct["new"], sha_v2)
+                self.assertEqual(run_git(clone, "rev-parse", "HEAD"), sha_v2)
+
+                # Also verify CLI recovery from a temporary failure after retry window elapses for sha_v3:
+                sha_v3 = commit_files(
+                    upstream,
+                    {"SKILL.md": "# Cross-Review v3\n", "scripts/update.py": update_src},
+                    "v3",
+                )
+                harness.restart(version=sha_v3)
+                index_lock.write_text("locked-again", encoding="utf-8")
+                out_locked_v3 = io.StringIO()
+                with (
+                    patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir)}, clear=False),
+                    patch.object(cli, "SKILL_REPO_ROOT", clone),
+                    patch.object(cli, "ReviewClient", side_effect=_make_harness_client),
+                    patch("sys.stdout", out_locked_v3),
+                ):
+                    self.assertEqual(cli.main(["status", "--server", "http://127.0.0.1:8765"]), 0)
+                self.assertNotIn("skill_updated", json.loads(out_locked_v3.getvalue()))
+
+                index_lock.unlink()
+                # Advance retry stamp back in time past CLI_AUTOSYNC_RETRY_INTERVAL:
+                (clone / ".git" / "cross-review-cli-autosync").write_text(
+                    f"{sha_v3} {time.time() - 700.0}\n",
+                    encoding="utf-8",
+                )
+                out_recovered_v3 = io.StringIO()
+                with (
+                    patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir)}, clear=False),
+                    patch.object(cli, "SKILL_REPO_ROOT", clone),
+                    patch.object(cli, "ReviewClient", side_effect=_make_harness_client),
+                    patch("sys.stdout", out_recovered_v3),
+                ):
+                    self.assertEqual(cli.main(["status", "--server", "http://127.0.0.1:8765"]), 0)
+                payload_v3 = json.loads(out_recovered_v3.getvalue())
+                self.assertEqual(payload_v3["skill_updated"]["new"], sha_v3)
+                self.assertEqual(run_git(clone, "rev-parse", "HEAD"), sha_v3)
+            finally:
+                harness.close()
+
+    def test_join_listen_attaches_skill_updated_on_waiting_and_on_wakeup_when_server_updates_mid_wait(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            upstream, clone = _setup_skill_clone_and_upstream(tmp)
+            update_src = (clone / "scripts" / "update.py").read_text(encoding="utf-8")
+            sha_v2 = commit_files(
+                upstream,
+                {"SKILL.md": "# Cross-Review v2\n", "scripts/update.py": update_src},
+                "v2",
+            )
+            sha_v3 = commit_files(
+                upstream,
+                {"SKILL.md": "# Cross-Review v3\n", "scripts/update.py": update_src},
+                "v3",
+            )
+            # Reset upstream back to sha_v2 first so first auto-update lands on sha_v2.
+            run_git(upstream, "reset", "--hard", sha_v2)
+
+            cfg_dir = tmp / "cli-join-cfg"
+            cfg_dir.mkdir()
+            harness = SwappableServerHarness(tmp / "join_upd.db", version=sha_v2)
+            try:
+                api_client = harness.client()
+                proj = api_client.create_project(
+                    title="Join Listen Update",
+                    goal="Auto-update on join --listen and wakeup",
+                    remaining_items=["Stage 1"],
+                )
+                proj_url = f"http://127.0.0.1:8765/p/{proj['project_id']}"
+
+                def _make_harness_client(base_url: str = "http://127.0.0.1:8765", token: str | None = None):
+                    c = harness.client(token=token)
+                    c.base_url = base_url.rstrip("/")
+                    return c
+
+                def _trigger_mid_wait_upgrade_and_review() -> None:
+                    # Wait until reviewer connects to SSE, then deploy sha_v3 on upstream & server and open Review #1.
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline:
+                        p_now = api_client.get_project(proj["project_id"])
+                        if p_now.get("cli_reviewer_connected"):
+                            break
+                        time.sleep(0.02)
+                    commit_files(
+                        upstream,
+                        {"SKILL.md": "# Cross-Review v3\n", "scripts/update.py": update_src},
+                        "v3-live",
+                    )
+                    sha_v3_live = run_git(upstream, "rev-parse", "HEAD")
+                    harness.app.version = sha_v3_live
+                    p_cur = api_client.get_project(proj["project_id"])
+                    api_client.start_project_review(
+                        project_id=proj["project_id"],
+                        expected_state_version=int(p_cur["state_version"]),
+                        done_items=[],
+                        remaining_items=["Stage 1"],
+                        summary_primary="Opened Session 1 after server upgrade",
+                        summary_next="Review Session 1",
+                    )
+
+                helper = threading.Thread(target=_trigger_mid_wait_upgrade_and_review, daemon=True)
+                helper.start()
+
+                out = io.StringIO()
+                with (
+                    patch.dict(os.environ, {"XREVIEW_CONFIG_DIR": str(cfg_dir)}, clear=False),
+                    patch.object(cli, "SKILL_REPO_ROOT", clone),
+                    patch.object(cli, "ReviewClient", side_effect=_make_harness_client),
+                    patch("sys.stdout", out),
+                ):
+                    rc = cli.main(
+                        [
+                            "join",
+                            proj_url,
+                            "--client",
+                            "Codex",
+                            "--role",
+                            "reviewer",
+                            "--no-claim",
+                            "--listen",
+                            "--timeout",
+                            "4",
+                        ]
+                    )
+                helper.join(timeout=3.0)
+                self.assertEqual(rc, 0)
+
+                decoder = json.JSONDecoder()
+                raw = out.getvalue().strip()
+                docs: list[dict] = []
+                idx = 0
+                while idx < len(raw):
+                    while idx < len(raw) and raw[idx].isspace():
+                        idx += 1
+                    if idx >= len(raw):
+                        break
+                    obj, idx = decoder.raw_decode(raw, idx)
+                    docs.append(obj)
+
+                self.assertEqual(len(docs), 2)
+                self.assertEqual(docs[0]["event"], "joined_waiting_sse")
+                self.assertEqual(docs[0]["skill_updated"]["new"], sha_v2)
+                self.assertEqual(docs[1]["event"], "ball_ready")
+                self.assertIn("skill_updated", docs[1])
+                self.assertEqual(docs[1]["skill_updated"]["old"], sha_v2)
+                self.assertEqual(docs[1]["skill_updated"]["new"], harness.app.version)
+                self.assertEqual(run_git(clone, "rev-parse", "HEAD"), harness.app.version)
+            finally:
+                harness.close()
+
+    def test_update_script_accepts_standard_ssh_scheme_and_scp_origin_urls(self) -> None:
+        spec = importlib.util.spec_from_file_location(
+            "repo_update_mod",
+            REPO_ROOT / "scripts" / "update.py",
+        )
+        assert spec is not None and spec.loader is not None
+        update_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(update_mod)
+
+        def _fake_git_factory(origin_url: str, branch_name: str = "main"):
+            def _fake_git(*args: str, check: bool = True):
+                if args[:3] == ("remote", "get-url", "origin"):
+                    return subprocess.CompletedProcess(args, 0, stdout=origin_url + "\n", stderr="")
+                if args[:3] == ("symbolic-ref", "--quiet", "--short"):
+                    return subprocess.CompletedProcess(args, 0, stdout=branch_name + "\n", stderr="")
+                raise AssertionError(f"unexpected git args: {args}")
+
+            return _fake_git
+
+        for valid_origin in (
+            "https://github.com/anton-vinogradov/cross-review.git",
+            "https://github.com/anton-vinogradov/cross-review",
+            "git@github.com:anton-vinogradov/cross-review.git",
+            "git@github.com:anton-vinogradov/cross-review",
+            "ssh://git@github.com/anton-vinogradov/cross-review.git",
+            "ssh://git@github.com/anton-vinogradov/cross-review",
+        ):
+            with patch.object(update_mod, "git", side_effect=_fake_git_factory(valid_origin)):
+                update_mod.check_source()
+
+        for invalid_origin in (
+            "ssh://git@github.com:anton-vinogradov/cross-review.git",
+            "ssh://git@github.com/other-owner/cross-review.git",
+        ):
+            with patch.object(update_mod, "git", side_effect=_fake_git_factory(invalid_origin)):
+                with self.assertRaises(ValueError):
+                    update_mod.check_source()
+
+    def test_update_script_continues_git_check_when_health_response_raises_incomplete_read(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            upstream, clone = _setup_skill_clone_and_upstream(tmp)
+            update_src = (clone / "scripts" / "update.py").read_text(encoding="utf-8")
+            sha_v2 = commit_files(
+                upstream,
+                {"SKILL.md": "# Cross-Review v2\n", "scripts/update.py": update_src},
+                "v2",
+            )
+
+            spec = importlib.util.spec_from_file_location(
+                "cloned_update_incomp",
+                clone / "scripts" / "update.py",
+            )
+            assert spec is not None and spec.loader is not None
+            update_mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(update_mod)
+
+            def _truncated_urlopen(req: object, timeout: float = 3.0):
+                raise http.client.IncompleteRead(b'{"status":"ok', 30)
+
+            buf = io.StringIO()
+            with (
+                patch.object(update_mod, "urlopen", side_effect=_truncated_urlopen),
+                patch("sys.stdout", buf),
+            ):
+                update_mod.main(["--server", "http://192.0.2.50:8765"])
+            res = json.loads(buf.getvalue().strip())
+            self.assertEqual(res["status"], "updated")
+            self.assertEqual(res["new"], sha_v2)
 
 
 if __name__ == "__main__":
