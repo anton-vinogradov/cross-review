@@ -3781,6 +3781,1060 @@ vm.runInContext(uiCode, sandbox);
             finally:
                 harness.close()
 
+    def test_operator_created_room_waits_for_both_participants_before_starting_four_hour_silence_timeout(
+        self,
+    ) -> None:
+        """Start-page Review #1 #1: turn-0 operator room starts 4h clock only after BOTH participants join (either order, 48h gap)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            now = [500_000.0]
+            harness = SwappableServerHarness(
+                tmp_path / "op_room_tmo.sqlite3",
+                clock=lambda: now[0],
+                opponent_timeout_sec=14400.0,
+            )
+            c = harness.client()
+            try:
+                # Order A: Reviewer joins first, 48h pass with no Author -> zero timeout; Author joins -> fires at +4h.
+                r_a = harness.store.create_room(
+                    {"created_by": "operator", "title": "Operator Room A", "room_id": "op-a"}
+                )
+                self.assertEqual(r_a["developer_client"], "")
+                self.assertEqual(r_a["reviewer_client"], "")
+                self.assertEqual(r_a["work_state"], "handed_off")
+
+                now[0] += 10.0
+                c.join_room("op-a", client_name="Codex", role="reviewer", claim=False)
+                now[0] += 48 * 3600.0
+                self.assertEqual(harness.store.check_expired_opponent_timeouts(), [])
+                self.assertFalse(c.get_room("op-a")["opponent_timed_out"])
+
+                c.join_room("op-a", client_name="Antigravity", role="author", claim=False)
+                now[0] += 14_399.0
+                self.assertEqual(harness.store.check_expired_opponent_timeouts(), [])
+                now[0] += 1.0
+                fired_a = harness.store.check_expired_opponent_timeouts()
+                self.assertEqual([r["room_id"] for r in fired_a], ["op-a"])
+                self.assertEqual(fired_a[0]["timeout_kind"], "opponent_timeout")
+
+                # Order B: Author joins first, 48h pass with no Reviewer -> zero timeout; Reviewer joins -> fires at +4h.
+                r_b = harness.store.create_room(
+                    {"created_by": "operator", "title": "Operator Room B", "room_id": "op-b"}
+                )
+                now[0] += 10.0
+                c.join_room("op-b", client_name="Antigravity", role="author", claim=True)
+                self.assertEqual(c.get_room("op-b")["work_state"], "in_progress")
+                now[0] += 48 * 3600.0
+                self.assertEqual(harness.store.check_expired_opponent_timeouts(), [])
+
+                c.join_room("op-b", client_name="Codex", role="reviewer", claim=False)
+                now[0] += 14_399.0
+                self.assertEqual(harness.store.check_expired_opponent_timeouts(), [])
+                now[0] += 1.0
+                fired_b = harness.store.check_expired_opponent_timeouts()
+                self.assertEqual([r["room_id"] for r in fired_b], ["op-b"])
+
+                # Legacy non-operator create_room without developer_client keeps "Author" and in_progress.
+                r_leg = harness.store.create_room({"title": "Legacy Room", "room_id": "leg-r"})
+                self.assertEqual(r_leg["developer_client"], "Author")
+                self.assertEqual(r_leg["work_state"], "in_progress")
+            finally:
+                harness.close()
+
+    def test_operator_created_empty_plan_project_requires_remaining_items_initialization_before_final_review_or_completion(
+        self,
+    ) -> None:
+        """Start-page Review #1 #2: empty operator project allows join/stage edit, requires remaining_items on first plan init."""
+        from xreview.store import ValidationError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            harness = SwappableServerHarness(Path(tmp) / "empty_map.sqlite3")
+            c = harness.client()
+            try:
+                # Non-operator create_project still rejects empty remaining_items.
+                with self.assertRaises(ValidationError):
+                    harness.store.create_project(
+                        {"title": "CLI No Plan", "goal": "Must fail", "remaining_items": []}
+                    )
+
+                proj = harness.store.create_project(
+                    {
+                        "created_by": "operator",
+                        "project_id": "p-empty",
+                        "title": "Web Empty Plan Project",
+                        "goal": "Author composes plan after joining",
+                    }
+                )
+                self.assertEqual(proj["developer_client"], "")
+                self.assertEqual(proj["done_items"], [])
+                self.assertEqual(proj["remaining_items"], [])
+                self.assertEqual(proj["state_version"], 1)
+
+                # Join as author and update current_stage without map lists -> allowed.
+                joined = c.join_project("p-empty", client_name="Antigravity", role="author")
+                self.assertEqual(joined["project"]["developer_client"], "Antigravity")
+                self.assertEqual(joined["project"]["state_version"], 1)
+
+                stg = c.update_project_progress(
+                    "p-empty",
+                    actor="author",
+                    expected_state_version=1,
+                    current_stage="Изучаю кодовую базу и составляю план",
+                )
+                self.assertEqual(stg["project"]["state_version"], 2)
+
+                # Bypassing plan initialization with done_items-only on progress, final_review, or complete_project -> rejected!
+                with self.assertRaises(RemoteAPIError) as e_prog:
+                    c.update_project_progress(
+                        "p-empty",
+                        actor="author",
+                        expected_state_version=2,
+                        done_items=["Сразу готово без плана"],
+                        remaining_items=[],
+                    )
+                self.assertEqual(e_prog.exception.status, 400)
+
+                with self.assertRaises(RemoteAPIError) as e_rev:
+                    c.start_project_review(
+                        "p-empty",
+                        expected_state_version=2,
+                        done_items=["Сразу готово без плана"],
+                        remaining_items=[],
+                        final_review=True,
+                        summary_primary="Skip plan",
+                        summary_next="Close",
+                    )
+                self.assertEqual(e_rev.exception.status, 400)
+
+                with self.assertRaises(RemoteAPIError) as e_comp:
+                    c.complete_project(
+                        "p-empty",
+                        actor="author",
+                        expected_state_version=2,
+                        summary_primary="Close without plan",
+                        done_items=["Сразу готово без плана"],
+                        remaining_items=[],
+                    )
+                self.assertEqual(e_comp.exception.status, 400)
+
+                # Initialize plan with non-empty remaining_items -> succeeds!
+                init_ok = c.update_project_progress(
+                    "p-empty",
+                    actor="author",
+                    expected_state_version=2,
+                    current_stage="Этап 1",
+                    remaining_items=["Этап 1"],
+                )
+                self.assertEqual(init_ok["project"]["state_version"], 3)
+                self.assertEqual(init_ok["project"]["remaining_items"], ["Этап 1"])
+
+                # Once initialized, wiping all lists to empty is rejected, while final review with done_items & empty remaining works!
+                with self.assertRaises(RemoteAPIError) as e_wipe:
+                    c.update_project_progress(
+                        "p-empty",
+                        actor="author",
+                        expected_state_version=3,
+                        done_items=[],
+                        remaining_items=[],
+                    )
+                self.assertEqual(e_wipe.exception.status, 400)
+
+                fin = c.start_project_review(
+                    "p-empty",
+                    room_id="p-empty-r1",
+                    expected_state_version=3,
+                    done_items=["Этап 1"],
+                    remaining_items=[],
+                    final_review=True,
+                    summary_primary="Этап 1 выполнен",
+                    summary_next="Финальная проверка",
+                )
+                self.assertTrue(fin["room"]["is_final_review"])
+                done_turn = c.send_turn(
+                    "p-empty-r1",
+                    "reviewer",
+                    1,
+                    "Проверено",
+                    "Готово",
+                    action="done",
+                )
+                self.assertEqual(done_turn["project"]["status"], "completed")
+                self.assertTrue(done_turn["project"]["approved_by_reviewer"])
+            finally:
+                harness.close()
+
+    def test_atomic_initial_operator_message_records_global_id_in_creation_snapshot_and_delivers_once_without_duplication(
+        self,
+    ) -> None:
+        """Start-page Review #1 #3: initial_message gets global ID >= 2 before creation event, blocks unread close, no R2 duplicate."""
+        with tempfile.TemporaryDirectory() as tmp:
+            harness = SwappableServerHarness(Path(tmp) / "init_msg.sqlite3")
+            c = harness.client()
+            try:
+                # Seed an earlier room message so the next global message_id is 2 (not 1).
+                c.create_room(title="Seed Room", room_id="seed-r", developer_client="Antigravity")
+                m1 = c.send_operator_message("seed-r", text="First global message")
+                self.assertEqual(m1["message"]["id"], 1)
+                seq_before = harness.store.current_event_seq()
+
+                proj = harness.store.create_project(
+                    {
+                        "created_by": "operator",
+                        "project_id": "p-msg2",
+                        "title": "Project With Global Msg #2",
+                        "goal": "Verify atomic initial message",
+                        "remaining_items": ["Step 1", "Step 2"],
+                        "initial_message": "Обязательно проверьте миграцию SQLite",
+                        "request_id": "req-p-msg2",
+                    }
+                )
+                self.assertEqual(proj["last_operator_msg_id"], 2)
+                self.assertEqual(proj["latest_operator_message"]["id"], 2)
+                self.assertIsNone(proj["operator_messages"][0]["room_id"])
+                self.assertEqual(proj["operator_messages"][0]["after_review_number"], 0)
+                self.assertEqual(proj["operator_messages"][0]["after_turn_seq"], 0)
+
+                # Creation event snapshot in room_events must ALREADY carry last_operator_msg_id == 2!
+                evs = harness.store.events_since(seq_before, project_id="p-msg2")
+                self.assertEqual(len(evs), 1)
+                self.assertEqual(evs[0]["event_type"], "project_created")
+                self.assertEqual(evs[0]["project"]["last_operator_msg_id"], 2)
+                self.assertEqual(evs[0]["project"]["latest_operator_message"]["id"], 2)
+
+                # Idempotent replay returns exact same message #2 without duplicate; altered text raises 409.
+                proj_rep = harness.store.create_project(
+                    {
+                        "created_by": "operator",
+                        "project_id": "p-msg2",
+                        "title": "Project With Global Msg #2",
+                        "goal": "Verify atomic initial message",
+                        "remaining_items": ["Step 1", "Step 2"],
+                        "initial_message": "Обязательно проверьте миграцию SQLite",
+                        "request_id": "req-p-msg2",
+                    }
+                )
+                self.assertEqual(len(proj_rep["operator_messages"]), 1)
+                self.assertEqual(proj_rep["last_operator_msg_id"], 2)
+
+                from xreview.store import ConflictError
+
+                with self.assertRaises(ConflictError) as cm_mis:
+                    harness.store.create_project(
+                        {
+                            "created_by": "operator",
+                            "project_id": "p-msg2",
+                            "title": "Project With Global Msg #2",
+                            "goal": "Verify atomic initial message",
+                            "remaining_items": ["Step 1", "Step 2"],
+                            "initial_message": "Другой текст",
+                            "request_id": "req-p-msg2",
+                        }
+                    )
+                self.assertEqual(cm_mis.exception.code, "idempotency_key_mismatch")
+
+                # Join delivers message #2; Review #1 includes #2 and blocks close at seen_operator_msg_id=1.
+                j_rev = c.join_project("p-msg2", client_name="Codex", role="reviewer", claim=False)
+                self.assertEqual([m["id"] for m in j_rev["project"]["operator_messages"]], [2])
+
+                r1 = c.start_project_review(
+                    "p-msg2",
+                    room_id="p-msg2-r1",
+                    expected_state_version=1,
+                    done_items=["Step 1"],
+                    remaining_items=["Step 2"],
+                    summary_primary="Step 1 ready",
+                    summary_next="Step 2",
+                    client_name="Antigravity",
+                )
+                self.assertEqual([m["id"] for m in r1["room"]["operator_messages"]], [2])
+
+                with self.assertRaises(RemoteAPIError) as e_unread:
+                    c.send_turn(
+                        "p-msg2-r1",
+                        "reviewer",
+                        1,
+                        "Try close with stale seen=1",
+                        "Next",
+                        action="done",
+                        seen_operator_msg_id=1,
+                    )
+                self.assertEqual(e_unread.exception.status, 409)
+                self.assertEqual(e_unread.exception.code, "unread_operator_message")
+
+                c.send_turn(
+                    "p-msg2-r1",
+                    "reviewer",
+                    1,
+                    "Read msg #2 and approved",
+                    "Proceed to Step 2",
+                    action="done",
+                    seen_operator_msg_id=2,
+                )
+
+                # Review #2 does NOT duplicate initial message #2 in room.operator_messages.
+                r2 = c.start_project_review(
+                    "p-msg2",
+                    room_id="p-msg2-r2",
+                    expected_state_version=3,
+                    done_items=["Step 1", "Step 2"],
+                    remaining_items=[],
+                    final_review=True,
+                    summary_primary="Step 2 ready",
+                    summary_next="Final check",
+                )
+                self.assertEqual(r2["room"]["operator_messages"], [])
+                self.assertEqual([m["id"] for m in r2["project"]["operator_messages"]], [2])
+
+                # Standalone operator room also records global ID #3 before creation event.
+                seq_r_before = harness.store.current_event_seq()
+                op_room = harness.store.create_room(
+                    {
+                        "created_by": "operator",
+                        "room_id": "r-msg3",
+                        "title": "Standalone With Msg #3",
+                        "initial_message": "Вводная для разовой сессии",
+                        "request_id": "req-r-msg3",
+                    }
+                )
+                self.assertEqual(op_room["last_operator_msg_id"], 3)
+                r_evs = harness.store.events_since(seq_r_before, room_id="r-msg3")
+                self.assertEqual(r_evs[0]["room"]["last_operator_msg_id"], 3)
+            finally:
+                harness.close()
+
+    def test_browser_cookie_and_origin_enforcement_allows_operator_shell_creation_and_blocks_csrf_or_model_turns(
+        self,
+    ) -> None:
+        """Start-page Review #1 #5: Origin is verified on room/project creation, and xreview_auth cookie only creates operator shells."""
+        from http.cookies import SimpleCookie
+        from xreview.server import HttpResponse
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Even in tokenless LAN mode, cross-origin browser POST to /api/projects or /api/rooms is blocked (401).
+            lan_harness = SwappableServerHarness(Path(tmp) / "lan.sqlite3")
+            try:
+                for path, body_obj in (
+                    ("/api/projects", {"created_by": "operator", "title": "CSRF Proj", "goal": "G"}),
+                    ("/api/rooms", {"created_by": "operator", "title": "CSRF Room"}),
+                ):
+                    csrf_res = lan_harness.app.dispatch(
+                        "POST",
+                        path,
+                        headers={
+                            "Host": "192.0.2.10:8765",
+                            "Origin": "http://evil.example:8765",
+                            "Content-Type": "application/json",
+                        },
+                        body=json.dumps(body_obj).encode("utf-8"),
+                    )
+                    assert isinstance(csrf_res, HttpResponse)
+                    self.assertEqual(csrf_res.status, 401)
+            finally:
+                lan_harness.close()
+
+            # 2. With require_write_auth=True & require_read_auth=True, logged-in cookie creates operator shells only.
+            auth_harness = SwappableServerHarness(
+                Path(tmp) / "auth.sqlite3",
+                admin_token="secret-adm",
+                require_write_auth=True,
+                require_read_auth=True,
+            )
+            try:
+                login_res = auth_harness.app.dispatch(
+                    "POST",
+                    "/api/auth",
+                    headers={
+                        "Host": "192.0.2.10:8765",
+                        "Origin": "http://192.0.2.10:8765",
+                        "Content-Type": "application/json",
+                    },
+                    body=b'{"token":"secret-adm"}',
+                )
+                assert isinstance(login_res, HttpResponse)
+                self.assertEqual(login_res.status, 200)
+                jar = SimpleCookie()
+                jar.load(login_res.headers["Set-Cookie"])
+                cookie_hdr = f"xreview_auth={jar['xreview_auth'].value}"
+                same_origin_hdrs = {
+                    "Host": "192.0.2.10:8765",
+                    "Origin": "http://192.0.2.10:8765",
+                    "Cookie": cookie_hdr,
+                    "Content-Type": "application/json",
+                }
+
+                ok_proj = auth_harness.app.dispatch(
+                    "POST",
+                    "/api/projects",
+                    headers=same_origin_hdrs,
+                    body=json.dumps(
+                        {"created_by": "operator", "project_id": "p-cook", "title": "Cookie Proj", "goal": "G"}
+                    ).encode("utf-8"),
+                )
+                assert isinstance(ok_proj, HttpResponse)
+                self.assertEqual(ok_proj.status, 201)
+
+                ok_room = auth_harness.app.dispatch(
+                    "POST",
+                    "/api/rooms",
+                    headers=same_origin_hdrs,
+                    body=json.dumps(
+                        {"created_by": "operator", "room_id": "r-cook", "title": "Cookie Room"}
+                    ).encode("utf-8"),
+                )
+                assert isinstance(ok_room, HttpResponse)
+                self.assertEqual(ok_room.status, 201)
+
+                # Cookie trying to inject initial_turn or call model /turns endpoint is strictly rejected (401).
+                bad_init_turn = auth_harness.app.dispatch(
+                    "POST",
+                    "/api/rooms",
+                    headers=same_origin_hdrs,
+                    body=json.dumps(
+                        {
+                            "created_by": "operator",
+                            "title": "Fake Turn",
+                            "initial_turn": {
+                                "action": "review",
+                                "summary_primary": "S",
+                                "summary_next": "N",
+                            },
+                        }
+                    ).encode("utf-8"),
+                )
+                assert isinstance(bad_init_turn, HttpResponse)
+                self.assertEqual(bad_init_turn.status, 401)
+
+                bad_turn_ep = auth_harness.app.dispatch(
+                    "POST",
+                    "/api/rooms/r-cook/turns",
+                    headers=same_origin_hdrs,
+                    body=json.dumps(
+                        {
+                            "actor": "author",
+                            "expected_turn_seq": 0,
+                            "summary_primary": "S",
+                            "summary_next": "N",
+                        }
+                    ).encode("utf-8"),
+                )
+                assert isinstance(bad_turn_ep, HttpResponse)
+                self.assertEqual(bad_turn_ep.status, 401)
+            finally:
+                auth_harness.close()
+
+    def test_start_page_ui_two_zones_linked_session_navigation_per_mode_retry_sse_focus_and_login_recovery(
+        self,
+    ) -> None:
+        """Start-page Review #1 #4, #5, #6, #7: 2 zones, linked session chips, delayed GET tab selection, per-mode retry & SSE focus."""
+        node_bin = shutil.which("node")
+        if node_bin is None:
+            self.skipTest("node is not installed")
+
+        script_start = DASHBOARD_HTML.index("<script>") + len("<script>")
+        script_end = DASHBOARD_HTML.rindex("</script>")
+        ui_js = DASHBOARD_HTML[script_start:script_end]
+
+        harness_js = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const uiCode = fs.readFileSync(process.argv[2], "utf8");
+
+class Element {
+  constructor(tag) {
+    this.tagName = tag.toUpperCase();
+    this.className = "";
+    this._text = "";
+    this.children = [];
+    this.dataset = {};
+    this.style = {};
+    this.listeners = {};
+    this.open = false;
+    this.value = "";
+    this.id = "";
+    this.type = "";
+    this.placeholder = "";
+    this.disabled = false;
+    this.readOnly = false;
+    this.selectionStart = 0;
+    this.selectionEnd = 0;
+    const self = this;
+    this.classList = {
+      add(c) {
+        const parts = new Set(self.className.split(/\s+/).filter(Boolean));
+        parts.add(c);
+        self.className = Array.from(parts).join(" ");
+      },
+      remove(c) {
+        self.className = self.className.split(/\s+/).filter(x => x && x !== c).join(" ");
+      }
+    };
+  }
+  set textContent(v) { this._text = String(v ?? ""); this.children = []; }
+  get textContent() {
+    if (this.children.length === 0) return this._text;
+    return this._text + this.children.map(c => c.textContent).join(" ");
+  }
+  append(...nodes) { for (const n of nodes) this.children.push(n); }
+  appendChild(n) { this.children.push(n); return n; }
+  replaceChildren(...nodes) { this.children = [...nodes]; this._text = ""; }
+  addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); }
+  trigger(ev, payload) {
+    let stopped = false;
+    const eventObj = Object.assign({
+      preventDefault() {},
+      stopPropagation() { stopped = true; }
+    }, payload || {});
+    for (const fn of (this.listeners[ev] || [])) {
+      fn(eventObj);
+    }
+    return stopped;
+  }
+  click() {
+    // Simulate real DOM bubbling to parent clickable card unless stopPropagation() was called!
+    const parentChain = findAncestorPath(byId.appRoot, this);
+    const stopped = this.trigger("click");
+    if (!stopped && parentChain) {
+      for (let i = parentChain.length - 1; i >= 0; i -= 1) {
+        if (parentChain[i].trigger("click")) break;
+      }
+    }
+  }
+  submit() { this.trigger("submit"); }
+  focus() { documentObj.activeElement = this; }
+  setSelectionRange(s, e) { this.selectionStart = s; this.selectionEnd = e; }
+  select() {}
+}
+
+function findAncestorPath(root, target) {
+  const stack = [{ node: root, path: [] }];
+  while (stack.length > 0) {
+    const { node, path } = stack.pop();
+    if (node === target) return path;
+    for (const ch of (node && node.children || [])) {
+      stack.push({ node: ch, path: path.concat([node]) });
+    }
+  }
+  return null;
+}
+
+const byId = {
+  homeBtn: new Element("button"),
+  topCountTag: new Element("span"),
+  topRoomRoles: new Element("span"),
+  ssePill: new Element("span"),
+  sseText: new Element("span"),
+  appRoot: new Element("main"),
+};
+
+let copiedText = "";
+let pushStateCalls = [];
+let activeES = null;
+
+class FakeEventSource {
+  constructor(url) { this.url = url; this.handlers = {}; activeES = this; }
+  addEventListener(type, fn) { (this.handlers[type] = this.handlers[type] || []).push(fn); }
+  emit(type, obj) { for (const fn of (this.handlers[type] || [])) fn({ data: JSON.stringify(obj) }); }
+  close() {}
+}
+
+const windowObj = {
+  location: { pathname: "/", origin: "http://example.test:8765" },
+  history: {
+    pushState(_s, _t, url) {
+      pushStateCalls.push(url);
+      windowObj.location.pathname = url;
+    }
+  },
+  listeners: {},
+  addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); }
+};
+
+const documentObj = {
+  title: "",
+  body: new Element("body"),
+  activeElement: null,
+  createElement(tag) { return new Element(tag); },
+  getElementById(id) {
+    if (byId[id]) return byId[id];
+    const stack = [byId.appRoot];
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      if (cur && cur.id === id) return cur;
+      for (const ch of (cur && cur.children || [])) stack.push(ch);
+    }
+    return null;
+  },
+  querySelectorAll() { return []; },
+  execCommand() {}
+};
+documentObj.body.removeChild = function() {};
+
+const serverCreatedByReqId = new Map();
+let createProjDropNext = false;
+let requireWriteLogin = false;
+let holdProjNavDetail = null;
+let holdLateRoomPost = null;
+let holdLateProjPost = null;
+
+const rNav1 = {
+  room_id: "r-nav-1",
+  project_id: "p-nav",
+  review_number: 1,
+  is_final_review: false,
+  title: "Session 1",
+  subtask: "Design",
+  developer_client: "Antigravity",
+  reviewer_client: "Codex",
+  ball: "done",
+  work_state: "done",
+  turn_count: 2,
+  event_seq: 10,
+  updated_at: 100,
+  ball_updated_at: 100,
+  latest_turn: {
+    seq: 2, actor: "reviewer", client_name: "Codex", action: "done",
+    ball_after: "done", summary_primary: "Design approved", summary_next: "Code", created_at: 100
+  },
+  turns: [{
+    seq: 2, actor: "reviewer", client_name: "Codex", action: "done",
+    ball_after: "done", summary_primary: "Design approved", summary_next: "Code", details: "ARCH_DETAILS_R1", created_at: 100
+  }],
+  operator_messages: []
+};
+
+const rNav2 = {
+  room_id: "r-nav-2",
+  project_id: "p-nav",
+  review_number: 2,
+  is_final_review: false,
+  title: "Session 2",
+  subtask: "Code review",
+  developer_client: "Antigravity",
+  reviewer_client: "Codex",
+  ball: "reviewer",
+  work_state: "in_progress",
+  turn_count: 1,
+  event_seq: 15,
+  updated_at: 150,
+  ball_updated_at: 150,
+  ball_claimed_at: 150,
+  latest_turn: {
+    seq: 1, actor: "developer", client_name: "Antigravity", action: "review",
+    ball_after: "reviewer", summary_primary: "Code ready", summary_next: "Verify", created_at: 150
+  },
+  turns: [{
+    seq: 1, actor: "developer", client_name: "Antigravity", action: "review",
+    ball_after: "reviewer", summary_primary: "Code ready", summary_next: "Verify", details: "ACTIVE_DETAILS_R2", created_at: 150
+  }],
+  operator_messages: []
+};
+
+const pNavOverview = {
+  project_id: "p-nav",
+  title: "Navigation Project",
+  goal: "Test linked sessions",
+  current_stage: "Code review",
+  developer_client: "Antigravity",
+  reviewer_client: "Codex",
+  status: "active",
+  phase: "in_review",
+  done_items: ["Design"],
+  remaining_items: ["Code review"],
+  deferred_items: [],
+  review_count: 2,
+  active_room_id: "r-nav-2",
+  state_version: 3,
+  event_seq: 15,
+  updated_at: 150,
+  active_room: Object.assign({}, rNav2, { turns: undefined }),
+  latest_room: Object.assign({}, rNav2, { turns: undefined })
+};
+
+const pUnassigned = {
+  project_id: "p-unassigned",
+  title: "Unassigned Empty Project",
+  goal: "Wait for author",
+  current_stage: "",
+  developer_client: "",
+  reviewer_client: "",
+  status: "active",
+  phase: "developing",
+  done_items: [],
+  remaining_items: [],
+  deferred_items: [],
+  review_count: 0,
+  active_room_id: null,
+  state_version: 1,
+  event_seq: 16,
+  updated_at: 160,
+  active_room: null,
+  latest_room: null
+};
+
+const rSolo = {
+  room_id: "r-solo",
+  project_id: null,
+  title: "Standalone Session",
+  subtask: "Quick PR check",
+  developer_client: "Antigravity",
+  reviewer_client: "Codex",
+  ball: "reviewer",
+  work_state: "in_progress",
+  turn_count: 1,
+  event_seq: 17,
+  updated_at: 170,
+  ball_updated_at: 170,
+  ball_claimed_at: 170,
+  latest_turn: {
+    seq: 1, actor: "developer", client_name: "Antigravity", action: "review",
+    ball_after: "reviewer", summary_primary: "PR checked", summary_next: "Approve", created_at: 170
+  }
+};
+
+let fetchHandler = async (url, opts) => {
+  if (url === "/api/auth" && (!opts || !opts.method || opts.method === "GET")) {
+    return { ok: true, status: 200, async json() { return { require_read_auth: false, authenticated: true }; } };
+  }
+  if (url === "/api/auth" && opts && opts.method === "POST") {
+    requireWriteLogin = false;
+    return { ok: true, status: 200, async json() { return { authenticated: true }; } };
+  }
+  if (url === "/api/projects/p-nav") {
+    if (holdProjNavDetail === "hold") {
+      await new Promise((res) => { holdProjNavDetail = res; });
+    }
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          project: Object.assign({}, pNavOverview, {
+            reviews: [rNav2, rNav1],
+            operator_messages: []
+          })
+        };
+      }
+    };
+  }
+  if (url === "/api/projects" && opts && opts.method === "POST") {
+    if (requireWriteLogin) {
+      return { ok: false, status: 401, async json() { return { error: "unauthorized" }; } };
+    }
+    const body = JSON.parse(opts.body);
+    assert.strictEqual(body.created_by, "operator");
+    if (holdLateProjPost === "hold") {
+      await new Promise((res) => { holdLateProjPost = res; });
+    }
+    let created = serverCreatedByReqId.get("p:" + body.request_id);
+    if (!created) {
+      created = {
+        project_id: "p-created-" + (serverCreatedByReqId.size + 1),
+        title: body.title,
+        goal: body.goal,
+        current_stage: (body.remaining_items && body.remaining_items[0]) || "",
+        developer_client: "",
+        reviewer_client: "",
+        status: "active",
+        phase: "developing",
+        done_items: [],
+        remaining_items: body.remaining_items || [],
+        deferred_items: [],
+        review_count: 0,
+        active_room_id: null,
+        state_version: 1,
+        event_seq: 50 + serverCreatedByReqId.size,
+        last_operator_msg_id: body.initial_message ? 7 : 0,
+        latest_operator_message: body.initial_message
+          ? { id: 7, text: body.initial_message, kind: "operator", target_role: "both", created_at: 200 }
+          : null,
+        operator_messages: body.initial_message
+          ? [{ id: 7, text: body.initial_message, kind: "operator", target_role: "both", created_at: 200 }]
+          : [],
+        cli_author_connected: true, // even with SSE true, empty developer_client must still show onboarding!
+        cli_reviewer_connected: false,
+        updated_at: 200,
+        reviews: []
+      };
+      serverCreatedByReqId.set("p:" + body.request_id, created);
+    }
+    if (createProjDropNext) {
+      createProjDropNext = false;
+      throw new Error("simulated dropped response after server commit");
+    }
+    return { ok: true, status: 201, async json() { return { project: created }; } };
+  }
+  if (url.startsWith("/api/projects/p-created-")) {
+    const pid = url.split("/").pop();
+    for (const [k, v] of serverCreatedByReqId.entries()) {
+      if (k.startsWith("p:") && v.project_id === pid) {
+        return { ok: true, status: 200, async json() { return { project: v }; } };
+      }
+    }
+  }
+  if (url === "/api/rooms" && opts && opts.method === "POST") {
+    const body = JSON.parse(opts.body);
+    assert.strictEqual(body.created_by, "operator");
+    if (holdLateRoomPost === "hold") {
+      await new Promise((res) => { holdLateRoomPost = res; });
+    }
+    let createdR = serverCreatedByReqId.get("r:" + body.request_id);
+    if (!createdR) {
+      createdR = {
+        room_id: "r-created-" + (serverCreatedByReqId.size + 1),
+        project_id: null,
+        title: body.title,
+        subtask: body.subtask || "",
+        developer_client: "",
+        reviewer_client: "",
+        ball: "developer",
+        work_state: "handed_off",
+        turn_count: 0,
+        event_seq: 60 + serverCreatedByReqId.size,
+        last_operator_msg_id: body.initial_message ? 8 : 0,
+        operator_messages: body.initial_message
+          ? [{ id: 8, text: body.initial_message, kind: "operator", target_role: "both", after_turn_seq: 0, created_at: 210 }]
+          : [],
+        turns: [],
+        updated_at: 210,
+        ball_updated_at: 210
+      };
+      serverCreatedByReqId.set("r:" + body.request_id, createdR);
+    }
+    return { ok: true, status: 201, async json() { return { room: createdR }; } };
+  }
+  if (url.startsWith("/api/rooms/r-created-")) {
+    const rid = url.split("/").pop();
+    for (const [k, v] of serverCreatedByReqId.entries()) {
+      if (k.startsWith("r:") && v.room_id === rid) {
+        return { ok: true, status: 200, async json() { return { room: v }; } };
+      }
+    }
+  }
+  throw new Error("unexpected fetch: " + url);
+};
+
+const sandbox = {
+  window: windowObj,
+  document: documentObj,
+  navigator: { clipboard: { async writeText(t) { copiedText = t; } } },
+  EventSource: FakeEventSource,
+  fetch: (url, opts) => fetchHandler(url, opts),
+  setInterval: () => 1,
+  setTimeout: () => 1,
+  Date, Number, String, Boolean, Object, Array, Set, Map, Math, JSON, encodeURIComponent,
+};
+
+vm.createContext(sandbox);
+vm.runInContext(uiCode, sandbox);
+
+(async () => {
+  await new Promise(r => setTimeout(r, 10));
+
+  // 1. Empty Start Page shows both zones ("Проекты" and "Отдельные сессии") and creation triggers.
+  activeES.emit("snapshot", { event_seq: 1, rooms: [], projects: [] });
+  assert(documentObj.getElementById("overviewProjectsZone"), "Projects zone visible when empty");
+  assert(documentObj.getElementById("overviewSessionsZone"), "Standalone Sessions zone visible when empty");
+  assert(documentObj.getElementById("openCreateProjectBtn"), "+ Новый проект button visible");
+  assert(documentObj.getElementById("openCreateRoomBtn"), "+ Разовая сессия button visible");
+
+  // 2. Snapshot with active project (having closed #1 + active #2), unassigned empty-plan project, and 1 standalone room:
+  activeES.emit("snapshot", {
+    event_seq: 20,
+    rooms: [
+      Object.assign({}, rNav1, { turns: undefined }),
+      Object.assign({}, rNav2, { turns: undefined }),
+      rSolo
+    ],
+    projects: [pNavOverview, pUnassigned]
+  });
+
+  const projZoneText = documentObj.getElementById("overviewProjectsZone").textContent;
+  const sessZoneText = documentObj.getElementById("overviewSessionsZone").textContent;
+  assert(projZoneText.includes("Сессия № 2"), "active linked session #2 visible inside project card");
+  assert(projZoneText.includes("Сессия № 1 · Одобрено ✓"), "archived linked session #1 visible inside open project under Active filter");
+  assert(projZoneText.includes("Ждёт подключения автора"), "unassigned project shows honest waiting badge");
+  assert(projZoneText.includes("План этапов ещё не составлен"), "empty-plan project shows consistent plan placeholder");
+  assert(!projZoneText.includes("первый этап в работе"), "empty-plan project must NOT claim stage 1 is in progress");
+  assert(sessZoneText.includes("активных: 1"), "standalone sessions counted once");
+  assert(!sessZoneText.includes("Session 1") && !sessZoneText.includes("Session 2"), "project sessions must never leak into standalone zone");
+  // Unassigned project must be counted in waiting pickup (1), NOT in_progress (2: p-nav + r-solo):
+  assert(byId.appRoot.textContent.includes("В работе: 2 · ожидает подхвата: 1"), "unassigned empty project excluded from В работе counter");
+
+  // 3. Click linked session chip #1 while holding GET /api/projects/p-nav -> single pushState, immediate tab #1, survives SSE & GET!
+  holdProjNavDetail = "hold";
+  pushStateCalls = [];
+  const chip1 = documentObj.getElementById("linkedSessionChip_p-nav_1");
+  assert(chip1, "linkedSessionChip_p-nav_1 must render");
+  chip1.click();
+  assert.strictEqual(pushStateCalls.length, 1, "stopPropagation must prevent double navigation from project card");
+  assert.strictEqual(pushStateCalls[0], "/p/p-nav");
+  assert(byId.appRoot.textContent.includes("Просмотр архива Ревью № 1"), "Tab #1 selected immediately BEFORE GET /api/projects/p-nav finishes");
+
+  // Emit SSE update while GET is still delayed -> Tab #1 stays selected!
+  activeES.emit("room_update", { event_seq: 21, project: Object.assign({}, pNavOverview, { event_seq: 21 }) });
+  assert(byId.appRoot.textContent.includes("Просмотр архива Ревью № 1"), "Tab #1 survives SSE update before GET");
+
+  // Resolve GET /api/projects/p-nav -> full archive details render on Tab #1!
+  const releaseNavGet = holdProjNavDetail;
+  holdProjNavDetail = null;
+  releaseNavGet();
+  await new Promise(r => setTimeout(r, 10));
+  assert(byId.appRoot.textContent.includes("ARCH_DETAILS_R1"), "Archive #1 details rendered");
+
+  // Return to Home `/` and click the Project card itself -> opens active Session #2 (clears archive override)!
+  byId.homeBtn.click();
+  await new Promise(r => setTimeout(r, 5));
+  documentObj.getElementById("projectCard_p-nav").click();
+  await new Promise(r => setTimeout(r, 10));
+  assert(byId.appRoot.textContent.includes("ACTIVE_DETAILS_R2"), "Clicking project card itself opens active Session #2");
+  assert(!byId.appRoot.textContent.includes("Просмотр архива Ревью № 1"), "Archive banner gone when opening project card directly");
+
+  // 4. Per-mode retry idempotency, SSE focus preservation, 401 login preservation, and cross-mode isolation:
+  byId.homeBtn.click();
+  documentObj.getElementById("openCreateProjectBtn").click();
+
+  let titleIn = documentObj.getElementById("createProjTitleInput");
+  let goalIn = documentObj.getElementById("createProjGoalInput");
+  let msgIn = documentObj.getElementById("createProjMsgInput");
+  titleIn.value = "Новый проект из браузера";
+  titleIn.trigger("input");
+  goalIn.value = "Проверить создание и повторы";
+  goalIn.trigger("input");
+  msgIn.value = "Вводное сообщение из формы";
+  msgIn.trigger("input");
+
+  // Focus goalIn with selection [2, 8] and emit SSE -> focus & selection preserved!
+  goalIn.focus();
+  goalIn.setSelectionRange(2, 8);
+  activeES.emit("room_update", { event_seq: 22, room: Object.assign({}, rSolo, { event_seq: 22 }) });
+  const goalAfterSse = documentObj.getElementById("createProjGoalInput");
+  assert.strictEqual(documentObj.activeElement, goalAfterSse, "SSE must preserve focus in creation form");
+  assert.strictEqual(goalAfterSse.selectionStart, 2);
+  assert.strictEqual(goalAfterSse.selectionEnd, 8);
+
+  // Trigger 401 on project submit -> login screen -> login -> form & draft preserved!
+  requireWriteLogin = true;
+  documentObj.getElementById("overviewCreatePanel").submit();
+  await new Promise(r => setTimeout(r, 10));
+  assert(byId.appRoot.textContent.includes("Вход для просмотра чатов"), "401 switches to login");
+  // Simulate login form submit:
+  const loginForm = byId.appRoot.children[0].children[2];
+  loginForm.children[0].value = "secret-adm";
+  loginForm.trigger("submit");
+  await new Promise(r => setTimeout(r, 15));
+  assert.strictEqual(documentObj.getElementById("createProjTitleInput").value, "Новый проект из браузера", "draft survives 401 login");
+
+  // Drop network response after server commit on Project creation!
+  createProjDropNext = true;
+  documentObj.getElementById("overviewCreatePanel").submit();
+  await new Promise(r => setTimeout(r, 10));
+  const createdProjCountAfterDrop = Array.from(serverCreatedByReqId.keys()).filter(k => k.startsWith("p:")).length;
+  assert.strictEqual(createdProjCountAfterDrop, 1, "server committed project once before response drop");
+
+  // Switch to standalone Room tab, create a standalone session -> navigates to /r/r-created-2 & shows room invites!
+  documentObj.getElementById("createModeRoomTab").click();
+  const rTitleIn = documentObj.getElementById("createRoomTitleInput");
+  rTitleIn.value = "Отдельная сессия из UI";
+  rTitleIn.trigger("input");
+  documentObj.getElementById("overviewCreatePanel").submit();
+  await new Promise(r => setTimeout(r, 10));
+  assert(windowObj.location.pathname.startsWith("/r/r-created-"), "navigated to created standalone session");
+  documentObj.getElementById("copyAuthorInviteBtn").click();
+  assert(copiedText.includes("--role author") && copiedText.includes(windowObj.location.pathname), "room author invite has role and room URL");
+  documentObj.getElementById("copyReviewerInviteBtn").click();
+  assert(copiedText.includes("--role reviewer") && copiedText.includes(windowObj.location.pathname), "room reviewer invite has role and room URL");
+
+  // Return to Home `/`, open `+ Новый проект` -> untouched project draft is STILL there; retry reuses exact request_id!
+  byId.homeBtn.click();
+  documentObj.getElementById("openCreateProjectBtn").click();
+  assert.strictEqual(documentObj.getElementById("createProjTitleInput").value, "Новый проект из браузера", "project draft preserved across room creation");
+  documentObj.getElementById("overviewCreatePanel").submit();
+  await new Promise(r => setTimeout(r, 10));
+  const createdProjCountAfterRetry = Array.from(serverCreatedByReqId.keys()).filter(k => k.startsWith("p:")).length;
+  assert.strictEqual(createdProjCountAfterRetry, 1, "retry with unchanged project fields reused saved request_id (zero duplicates!)");
+  assert.strictEqual(windowObj.location.pathname, "/p/p-created-1", "navigated to single created project");
+
+  // Verify onboarding card on /p/p-created-1 uses permanent /p/p-created-1 URL & stays visible even when cli_author_connected=true while developer_client=""!
+  assert(documentObj.getElementById("onboardingInvitesCard"), "onboarding visible while developer_client/reviewer_client unassigned");
+  documentObj.getElementById("copyAuthorInviteBtn").click();
+  assert(copiedText.includes("--role author") && copiedText.includes("http://example.test:8765/p/p-created-1"));
+  documentObj.getElementById("copyReviewerInviteBtn").click();
+  assert(copiedText.includes("--role reviewer") && copiedText.includes("http://example.test:8765/p/p-created-1"));
+
+  // Once BOTH developer_client and reviewer_client join, onboarding card disappears automatically!
+  const createdProjObj = Array.from(serverCreatedByReqId.values())[0];
+  createdProjObj.developer_client = "Antigravity";
+  createdProjObj.reviewer_client = "Codex";
+  createdProjObj.event_seq = 99;
+  activeES.emit("room_update", { event_seq: 99, project: createdProjObj });
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(documentObj.getElementById("onboardingInvitesCard"), null, "onboarding hides when both participants are assigned");
+
+  // 5. Delayed response isolation: submit a room (held), switch to Project tab and start typing a new draft -> late room response must NOT redirect or wipe project draft!
+  byId.homeBtn.click();
+  documentObj.getElementById("openCreateRoomBtn").click();
+  const rLateIn = documentObj.getElementById("createRoomTitleInput");
+  rLateIn.value = "Медленная сессия";
+  rLateIn.trigger("input");
+  holdLateRoomPost = "hold";
+  documentObj.getElementById("overviewCreatePanel").submit();
+  await new Promise(r => setTimeout(r, 5));
+
+  documentObj.getElementById("createModeProjectTab").click();
+  const pNextIn = documentObj.getElementById("createProjTitleInput");
+  pNextIn.value = "Следующий черновик проекта";
+  pNextIn.trigger("input");
+
+  const releaseLateRoom = holdLateRoomPost;
+  holdLateRoomPost = null;
+  releaseLateRoom();
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(windowObj.location.pathname, "/", "late room response must not hijack route while editing new project draft");
+  assert.strictEqual(documentObj.getElementById("createProjTitleInput").value, "Следующий черновик проекта", "next project draft untouched");
+  assert(documentObj.getElementById("overviewSessionsZone").textContent.includes("Медленная сессия"), "created room still added to sessions zone");
+
+  // 6. Late project POST resolving after navigating to `/p/p-nav` must NOT clobber `activeProjectDetail` (`ACTIVE_DETAILS_R2`)!
+  const pNextGoalIn = documentObj.getElementById("createProjGoalInput");
+  pNextGoalIn.value = "Цель фонового проекта";
+  pNextGoalIn.trigger("input");
+  holdLateProjPost = "hold";
+  documentObj.getElementById("overviewCreatePanel").submit();
+  await new Promise(r => setTimeout(r, 5));
+
+  documentObj.getElementById("projectCard_p-nav").click();
+  await new Promise(r => setTimeout(r, 10));
+  assert(byId.appRoot.textContent.includes("ACTIVE_DETAILS_R2"), "p-nav detail loaded before late POST resolves");
+
+  const releaseLateProj = holdLateProjPost;
+  holdLateProjPost = null;
+  releaseLateProj();
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(windowObj.location.pathname, "/p/p-nav", "late project POST must not hijack /p/p-nav route");
+  assert(byId.appRoot.textContent.includes("ACTIVE_DETAILS_R2"), "late project POST must not overwrite activeProjectDetail of p-nav");
+})().catch(err => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            ui_path = Path(tmp) / "ui.js"
+            harness_path = Path(tmp) / "harness_start_page.js"
+            ui_path.write_text(ui_js, encoding="utf-8")
+            harness_path.write_text(harness_js, encoding="utf-8")
+            proc = subprocess.run(
+                [node_bin, str(harness_path), str(ui_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"Node Start Page UI test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

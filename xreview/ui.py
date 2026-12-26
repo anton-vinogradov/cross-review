@@ -1216,6 +1216,307 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       margin-bottom: 12px;
     }
 
+    .create-trigger-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .create-btn-primary {
+      background: #0f766e;
+      border: 1px solid #14b8a6;
+      color: #f0fdfa;
+      font-weight: 600;
+      font-size: 12.5px;
+      border-radius: 8px;
+      padding: 6px 13px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .create-btn-primary:hover {
+      background: #115e59;
+      border-color: #2dd4bf;
+    }
+    .create-btn-secondary {
+      background: #182234;
+      border: 1px solid #30425d;
+      color: #dbe7f5;
+      font-weight: 600;
+      font-size: 12.5px;
+      border-radius: 8px;
+      padding: 6px 13px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .create-btn-secondary:hover {
+      background: #202d44;
+      border-color: #4b658c;
+    }
+    .create-panel {
+      background: #121824;
+      border: 1px solid #2a3a52;
+      border-radius: 14px;
+      padding: 16px 18px;
+      margin-bottom: 20px;
+    }
+    .create-panel-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 10px;
+    }
+    .create-mode-tabs {
+      display: inline-flex;
+      align-items: center;
+      background: #0d121c;
+      border: 1px solid #253347;
+      border-radius: 9px;
+      padding: 3px;
+      gap: 3px;
+      flex-wrap: wrap;
+    }
+    .create-mode-tab {
+      background: transparent;
+      border: none;
+      color: #93a3b8;
+      font-size: 12.5px;
+      font-weight: 650;
+      padding: 6px 13px;
+      border-radius: 7px;
+      cursor: pointer;
+    }
+    .create-mode-tab.active {
+      background: #1d2b40;
+      color: #f0f6fc;
+    }
+    .create-mode-desc {
+      font-size: 12.5px;
+      color: #94a3b8;
+      margin-bottom: 12px;
+    }
+    .create-form-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+      gap: 12px 14px;
+    }
+    .create-field {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      min-width: 0;
+    }
+    .create-field.is-full {
+      grid-column: 1 / -1;
+    }
+    .create-label {
+      font-size: 12px;
+      font-weight: 600;
+      color: #b7c5d8;
+    }
+    .create-input, .create-textarea {
+      width: 100%;
+      background: #0b0f17;
+      border: 1px solid #273549;
+      border-radius: 9px;
+      padding: 8px 11px;
+      color: #e6edf3;
+      font-family: inherit;
+      font-size: 13px;
+      line-height: 1.45;
+    }
+    .create-textarea {
+      min-height: 68px;
+      resize: vertical;
+    }
+    .create-input:focus, .create-textarea:focus {
+      outline: none;
+      border-color: #2dd4bf;
+    }
+    .create-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-top: 12px;
+      flex-wrap: wrap;
+    }
+    .create-foot-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .overview-zone + .overview-zone {
+      margin-top: 24px;
+    }
+    .zone-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 10px;
+    }
+    .zone-title-wrap {
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      flex-wrap: wrap;
+    }
+    .zone-title {
+      font-size: 15.5px;
+      font-weight: 700;
+      color: #e6eef8;
+      margin: 0;
+    }
+    .zone-count-pill {
+      font-size: 11.5px;
+      font-weight: 600;
+      color: #9fb0c7;
+      background: #141c2b;
+      border: 1px solid #263449;
+      border-radius: 999px;
+      padding: 2px 9px;
+    }
+    .zone-empty-card {
+      background: #101622;
+      border: 1px dashed #28364d;
+      border-radius: 13px;
+      padding: 15px 18px;
+      color: #9fb0c7;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .zone-empty-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .linked-sessions-box {
+      margin-top: 10px;
+      background: #0c111b;
+      border: 1px solid #1c2636;
+      border-radius: 10px;
+      padding: 9px 12px;
+    }
+    .linked-sessions-head {
+      font-size: 11.5px;
+      font-weight: 650;
+      color: #8b9bb0;
+      margin-bottom: 6px;
+    }
+    .linked-sessions-empty {
+      font-size: 12.5px;
+      color: #7d8b9e;
+    }
+    .linked-sessions-list {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      flex-wrap: wrap;
+    }
+    .linked-session-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: #141d2c;
+      border: 1px solid #29384f;
+      color: #dbe7f5;
+      border-radius: 8px;
+      padding: 4px 10px;
+      font-size: 12px;
+      font-weight: 550;
+      cursor: pointer;
+      text-align: left;
+    }
+    .linked-session-chip:hover {
+      border-color: #4f6b95;
+      background: #1a263a;
+    }
+    .linked-session-chip.is-done-approved {
+      background: #0e2117;
+      border-color: #1f5730;
+      color: #b7f5be;
+    }
+    .linked-session-chip.is-done-author {
+      background: #231a0f;
+      border-color: #6b4c14;
+      color: #f6d58e;
+    }
+    .linked-session-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: currentColor;
+      flex-shrink: 0;
+    }
+
+    .onboarding-card {
+      background: #111a28;
+      border: 1px solid #26435f;
+      border-radius: 13px;
+      padding: 13px 16px;
+      margin-top: 12px;
+    }
+    .onboarding-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 10px;
+    }
+    .onboarding-title {
+      font-size: 13.5px;
+      font-weight: 700;
+      color: #e6f1ff;
+      margin: 0;
+    }
+    .onboarding-sub {
+      font-size: 12px;
+      color: #8ea3bd;
+    }
+    .onboarding-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+      gap: 10px;
+    }
+    .onboarding-slot {
+      background: #0c121d;
+      border: 1px solid #202e44;
+      border-radius: 10px;
+      padding: 10px 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .onboarding-slot.is-connected {
+      border-color: #1f4d32;
+      background: #0d1c15;
+    }
+    .onboarding-role-label {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: #d8e4f2;
+    }
+    .onboarding-role-state {
+      font-size: 12px;
+      color: #8b9bb0;
+      margin-top: 2px;
+    }
+    .onboarding-slot.is-connected .onboarding-role-state {
+      color: #7ee787;
+    }
+
     @media (max-width: 1120px) {
       .room-workspace {
         grid-template-columns: 1fr;
@@ -1299,6 +1600,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         border-top: 1px solid #1b2535;
         padding-top: 10px;
       }
+      .create-form-grid,
+      .onboarding-grid {
+        grid-template-columns: 1fr;
+      }
     }
   </style>
 </head>
@@ -1355,6 +1660,25 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     const messageErrorByRoom = new Map();
     const pendingMessageReqIds = new Map();
     const selectedProjectReviewByProject = new Map();
+    let createFormOpen = false;
+    let createFormMode = "project";
+    const createDrafts = {
+      project: { title: "", goal: "", stages: "", initialMessage: "" },
+      room: { title: "", subtask: "", initialMessage: "" }
+    };
+    const pendingCreateAttemptByMode = { project: null, room: null };
+    const creatingByMode = { project: false, room: false };
+    const createErrorByMode = { project: "", room: "" };
+    const PRESERVED_FOCUS_IDS = new Set([
+      "operatorMsgInput",
+      "createProjTitleInput",
+      "createProjGoalInput",
+      "createProjStagesInput",
+      "createProjMsgInput",
+      "createRoomTitleInput",
+      "createRoomSubtaskInput",
+      "createRoomMsgInput"
+    ]);
 
     function makeClientRequestId() {
       return "ui-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10);
@@ -1394,7 +1718,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           handle: devHandle,
           role: "author",
           label: "@" + devHandle,
-          desc: "Автор" + (dev ? (" · " + dev) : ""),
+          desc: "Автор" + (dev ? (" · " + dev) : " · ждёт подключения"),
           pillClass: "role-dev",
           search: [devHandle, dev, "author", "developer", "автор", "автору"].join(" ").toLowerCase()
         },
@@ -1462,11 +1786,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     function makeRoleBadgesNodes(room, opts) {
       const options = opts || {};
-      const devName = room.developer_client || "Автор";
+      const isClosedObj = Boolean(room.ball === "done" || room.status === "completed");
+      const devName = room.developer_client || (isClosedObj ? "Автор" : "ждёт подключения");
       const revName = room.reviewer_client || "ждёт подключения";
       const ball = options.effectiveBall !== undefined ? options.effectiveBall : room.ball;
-      const authorActive = (ball === "developer" || ball === "operator_dev" || options.phase === "developing");
-      const revActive = (ball === "reviewer" || ball === "operator_rev");
+      const authorActive = Boolean(room.developer_client)
+        && (ball === "developer" || ball === "operator_dev" || options.phase === "developing");
+      const revActive = Boolean(room.reviewer_client)
+        && (ball === "reviewer" || ball === "operator_rev");
 
       const aBadge = document.createElement("span");
       aBadge.className = "role-badge-pair is-author" + (authorActive ? " is-active-holder" : "");
@@ -1631,7 +1958,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       applyRouteChange(roomId, null);
     }
 
-    function navigateToProject(projectId) {
+    function navigateToProject(projectId, explicitReviewRoomId) {
+      if (projectId) {
+        if (explicitReviewRoomId) {
+          selectedProjectReviewByProject.set(projectId, explicitReviewRoomId);
+        } else {
+          selectedProjectReviewByProject.delete(projectId);
+        }
+      }
       const targetPath = projectId ? ("/p/" + encodeURIComponent(projectId)) : "/";
       if (window.location.pathname !== targetPath) {
         window.history.pushState(null, "", targetPath);
@@ -1690,7 +2024,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       if (room.work_state) return room.work_state;
       if (room.ball === "done") return "done";
       if (room.ball === "operator_dev" || room.ball === "operator_rev") return "paused";
-      if (Number(room.turn_count || 0) === 0 && room.ball === "developer") return "in_progress";
+      if (Number(room.turn_count || 0) === 0 && room.ball === "developer" && room.developer_client) {
+        return "in_progress";
+      }
       return "handed_off";
     }
 
@@ -1810,6 +2146,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           hint: ""
         };
       }
+      if (!room.developer_client && turnsCount === 0) {
+        return {
+          tone: "tone-wait",
+          hollowDot: true,
+          since: room.ball_updated_at || room.updated_at,
+          badge: "Ждёт подключения автора",
+          bannerTitle: "Сессия создана · ждёт подключения автора",
+          hint: "Скопируй запросы ниже в чаты автора и ревьюера — автор подключится и отправит первый ход."
+        };
+      }
       return {
         tone: "tone-wait",
         hollowDot: true,
@@ -1823,6 +2169,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     function describeOverviewSummary(room) {
       const t = room.latest_turn;
       if (!t) {
+        if (!room.developer_client) {
+          return {
+            leftLabel: "Старт сессии",
+            leftText: "Сессия создана в веб-панели и ждёт подключения моделей. Открой карточку, чтобы скопировать запросы для автора и ревьюера.",
+            rightLabel: "",
+            rightText: ""
+          };
+        }
         return {
           leftLabel: "Старт комнаты",
           leftText: "Комната создана. Передай ссылку этого чата второй модели — когда автор отправит первый шаг, ревью пойдёт автоматически.",
@@ -1957,6 +2311,32 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         };
       }
 
+      const hasEmptyPlan = (proj.done_items || []).length === 0
+        && (proj.remaining_items || []).length === 0
+        && (proj.deferred_items || []).length === 0;
+      if (!proj.developer_client) {
+        return {
+          tone: "tone-wait",
+          hollowDot: true,
+          since: proj.updated_at,
+          badge: "Ждёт подключения автора",
+          bannerTitle: "Проект создан · ждёт подключения автора",
+          hint: "Скопируй запросы ниже в чаты автора и ревьюера — автор подключится по ссылке /p/" + proj.project_id + ", составит план и поведёт проект по этапам."
+        };
+      }
+      if (hasEmptyPlan) {
+        return {
+          tone: "tone-wait",
+          hollowDot: true,
+          since: proj.updated_at,
+          badge: "План ещё не составлен · " + dev,
+          bannerTitle: "План ещё не составлен · " + dev,
+          hint: rev
+            ? ("Автор (" + dev + ") подключился и составляет карту этапов проекта.")
+            : ("Передай постоянную ссылку /p/" + proj.project_id + " ревьюеру — автор (" + dev + ") сейчас составляет план этапов.")
+        };
+      }
+
       const afterLabel = revCount > 0 ? (" · после ревью № " + revCount) : "";
       let devHint = "";
       if (!rev) {
@@ -2033,11 +2413,29 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const sumProj = projects.find((p) => p.project_id === projectId) || null;
       const detProj = (activeProjectDetail && activeProjectDetail.project_id === projectId) ? activeProjectDetail : null;
       if (!sumProj && !detProj) return null;
+
+      const knownProjRooms = rooms.filter((r) => Boolean(r && r.project_id === projectId && r.room_id));
       if (!sumProj) return detProj;
       if (!detProj) {
-        const fbRevs = sumProj.reviews
-          ? sumProj.reviews
-          : (sumProj.active_room ? [sumProj.active_room] : (sumProj.latest_room ? [sumProj.latest_room] : []));
+        const fbMap = new Map();
+        knownProjRooms.forEach((r) => fbMap.set(r.room_id, r));
+        (sumProj.reviews || []).forEach((r) => {
+          if (r && r.room_id) {
+            const prev = fbMap.get(r.room_id);
+            if (!prev || Number(r.event_seq || 0) >= Number(prev.event_seq || 0)) {
+              fbMap.set(r.room_id, Object.assign({}, prev || {}, r));
+            }
+          }
+        });
+        [sumProj.active_room, sumProj.latest_room].forEach((cand) => {
+          if (cand && cand.room_id) {
+            const prev = fbMap.get(cand.room_id);
+            fbMap.set(cand.room_id, Object.assign({}, prev || {}, cand));
+          }
+        });
+        const fbRevs = Array.from(fbMap.values()).sort(
+          (a, b) => (Number(b.review_number || 0) - Number(a.review_number || 0)) || ((b.created_at || 0) - (a.created_at || 0))
+        );
         const fbOps = sumProj.operator_messages
           ? sumProj.operator_messages
           : (sumProj.latest_operator_message ? [sumProj.latest_operator_message] : []);
@@ -2046,19 +2444,37 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const sumSeq = Number(sumProj.event_seq || 0);
       const detSeq = Number(detProj.event_seq || 0);
       const fresher = sumSeq >= detSeq ? sumProj : detProj;
+      const authBaseReviews = Array.isArray(fresher.reviews)
+        ? fresher.reviews
+        : (detProj.reviews || []);
+      const authBaseSeq = Array.isArray(fresher.reviews)
+        ? Number(fresher.event_seq || 0)
+        : detSeq;
 
       const revMap = new Map();
-      (detProj.reviews || []).forEach((r) => {
+      authBaseReviews.forEach((r) => {
         if (r && r.room_id) revMap.set(r.room_id, r);
       });
-      (sumProj.reviews || []).forEach((r) => {
-        if (r && r.room_id) {
-          const prev = revMap.get(r.room_id);
-          if (!prev || Number(r.event_seq || 0) >= Number(prev.event_seq || 0)) {
-            revMap.set(r.room_id, Object.assign({}, prev || {}, r));
-          }
+      knownProjRooms.forEach((r) => {
+        if (!revMap.has(r.room_id) && Number(r.event_seq || 0) <= authBaseSeq) {
+          return;
+        }
+        const prev = revMap.get(r.room_id);
+        const mergedKnown = mergeRoomForDetailView(r.room_id) || r;
+        if (!prev || Number(mergedKnown.event_seq || 0) >= Number(prev.event_seq || 0)) {
+          revMap.set(r.room_id, Object.assign({}, prev || {}, mergedKnown));
         }
       });
+      if (!Array.isArray(fresher.reviews)) {
+        (sumProj.reviews || []).forEach((r) => {
+          if (r && r.room_id && (revMap.has(r.room_id) || Number(r.event_seq || 0) > authBaseSeq)) {
+            const prev = revMap.get(r.room_id);
+            if (!prev || Number(r.event_seq || 0) >= Number(prev.event_seq || 0)) {
+              revMap.set(r.room_id, Object.assign({}, prev || {}, r));
+            }
+          }
+        });
+      }
       [fresher.active_room, fresher.latest_room].forEach((cand) => {
         if (cand && cand.room_id) {
           const prev = revMap.get(cand.room_id);
@@ -2608,7 +3024,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       if (needsLogin) {
         countTag.textContent = "требуется вход";
       } else {
-        countTag.textContent = "активных: " + activeTotal + " · завершено: " + doneTotal;
+        countTag.textContent = "проектов: " + activeProjList.length + "/" + projects.length
+          + " · сессий: " + activeRoomsList.length + "/" + standaloneRooms.length;
       }
 
       const topRoles = document.getElementById("topRoomRoles");
@@ -2688,6 +3105,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const remItems = proj.remaining_items || [];
       const defItems = proj.deferred_items || [];
       const isCompleted = proj.status === "completed" || proj.phase === "completed";
+      const hasEmptyPlan = doneItems.length === 0 && remItems.length === 0 && defItems.length === 0;
       let doneText = "";
       if (doneItems.length > 0) {
         doneText = doneItems.slice(-2).map((x) => "✓ " + x).join(" · ");
@@ -2695,6 +3113,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         doneText = defItems.length > 0
           ? ("Выполненных пунктов нет · отложено с причиной: " + defItems.length)
           : "Выполненных пунктов нет.";
+      } else if (!proj.developer_client) {
+        doneText = "Автор ещё не подключился к проекту.";
+      } else if (hasEmptyPlan) {
+        doneText = "Завершённых этапов пока нет.";
       } else {
         doneText = "Пока нет закрытых пунктов карты — первый этап в работе.";
       }
@@ -2703,6 +3125,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       if (remItems.length > 0) {
         remText = remItems.slice(0, 2).map((x) => "○ " + x).join(" · ");
         if (remItems.length > 2) remText += " (и ещё " + (remItems.length - 2) + ")";
+      } else if (!isCompleted && hasEmptyPlan) {
+        remText = "План этапов ещё не составлен — автор заполнит карту при старте работы.";
       } else if (doneItems.length > 0 && defItems.length > 0) {
         remText = "Оставшихся задач нет · отложено с причиной: " + defItems.length;
       } else if (doneItems.length > 0) {
@@ -2724,13 +3148,578 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       };
     }
 
+    function parseProjectStagesLines(raw) {
+      return String(raw || "")
+        .split("\\n")
+        .map((line) => line.trim().split(/\\s+/).filter(Boolean).join(" "))
+        .filter(Boolean);
+    }
+
+    function buildCreatePayloadAndSig(mode) {
+      if (mode === "project") {
+        const d = createDrafts.project;
+        const title = String(d.title || "").trim();
+        const goal = String(d.goal || "").trim();
+        const stages = parseProjectStagesLines(d.stages);
+        const initMsg = String(d.initialMessage || "").trim();
+        const payload = {
+          created_by: "operator",
+          title: title,
+          goal: goal,
+          remaining_items: stages
+        };
+        if (initMsg) payload.initial_message = initMsg;
+        const sig = JSON.stringify({
+          mode: "project",
+          title: title,
+          goal: goal,
+          stages: stages,
+          initMsg: initMsg
+        });
+        return { valid: Boolean(title && goal), payload: payload, sig: sig };
+      }
+      const rd = createDrafts.room;
+      const rTitle = String(rd.title || "").trim();
+      const rSubtask = String(rd.subtask || "").trim();
+      const rMsg = String(rd.initialMessage || "").trim();
+      const rPayload = {
+        created_by: "operator",
+        title: rTitle
+      };
+      if (rSubtask) rPayload.subtask = rSubtask;
+      if (rMsg) rPayload.initial_message = rMsg;
+      const rSig = JSON.stringify({
+        mode: "room",
+        title: rTitle,
+        subtask: rSubtask,
+        initMsg: rMsg
+      });
+      return { valid: Boolean(rTitle), payload: rPayload, sig: rSig };
+    }
+
+    function isCreateDraftDirty(mode) {
+      if (mode === "project") {
+        const d = createDrafts.project;
+        return Boolean(d.title.trim() || d.goal.trim() || d.stages.trim() || d.initialMessage.trim());
+      }
+      const rd = createDrafts.room;
+      return Boolean(rd.title.trim() || rd.subtask.trim() || rd.initialMessage.trim());
+    }
+
+    function openCreateForm(mode) {
+      createFormMode = mode === "room" ? "room" : "project";
+      createFormOpen = true;
+      render();
+      const targetInputId = createFormMode === "project" ? "createProjTitleInput" : "createRoomTitleInput";
+      const inp = document.getElementById(targetInputId);
+      if (inp && !inp.disabled) inp.focus();
+    }
+
+    async function submitCreateForm(mode) {
+      const targetMode = mode === "room" ? "room" : "project";
+      if (creatingByMode[targetMode]) return;
+      const built = buildCreatePayloadAndSig(targetMode);
+      if (!built.valid) return;
+
+      const prevAttempt = pendingCreateAttemptByMode[targetMode];
+      const reqId = (prevAttempt && prevAttempt.sig === built.sig)
+        ? prevAttempt.reqId
+        : makeClientRequestId();
+      pendingCreateAttemptByMode[targetMode] = { sig: built.sig, reqId: reqId };
+      const sentSig = built.sig;
+      creatingByMode[targetMode] = true;
+      createErrorByMode[targetMode] = "";
+      render();
+
+      const endpoint = targetMode === "project" ? "/api/projects" : "/api/rooms";
+      const reqBody = Object.assign({}, built.payload, { request_id: reqId });
+      try {
+        const resp = await fetch(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(reqBody)
+        });
+        if (resp.status === 401) {
+          creatingByMode[targetMode] = false;
+          needsLogin = true;
+          render();
+          return;
+        }
+        let data = null;
+        let bodyReadFailed = false;
+        try {
+          data = await resp.json();
+        } catch (e) {
+          bodyReadFailed = true;
+          data = {};
+        }
+        creatingByMode[targetMode] = false;
+        if (!resp.ok) {
+          if (resp.status >= 400 && resp.status < 500 && resp.status !== 409) {
+            const curAtt = pendingCreateAttemptByMode[targetMode];
+            if (curAtt && curAtt.reqId === reqId) {
+              pendingCreateAttemptByMode[targetMode] = null;
+            }
+          }
+          createErrorByMode[targetMode] = (data && data.error) || ("HTTP " + resp.status);
+          render();
+          return;
+        }
+        const createdObj = targetMode === "project" ? (data && data.project) : (data && data.room);
+        if (bodyReadFailed || !createdObj) {
+          createErrorByMode[targetMode] = "Ответ сервера оборвался — нажми ещё раз для безопасного повтора.";
+          render();
+          return;
+        }
+        if (targetMode === "project") {
+          upsertProjectSummary(createdObj);
+        } else {
+          upsertRoomSummary(createdObj);
+        }
+
+        const curAttNow = pendingCreateAttemptByMode[targetMode];
+        const attemptStillMatches = Boolean(curAttNow && curAttNow.reqId === reqId);
+        if (attemptStillMatches) {
+          pendingCreateAttemptByMode[targetMode] = null;
+        }
+        const draftStillMatches = buildCreatePayloadAndSig(targetMode).sig === sentSig;
+        if (attemptStillMatches && draftStillMatches) {
+          if (targetMode === "project") {
+            createDrafts.project = { title: "", goal: "", stages: "", initialMessage: "" };
+          } else {
+            createDrafts.room = { title: "", subtask: "", initialMessage: "" };
+          }
+          createErrorByMode[targetMode] = "";
+        }
+
+        const otherMode = targetMode === "project" ? "room" : "project";
+        const otherModeBusyOrDirty = Boolean(creatingByMode[otherMode] || isCreateDraftDirty(otherMode));
+        const stillOnOverview = !currentRouteProjectId() && !currentRouteRoomId() && !needsLogin;
+        const userSwitchedToOtherWork = createFormMode !== targetMode && otherModeBusyOrDirty;
+        if (stillOnOverview && attemptStillMatches && draftStillMatches && !userSwitchedToOtherWork) {
+          createFormOpen = false;
+          if (targetMode === "project") {
+            activeProjectDetail = createdObj;
+            navigateToProject(createdObj.project_id);
+          } else {
+            activeRoomDetail = createdObj;
+            navigateTo(createdObj.room_id);
+          }
+          return;
+        }
+        if (attemptStillMatches && draftStillMatches && !otherModeBusyOrDirty) {
+          createFormOpen = false;
+        }
+        render();
+      } catch (e) {
+        creatingByMode[targetMode] = false;
+        createErrorByMode[targetMode] = "Ошибка сети — нажми ещё раз для безопасного повтора.";
+        render();
+      }
+    }
+
+    function renderCreatePanel() {
+      const mode = createFormMode === "room" ? "room" : "project";
+      const isSending = Boolean(creatingByMode[mode]);
+      const panel = document.createElement("form");
+      panel.id = "overviewCreatePanel";
+      panel.className = "create-panel";
+
+      const head = document.createElement("div");
+      head.className = "create-panel-head";
+
+      const modeTabs = document.createElement("div");
+      modeTabs.className = "create-mode-tabs";
+
+      const tabProj = document.createElement("button");
+      tabProj.type = "button";
+      tabProj.id = "createModeProjectTab";
+      tabProj.className = "create-mode-tab" + (mode === "project" ? " active" : "");
+      tabProj.textContent = "Проект (/p/…)";
+      tabProj.addEventListener("click", () => {
+        createFormMode = "project";
+        render();
+      });
+
+      const tabRoom = document.createElement("button");
+      tabRoom.type = "button";
+      tabRoom.id = "createModeRoomTab";
+      tabRoom.className = "create-mode-tab" + (mode === "room" ? " active" : "");
+      tabRoom.textContent = "Разовая сессия (/r/…)";
+      tabRoom.addEventListener("click", () => {
+        createFormMode = "room";
+        render();
+      });
+      modeTabs.append(tabProj, tabRoom);
+
+      const closeBtn = document.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.id = "closeCreatePanelBtn";
+      closeBtn.className = "composer-collapse-btn";
+      closeBtn.style.display = "inline-block";
+      closeBtn.textContent = "Закрыть";
+      closeBtn.addEventListener("click", () => {
+        createFormOpen = false;
+        render();
+      });
+      head.append(modeTabs, closeBtn);
+
+      const desc = document.createElement("div");
+      desc.className = "create-mode-desc";
+      desc.textContent = mode === "project"
+        ? "Многоэтапная работа под одной постоянной ссылкой /p/<id>: карта «Сделано / Осталось» и автоматические связанные сессии ревью по ходу реализации."
+        : "Одна отдельная сессия кросс-ревью /r/<id> для быстрой проверки задачи, PR, плана или выводов без проектной карты.";
+
+      const grid = document.createElement("div");
+      grid.className = "create-form-grid";
+
+      const submitBtn = document.createElement("button");
+      submitBtn.type = "submit";
+      submitBtn.id = "submitCreateBtn";
+      submitBtn.className = "create-btn-primary";
+
+      function syncCreateSubmitState() {
+        const curSending = Boolean(creatingByMode[mode]);
+        const built = buildCreatePayloadAndSig(mode);
+        const prevAtt = pendingCreateAttemptByMode[mode];
+        if (prevAtt && prevAtt.sig !== built.sig) {
+          pendingCreateAttemptByMode[mode] = null;
+        }
+        submitBtn.disabled = curSending || !built.valid;
+        if (curSending) {
+          submitBtn.textContent = "Создание...";
+        } else {
+          submitBtn.textContent = mode === "project" ? "Создать проект" : "Создать сессию";
+        }
+      }
+
+      function attachSubmitShortcut(el) {
+        el.addEventListener("keydown", (ev) => {
+          if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
+            ev.preventDefault();
+            submitCreateForm(mode);
+          }
+        });
+      }
+
+      if (mode === "project") {
+        const d = createDrafts.project;
+
+        const fTitle = document.createElement("div");
+        fTitle.className = "create-field";
+        const lTitle = document.createElement("label");
+        lTitle.className = "create-label";
+        lTitle.textContent = "Название проекта *";
+        const iTitle = document.createElement("input");
+        iTitle.type = "text";
+        iTitle.id = "createProjTitleInput";
+        iTitle.className = "create-input";
+        iTitle.placeholder = "Например: Новая система биллинга";
+        iTitle.value = d.title;
+        iTitle.disabled = isSending;
+        iTitle.addEventListener("input", () => {
+          if (iTitle.disabled) return;
+          createDrafts.project.title = iTitle.value;
+          syncCreateSubmitState();
+        });
+        attachSubmitShortcut(iTitle);
+        fTitle.append(lTitle, iTitle);
+
+        const fGoal = document.createElement("div");
+        fGoal.className = "create-field";
+        const lGoal = document.createElement("label");
+        lGoal.className = "create-label";
+        lGoal.textContent = "Цель проекта *";
+        const iGoal = document.createElement("input");
+        iGoal.type = "text";
+        iGoal.id = "createProjGoalInput";
+        iGoal.className = "create-input";
+        iGoal.placeholder = "Какой итоговый результат должен быть достигнут";
+        iGoal.value = d.goal;
+        iGoal.disabled = isSending;
+        iGoal.addEventListener("input", () => {
+          if (iGoal.disabled) return;
+          createDrafts.project.goal = iGoal.value;
+          syncCreateSubmitState();
+        });
+        attachSubmitShortcut(iGoal);
+        fGoal.append(lGoal, iGoal);
+
+        const fStages = document.createElement("div");
+        fStages.className = "create-field";
+        const lStages = document.createElement("label");
+        lStages.className = "create-label";
+        lStages.textContent = "Стартовые этапы плана (необязательно, по одному в строке)";
+        const iStages = document.createElement("textarea");
+        iStages.id = "createProjStagesInput";
+        iStages.className = "create-textarea";
+        iStages.placeholder = "Можно оставить пустым — модель-автор сама составит карту «Сделано / Осталось» при подключении";
+        iStages.value = d.stages;
+        iStages.disabled = isSending;
+        iStages.addEventListener("input", () => {
+          if (iStages.disabled) return;
+          createDrafts.project.stages = iStages.value;
+          syncCreateSubmitState();
+        });
+        attachSubmitShortcut(iStages);
+        fStages.append(lStages, iStages);
+
+        const fMsg = document.createElement("div");
+        fMsg.className = "create-field";
+        const lMsg = document.createElement("label");
+        lMsg.className = "create-label";
+        lMsg.textContent = "Вводное сообщение моделям (необязательно)";
+        const iMsg = document.createElement("textarea");
+        iMsg.id = "createProjMsgInput";
+        iMsg.className = "create-textarea";
+        iMsg.placeholder = "Общий контекст, ограничения или @author / @reviewer...";
+        iMsg.value = d.initialMessage;
+        iMsg.disabled = isSending;
+        iMsg.addEventListener("input", () => {
+          if (iMsg.disabled) return;
+          createDrafts.project.initialMessage = iMsg.value;
+          syncCreateSubmitState();
+        });
+        attachSubmitShortcut(iMsg);
+        fMsg.append(lMsg, iMsg);
+
+        grid.append(fTitle, fGoal, fStages, fMsg);
+      } else {
+        const rd = createDrafts.room;
+
+        const fTitle = document.createElement("div");
+        fTitle.className = "create-field";
+        const lTitle = document.createElement("label");
+        lTitle.className = "create-label";
+        lTitle.textContent = "Название сессии / задачи *";
+        const iTitle = document.createElement("input");
+        iTitle.type = "text";
+        iTitle.id = "createRoomTitleInput";
+        iTitle.className = "create-input";
+        iTitle.placeholder = "Например: Проверка миграции индексов";
+        iTitle.value = rd.title;
+        iTitle.disabled = isSending;
+        iTitle.addEventListener("input", () => {
+          if (iTitle.disabled) return;
+          createDrafts.room.title = iTitle.value;
+          syncCreateSubmitState();
+        });
+        attachSubmitShortcut(iTitle);
+        fTitle.append(lTitle, iTitle);
+
+        const fSub = document.createElement("div");
+        fSub.className = "create-field";
+        const lSub = document.createElement("label");
+        lSub.className = "create-label";
+        lSub.textContent = "Стартовая подзадача (необязательно)";
+        const iSub = document.createElement("input");
+        iSub.type = "text";
+        iSub.id = "createRoomSubtaskInput";
+        iSub.className = "create-input";
+        iSub.placeholder = "Например: Разбор плана и краевых случаев";
+        iSub.value = rd.subtask;
+        iSub.disabled = isSending;
+        iSub.addEventListener("input", () => {
+          if (iSub.disabled) return;
+          createDrafts.room.subtask = iSub.value;
+          syncCreateSubmitState();
+        });
+        attachSubmitShortcut(iSub);
+        fSub.append(lSub, iSub);
+
+        const fMsg = document.createElement("div");
+        fMsg.className = "create-field is-full";
+        const lMsg = document.createElement("label");
+        lMsg.className = "create-label";
+        lMsg.textContent = "Вводное сообщение моделям (необязательно)";
+        const iMsg = document.createElement("textarea");
+        iMsg.id = "createRoomMsgInput";
+        iMsg.className = "create-textarea";
+        iMsg.placeholder = "Контекст задачи или вопрос для обеих моделей (@author / @reviewer)...";
+        iMsg.value = rd.initialMessage;
+        iMsg.disabled = isSending;
+        iMsg.addEventListener("input", () => {
+          if (iMsg.disabled) return;
+          createDrafts.room.initialMessage = iMsg.value;
+          syncCreateSubmitState();
+        });
+        attachSubmitShortcut(iMsg);
+        fMsg.append(lMsg, iMsg);
+
+        grid.append(fTitle, fSub, fMsg);
+      }
+
+      syncCreateSubmitState();
+
+      const foot = document.createElement("div");
+      foot.className = "create-foot";
+      const errDiv = document.createElement("div");
+      errDiv.id = "createFormError";
+      errDiv.className = "composer-err";
+      errDiv.textContent = createErrorByMode[mode] || "";
+
+      const actions = document.createElement("div");
+      actions.className = "create-foot-actions";
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "back-btn";
+      cancelBtn.textContent = "Отмена";
+      cancelBtn.addEventListener("click", () => {
+        createFormOpen = false;
+        render();
+      });
+      actions.append(cancelBtn, submitBtn);
+      foot.append(errDiv, actions);
+
+      panel.addEventListener("submit", (ev) => {
+        ev.preventDefault();
+        submitCreateForm(mode);
+      });
+
+      panel.append(head, desc, grid, foot);
+      return panel;
+    }
+
+    function describeLinkedSessionChip(sess) {
+      const rNum = Number(sess.review_number || 1);
+      const baseLabel = "Сессия № " + rNum + (sess.is_final_review ? " (финал)" : "");
+      const turnsSuffix = " · " + Number(sess.turn_count || 0) + " пер.";
+      if (sess.ball === "done") {
+        if (isReviewerApprovedDone(sess)) {
+          return {
+            cls: "is-done-approved",
+            text: baseLabel + " · Одобрено ✓" + turnsSuffix
+          };
+        }
+        const lt = sess.latest_turn;
+        if (lt && lt.actor === "developer" && lt.action === "done") {
+          return {
+            cls: "is-done-author",
+            text: baseLabel + " · Закрыто автором" + turnsSuffix
+          };
+        }
+        return {
+          cls: "",
+          text: baseLabel + " · Закрыта" + turnsSuffix
+        };
+      }
+      const bInfo = describeBall(sess);
+      return {
+        cls: bInfo.tone,
+        text: baseLabel + " · " + bInfo.badge + turnsSuffix
+      };
+    }
+
+    function makeOnboardingInvitesCard(opts) {
+      const isProject = Boolean(opts.isProject);
+      const fullUrl = opts.fullUrl;
+      const devClient = String(opts.developerClient || "").trim();
+      const revClient = String(opts.reviewerClient || "").trim();
+
+      const card = document.createElement("div");
+      card.id = "onboardingInvitesCard";
+      card.className = "onboarding-card";
+
+      const head = document.createElement("div");
+      head.className = "onboarding-head";
+      const title = document.createElement("h2");
+      title.className = "onboarding-title";
+      title.textContent = "Подключение чатов моделей";
+      const sub = document.createElement("span");
+      sub.className = "onboarding-sub";
+      sub.textContent = "Передай готовый запрос в нужный чат — блок скроется, когда оба участника подключатся";
+      head.append(title, sub);
+
+      const grid = document.createElement("div");
+      grid.className = "onboarding-grid";
+
+      const authorPrompt = isProject
+        ? ("Подключись к проекту кросс-ревью как автор (join " + fullUrl + " --role author): веди карту этапов и по ходу реализации сам открывай связанные сессии ревью по постоянной ссылке " + fullUrl)
+        : ("Подключись к сессии кросс-ревью как автор (join " + fullUrl + " --role author) и отправь решение на проверку по ссылке " + fullUrl);
+      const reviewerPrompt = isProject
+        ? ("Подключись к проекту кросс-ревью как ревьюер (join " + fullUrl + " --role reviewer) и слушай связанные сессии ревью по постоянной ссылке " + fullUrl)
+        : ("Подключись к сессии кросс-ревью как ревьюер (join " + fullUrl + " --role reviewer) и слушай переходы по ссылке " + fullUrl);
+
+      const aSlot = document.createElement("div");
+      aSlot.className = "onboarding-slot" + (devClient ? " is-connected" : "");
+      const aTexts = document.createElement("div");
+      const aLab = document.createElement("div");
+      aLab.className = "onboarding-role-label";
+      aLab.textContent = "1. Чат автора (role: author)";
+      const aState = document.createElement("div");
+      aState.className = "onboarding-role-state";
+      aState.textContent = devClient ? ("✓ Подключён: " + devClient) : "Ожидает подключения автора";
+      aTexts.append(aLab, aState);
+      const aBtn = document.createElement("button");
+      aBtn.type = "button";
+      aBtn.id = "copyAuthorInviteBtn";
+      aBtn.className = "copy-btn";
+      aBtn.textContent = "Копировать запрос автору";
+      aBtn.addEventListener("click", () => {
+        copyTextToClipboard(authorPrompt, () => {
+          aBtn.textContent = "Скопировано ✓";
+          setTimeout(() => { aBtn.textContent = "Копировать запрос автору"; }, 1400);
+        });
+      });
+      aSlot.append(aTexts, aBtn);
+
+      const rSlot = document.createElement("div");
+      rSlot.className = "onboarding-slot" + (revClient ? " is-connected" : "");
+      const rTexts = document.createElement("div");
+      const rLab = document.createElement("div");
+      rLab.className = "onboarding-role-label";
+      rLab.textContent = "2. Чат ревьюера (role: reviewer)";
+      const rState = document.createElement("div");
+      rState.className = "onboarding-role-state";
+      rState.textContent = revClient ? ("✓ Подключён: " + revClient) : "Ожидает подключения ревьюера";
+      rTexts.append(rLab, rState);
+      const rBtn = document.createElement("button");
+      rBtn.type = "button";
+      rBtn.id = "copyReviewerInviteBtn";
+      rBtn.className = "copy-btn";
+      rBtn.textContent = "Копировать запрос ревьюеру";
+      rBtn.addEventListener("click", () => {
+        copyTextToClipboard(reviewerPrompt, () => {
+          rBtn.textContent = "Скопировано ✓";
+          setTimeout(() => { rBtn.textContent = "Копировать запрос ревьюеру"; }, 1400);
+        });
+      });
+      rSlot.append(rTexts, rBtn);
+
+      grid.append(aSlot, rSlot);
+      card.append(head, grid);
+      return card;
+    }
+
     function renderOverview(root) {
+      const linkedRoomsByProject = new Map();
+      rooms.forEach((r) => {
+        if (!r || !r.project_id) return;
+        const arr = linkedRoomsByProject.get(r.project_id) || [];
+        arr.push(r);
+        linkedRoomsByProject.set(r.project_id, arr);
+      });
+      projects.forEach((p) => {
+        if (!p || !p.project_id) return;
+        const arr = linkedRoomsByProject.get(p.project_id) || [];
+        [p.active_room, p.latest_room].concat(p.reviews || []).forEach((cand) => {
+          if (cand && cand.room_id && !arr.some((x) => x.room_id === cand.room_id)) {
+            arr.push(cand);
+          }
+        });
+        arr.sort(
+          (a, b) => (Number(b.review_number || 0) - Number(a.review_number || 0)) || ((b.created_at || 0) - (a.created_at || 0))
+        );
+        if (arr.length > 0) linkedRoomsByProject.set(p.project_id, arr);
+      });
+
       const standaloneRooms = rooms.filter((r) => !r.project_id);
       const activeRooms = standaloneRooms.filter((r) => r.ball !== "done");
       const activeProjects = projects.filter((p) => p.status !== "completed");
       const totalItemsCount = standaloneRooms.length + projects.length;
       const activeTotalCount = activeRooms.length + activeProjects.length;
-      const doneCount = totalItemsCount - activeTotalCount;
+      const doneProjectsCount = projects.length - activeProjects.length;
+      const doneRoomsCount = standaloneRooms.length - activeRooms.length;
 
       const pausedRoomsCount = activeRooms.filter((r) => r.ball === "operator_dev" || r.ball === "operator_rev").length;
       const pausedProjCount = activeProjects.filter((p) => {
@@ -2741,28 +3730,35 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
       const inProgressRooms = activeRooms.filter((r) => resolveWorkState(r) === "in_progress").length;
       const inProgressProjs = activeProjects.filter((p) => {
-        if (!p.active_room) return true;
-        return resolveWorkState(p.active_room) === "in_progress";
+        if (p.active_room) {
+          return resolveWorkState(p.active_room) === "in_progress";
+        }
+        const hasPlan = (p.done_items || []).length > 0
+          || (p.remaining_items || []).length > 0
+          || (p.deferred_items || []).length > 0;
+        return Boolean(p.developer_client) && hasPlan;
       }).length;
       const waitingPickupRooms = activeRooms.filter((r) => resolveWorkState(r) === "handed_off").length;
-      const waitingPickupProjs = activeProjects.filter((p) => p.active_room && resolveWorkState(p.active_room) === "handed_off").length;
+      const waitingPickupProjs = activeProjects.filter((p) => {
+        if (p.active_room) {
+          return resolveWorkState(p.active_room) === "handed_off";
+        }
+        const hasPlan = (p.done_items || []).length > 0
+          || (p.remaining_items || []).length > 0
+          || (p.deferred_items || []).length > 0;
+        return !p.developer_client || !hasPlan;
+      }).length;
 
-      const visibleRooms = overviewFilter === "active" ? activeRooms : standaloneRooms;
-      const visibleProjects = overviewFilter === "active" ? activeProjects : projects;
-      const combinedFeed = [];
-      visibleProjects.forEach((p) => {
-        combinedFeed.push({ kind: "project", isDone: p.status === "completed" ? 1 : 0, updatedAt: p.updated_at || 0, proj: p });
-      });
-      visibleRooms.forEach((r) => {
-        combinedFeed.push({ kind: "room", isDone: r.ball === "done" ? 1 : 0, updatedAt: r.updated_at || 0, room: r });
-      });
-      combinedFeed.sort((a, b) => (a.isDone - b.isDone) || (b.updatedAt - a.updatedAt));
+      const visibleProjects = sortProjects(overviewFilter === "active" ? activeProjects : projects);
+      const visibleRooms = sortRooms(overviewFilter === "active" ? activeRooms : standaloneRooms);
 
       const head = document.createElement("div");
       head.className = "section-head";
       const h1 = document.createElement("h1");
       h1.className = "section-title";
-      h1.textContent = overviewFilter === "active" ? "Активные ревью" : "Все чаты кросс-ревью";
+      h1.textContent = overviewFilter === "active"
+        ? "Активные ревью и проекты"
+        : "Все проекты и сессии кросс-ревью";
 
       const headRight = document.createElement("div");
       headRight.className = "section-head-right";
@@ -2783,6 +3779,24 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         headRight.appendChild(stats);
       }
 
+      const createGroup = document.createElement("div");
+      createGroup.className = "create-trigger-group";
+      const newProjBtn = document.createElement("button");
+      newProjBtn.type = "button";
+      newProjBtn.id = "openCreateProjectBtn";
+      newProjBtn.className = "create-btn-primary";
+      newProjBtn.textContent = "+ Новый проект";
+      newProjBtn.addEventListener("click", () => openCreateForm("project"));
+
+      const newRoomBtn = document.createElement("button");
+      newRoomBtn.type = "button";
+      newRoomBtn.id = "openCreateRoomBtn";
+      newRoomBtn.className = "create-btn-secondary";
+      newRoomBtn.textContent = "+ Разовая сессия";
+      newRoomBtn.addEventListener("click", () => openCreateForm("room"));
+      createGroup.append(newProjBtn, newRoomBtn);
+      headRight.appendChild(createGroup);
+
       const filterBar = document.createElement("div");
       filterBar.className = "filter-tabs";
       const btnActive = document.createElement("button");
@@ -2799,7 +3813,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       btnAll.type = "button";
       btnAll.id = "filterAllBtn";
       btnAll.className = "filter-tab" + (overviewFilter === "all" ? " active" : "");
-      btnAll.textContent = "Все чаты (" + totalItemsCount + ")";
+      btnAll.textContent = "Все (" + totalItemsCount + ")";
       btnAll.addEventListener("click", () => {
         overviewFilter = "all";
         render();
@@ -2810,43 +3824,69 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       head.append(h1, headRight);
       root.appendChild(head);
 
-      if (totalItemsCount === 0) {
-        const empty = document.createElement("div");
-        empty.className = "empty-card";
-        empty.textContent = "Чатов пока нет. Попроси модель вести задачу или проект через кросс-ревью — она создаст комнату или проект и даст ссылку для второй модели.";
-        root.appendChild(empty);
-        return;
+      if (createFormOpen) {
+        root.appendChild(renderCreatePanel());
       }
 
-      if (combinedFeed.length === 0) {
-        const emptyActive = document.createElement("div");
-        emptyActive.className = "empty-card";
-        const msgSpan = document.createElement("span");
-        msgSpan.textContent = "Активных ревью сейчас нет (завершённых: " + doneCount + "). ";
-        const showAllBtn = document.createElement("button");
-        showAllBtn.type = "button";
-        showAllBtn.className = "copy-btn";
-        showAllBtn.textContent = "Показать все чаты";
-        showAllBtn.addEventListener("click", () => {
-          overviewFilter = "all";
-          render();
-        });
-        emptyActive.append(msgSpan, showAllBtn);
-        root.appendChild(emptyActive);
-        return;
-      }
+      // Zone 1: Projects (/p/<id>) with nested linked review sessions
+      const projZone = document.createElement("section");
+      projZone.id = "overviewProjectsZone";
+      projZone.className = "overview-zone";
+      const projZoneHead = document.createElement("div");
+      projZoneHead.className = "zone-head";
+      const projTitleWrap = document.createElement("div");
+      projTitleWrap.className = "zone-title-wrap";
+      const projH2 = document.createElement("h2");
+      projH2.className = "zone-title";
+      projH2.textContent = "Проекты";
+      const projCountPill = document.createElement("span");
+      projCountPill.className = "zone-count-pill";
+      projCountPill.textContent = overviewFilter === "active"
+        ? ("активных: " + activeProjects.length + (doneProjectsCount > 0 ? (" · завершено: " + doneProjectsCount) : ""))
+        : ("всего: " + projects.length);
+      projTitleWrap.append(projH2, projCountPill);
+      projZoneHead.appendChild(projTitleWrap);
+      projZone.appendChild(projZoneHead);
 
-      const list = document.createElement("div");
-      list.className = "room-list";
-
-      combinedFeed.forEach((entry) => {
-        if (entry.kind === "project") {
-          const proj = entry.proj;
+      if (visibleProjects.length === 0) {
+        const emptyProj = document.createElement("div");
+        emptyProj.className = "zone-empty-card";
+        const msg = document.createElement("span");
+        msg.textContent = projects.length === 0
+          ? "Проектов пока нет. Заведи проект для многоэтапной разработки с картой «Сделано / Осталось» и автоматическими связанными сессиями ревью."
+          : ("Активных проектов сейчас нет (завершённых: " + doneProjectsCount + ").");
+        const actWrap = document.createElement("div");
+        actWrap.className = "zone-empty-actions";
+        if (projects.length > 0 && overviewFilter === "active") {
+          const showAllP = document.createElement("button");
+          showAllP.type = "button";
+          showAllP.className = "copy-btn";
+          showAllP.textContent = "Показать завершённые (" + doneProjectsCount + ")";
+          showAllP.addEventListener("click", () => {
+            overviewFilter = "all";
+            render();
+          });
+          actWrap.appendChild(showAllP);
+        }
+        const addProjInline = document.createElement("button");
+        addProjInline.type = "button";
+        addProjInline.className = "create-btn-primary";
+        addProjInline.textContent = "+ Завести проект";
+        addProjInline.addEventListener("click", () => openCreateForm("project"));
+        actWrap.appendChild(addProjInline);
+        emptyProj.append(msg, actWrap);
+        projZone.appendChild(emptyProj);
+      } else {
+        const projList = document.createElement("div");
+        projList.className = "room-list";
+        visibleProjects.forEach((proj) => {
           const info = describeProjectStatus(proj);
           const sum = describeProjectOverviewSummary(proj);
           const ar = proj.active_room;
+          const linkedSessions = linkedRoomsByProject.get(proj.project_id) || [];
 
           const card = document.createElement("div");
+          card.id = "projectCard_" + proj.project_id;
           card.className = "room-card" + (info.tone === "tone-op" && proj.status !== "completed" ? " is-op" : "");
           card.addEventListener("click", () => navigateToProject(proj.project_id));
 
@@ -2855,7 +3895,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
           const titleWrap = document.createElement("div");
           titleWrap.className = "room-title-wrap";
-          const title = document.createElement("h2");
+          const title = document.createElement("h3");
           title.className = "room-title";
           populateProjectHeadingNode(title, proj, true);
           const meta = document.createElement("div");
@@ -2878,7 +3918,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           const bTime = document.createElement("span");
           bTime.className = "ball-badge-time mono ball-chip-who";
           if (proj.status === "completed") {
-            bTime.textContent = "(ревью: " + proj.review_count + ")";
+            bTime.textContent = "(сессий: " + proj.review_count + ")";
           } else {
             bTime.classList.add("js-elapsed");
             bTime.dataset.since = String(info.since || "");
@@ -2889,6 +3929,46 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
           const grid = makeSummaryGrid(sum.leftLabel, sum.leftText, sum.rightLabel, sum.rightText);
           card.append(top, grid);
+
+          const linkedBox = document.createElement("div");
+          linkedBox.className = "linked-sessions-box";
+          const linkedHead = document.createElement("div");
+          linkedHead.className = "linked-sessions-head";
+          linkedHead.textContent = "Связанные сессии кросс-ревью (" + linkedSessions.length + ")";
+          linkedBox.appendChild(linkedHead);
+
+          if (linkedSessions.length === 0) {
+            const linkedEmpty = document.createElement("div");
+            linkedEmpty.className = "linked-sessions-empty";
+            linkedEmpty.textContent = proj.status === "completed"
+              ? "Проект завершён без открытия сессий ревью."
+              : "Сессий пока нет — модель-автор сама откроет Сессию № 1, когда этап будет готов к ревью.";
+            linkedBox.appendChild(linkedEmpty);
+          } else {
+            const chipsRow = document.createElement("div");
+            chipsRow.className = "linked-sessions-list";
+            linkedSessions.forEach((sess) => {
+              const chipMeta = describeLinkedSessionChip(sess);
+              const chipBtn = document.createElement("button");
+              chipBtn.type = "button";
+              chipBtn.id = "linkedSessionChip_" + proj.project_id + "_" + (sess.review_number || sess.room_id);
+              chipBtn.className = "linked-session-chip" + (chipMeta.cls ? (" " + chipMeta.cls) : "");
+              const sDot = document.createElement("span");
+              sDot.className = "linked-session-dot";
+              const sTxt = document.createElement("span");
+              sTxt.textContent = chipMeta.text;
+              chipBtn.append(sDot, sTxt);
+              chipBtn.addEventListener("click", (ev) => {
+                if (ev && typeof ev.stopPropagation === "function") {
+                  ev.stopPropagation();
+                }
+                navigateToProject(proj.project_id, sess.room_id);
+              });
+              chipsRow.appendChild(chipBtn);
+            });
+            linkedBox.appendChild(chipsRow);
+          }
+          card.appendChild(linkedBox);
 
           const latestOp = proj.latest_operator_message;
           if (latestOp) {
@@ -2905,86 +3985,140 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           const foot = document.createElement("div");
           foot.className = "room-foot";
           const fLeft = document.createElement("span");
-          fLeft.textContent = "Обновлено в " + formatClock(proj.updated_at) + " · ревью проведено: " + proj.review_count;
+          fLeft.textContent = "Обновлено в " + formatClock(proj.updated_at) + " · связанных сессий: " + proj.review_count;
           const fRight = document.createElement("span");
           fRight.className = "drill-link";
           fRight.textContent = "Открыть проект →";
           foot.append(fLeft, fRight);
 
           card.appendChild(foot);
-          list.appendChild(card);
-          return;
+          projList.appendChild(card);
+        });
+        projZone.appendChild(projList);
+      }
+      root.appendChild(projZone);
+
+      // Zone 2: Standalone Cross-Review Sessions (/r/<id> with project_id == null)
+      const sessZone = document.createElement("section");
+      sessZone.id = "overviewSessionsZone";
+      sessZone.className = "overview-zone";
+      const sessZoneHead = document.createElement("div");
+      sessZoneHead.className = "zone-head";
+      const sessTitleWrap = document.createElement("div");
+      sessTitleWrap.className = "zone-title-wrap";
+      const sessH2 = document.createElement("h2");
+      sessH2.className = "zone-title";
+      sessH2.textContent = "Отдельные сессии";
+      const sessCountPill = document.createElement("span");
+      sessCountPill.className = "zone-count-pill";
+      sessCountPill.textContent = overviewFilter === "active"
+        ? ("активных: " + activeRooms.length + (doneRoomsCount > 0 ? (" · завершено: " + doneRoomsCount) : ""))
+        : ("всего: " + standaloneRooms.length);
+      sessTitleWrap.append(sessH2, sessCountPill);
+      sessZoneHead.appendChild(sessTitleWrap);
+      sessZone.appendChild(sessZoneHead);
+
+      if (visibleRooms.length === 0) {
+        const emptySess = document.createElement("div");
+        emptySess.className = "zone-empty-card";
+        const sMsg = document.createElement("span");
+        sMsg.textContent = standaloneRooms.length === 0
+          ? "Отдельных сессий пока нет. Заведи разовую сессию для быстрой проверки задачи, плана или PR."
+          : ("Активных отдельных сессий сейчас нет (завершённых: " + doneRoomsCount + ").");
+        const sActWrap = document.createElement("div");
+        sActWrap.className = "zone-empty-actions";
+        if (standaloneRooms.length > 0 && overviewFilter === "active") {
+          const showAllR = document.createElement("button");
+          showAllR.type = "button";
+          showAllR.className = "copy-btn";
+          showAllR.textContent = "Показать завершённые (" + doneRoomsCount + ")";
+          showAllR.addEventListener("click", () => {
+            overviewFilter = "all";
+            render();
+          });
+          sActWrap.appendChild(showAllR);
         }
+        const addRoomInline = document.createElement("button");
+        addRoomInline.type = "button";
+        addRoomInline.className = "create-btn-secondary";
+        addRoomInline.textContent = "+ Завести разовую сессию";
+        addRoomInline.addEventListener("click", () => openCreateForm("room"));
+        sActWrap.appendChild(addRoomInline);
+        emptySess.append(sMsg, sActWrap);
+        sessZone.appendChild(emptySess);
+      } else {
+        const list = document.createElement("div");
+        list.className = "room-list";
+        visibleRooms.forEach((room) => {
+          const info = describeBall(room);
+          const sum = describeOverviewSummary(room);
 
-        const room = entry.room;
-        const info = describeBall(room);
-        const sum = describeOverviewSummary(room);
+          const card = document.createElement("div");
+          card.id = "roomCard_" + room.room_id;
+          card.className = "room-card" + (info.tone === "tone-op" && room.ball !== "done" ? " is-op" : "");
+          card.addEventListener("click", () => navigateTo(room.room_id));
 
-        const card = document.createElement("div");
-        card.className = "room-card" + (info.tone === "tone-op" && room.ball !== "done" ? " is-op" : "");
-        card.addEventListener("click", () => navigateTo(room.room_id));
+          const top = document.createElement("div");
+          top.className = "room-top";
 
-        const top = document.createElement("div");
-        top.className = "room-top";
+          const titleWrap = document.createElement("div");
+          titleWrap.className = "room-title-wrap";
+          const title = document.createElement("h3");
+          title.className = "room-title";
+          populateChatHeadingNode(title, room);
+          const meta = document.createElement("div");
+          meta.className = "room-meta";
+          makeRoleBadgesNodes(room).forEach((b) => meta.appendChild(b));
+          titleWrap.append(title, meta);
 
-        const titleWrap = document.createElement("div");
-        titleWrap.className = "room-title-wrap";
-        const title = document.createElement("h2");
-        title.className = "room-title";
-        populateChatHeadingNode(title, room);
-        const meta = document.createElement("div");
-        meta.className = "room-meta";
-        makeRoleBadgesNodes(room).forEach((b) => meta.appendChild(b));
-        titleWrap.append(title, meta);
-
-        const badge = document.createElement("div");
-        badge.className = "ball-badge " + info.tone;
-        const dot = document.createElement("span");
-        dot.className = "ball-chip-dot" + (info.hollowDot ? " is-hollow" : "");
-        const bText = document.createElement("span");
-        bText.className = "ball-chip-who";
-        bText.textContent = info.badge;
-        const bTime = document.createElement("span");
-        bTime.className = "ball-badge-time mono ball-chip-who";
-        if (room.ball === "done") {
-          bTime.textContent = "(" + room.turn_count + " пер.)";
-        } else {
-          bTime.classList.add("js-elapsed");
-          bTime.dataset.since = String(info.since || "");
-          bTime.textContent = "(" + formatDuration(info.since) + ")";
-        }
-        badge.append(dot, bText, bTime);
-        top.append(titleWrap, badge);
-
-        const grid = makeSummaryGrid(sum.leftLabel, sum.leftText, sum.rightLabel, sum.rightText);
-
-        card.append(top, grid);
-
-        const latestOp = room.latest_operator_message;
-        if (latestOp && Number(latestOp.after_turn_seq || 0) >= Number(room.turn_count || 0)) {
-          const isTimeoutMsg = latestOp.kind === "opponent_timeout";
-          if (!isTimeoutMsg || room.opponent_timed_out) {
-            const opStrip = document.createElement("div");
-            opStrip.className = "op-note-strip" + (isTimeoutMsg ? " is-timeout-strip" : "");
-            opStrip.textContent = (isTimeoutMsg ? "Автопроверка: " : "Твоё сообщение моделям: ") + String(latestOp.text || "").replace(/\\s+/g, " ");
-            card.appendChild(opStrip);
+          const badge = document.createElement("div");
+          badge.className = "ball-badge " + info.tone;
+          const dot = document.createElement("span");
+          dot.className = "ball-chip-dot" + (info.hollowDot ? " is-hollow" : "");
+          const bText = document.createElement("span");
+          bText.className = "ball-chip-who";
+          bText.textContent = info.badge;
+          const bTime = document.createElement("span");
+          bTime.className = "ball-badge-time mono ball-chip-who";
+          if (room.ball === "done") {
+            bTime.textContent = "(" + room.turn_count + " пер.)";
+          } else {
+            bTime.classList.add("js-elapsed");
+            bTime.dataset.since = String(info.since || "");
+            bTime.textContent = "(" + formatDuration(info.since) + ")";
           }
-        }
+          badge.append(dot, bText, bTime);
+          top.append(titleWrap, badge);
 
-        const foot = document.createElement("div");
-        foot.className = "room-foot";
-        const fLeft = document.createElement("span");
-        fLeft.textContent = "Обновлено в " + formatClock(room.updated_at) + " · переходов: " + room.turn_count;
-        const fRight = document.createElement("span");
-        fRight.className = "drill-link";
-        fRight.textContent = "Открыть переписку →";
-        foot.append(fLeft, fRight);
+          const grid = makeSummaryGrid(sum.leftLabel, sum.leftText, sum.rightLabel, sum.rightText);
+          card.append(top, grid);
 
-        card.appendChild(foot);
-        list.appendChild(card);
-      });
+          const latestOp = room.latest_operator_message;
+          if (latestOp && Number(latestOp.after_turn_seq || 0) >= Number(room.turn_count || 0)) {
+            const isTimeoutMsg = latestOp.kind === "opponent_timeout";
+            if (!isTimeoutMsg || room.opponent_timed_out) {
+              const opStrip = document.createElement("div");
+              opStrip.className = "op-note-strip" + (isTimeoutMsg ? " is-timeout-strip" : "");
+              opStrip.textContent = (isTimeoutMsg ? "Автопроверка: " : "Твоё сообщение моделям: ") + String(latestOp.text || "").replace(/\\s+/g, " ");
+              card.appendChild(opStrip);
+            }
+          }
 
-      root.appendChild(list);
+          const foot = document.createElement("div");
+          foot.className = "room-foot";
+          const fLeft = document.createElement("span");
+          fLeft.textContent = "Обновлено в " + formatClock(room.updated_at) + " · переходов: " + room.turn_count;
+          const fRight = document.createElement("span");
+          fRight.className = "drill-link";
+          fRight.textContent = "Открыть переписку →";
+          foot.append(fLeft, fRight);
+
+          card.appendChild(foot);
+          list.appendChild(card);
+        });
+        sessZone.appendChild(list);
+      }
+      root.appendChild(sessZone);
     }
 
     function renderRoom(root, roomId) {
@@ -3118,6 +4252,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       banner.append(bLeft, bRight);
       headerCard.append(h1, banner);
       headerArea.appendChild(headerCard);
+      if (!isDone && (!room.developer_client || !room.reviewer_client)) {
+        headerArea.appendChild(makeOnboardingInvitesCard({
+          isProject: false,
+          fullUrl: fullUrl,
+          developerClient: room.developer_client,
+          reviewerClient: room.reviewer_client
+        }));
+      }
 
       if (historyLoadError) {
         const warn = document.createElement("div");
@@ -3720,12 +4862,21 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       doneCol.appendChild(doneLab);
       const doneList = document.createElement("div");
       doneList.className = "map-checklist";
+      const hasEmptyPlan = doneItems.length === 0 && remItems.length === 0 && defItems.length === 0;
       if (doneItems.length === 0) {
         const emptyD = document.createElement("div");
         emptyD.className = "section-sub";
-        emptyD.textContent = isCompleted
-          ? (defItems.length > 0 ? "Выполненных пунктов нет — задачи перенесены в отложенные." : "Выполненных пунктов нет.")
-          : "Пока нет завершённых этапов — автор ведёт разработку первого пункта.";
+        if (isCompleted) {
+          emptyD.textContent = defItems.length > 0
+            ? "Выполненных пунктов нет — задачи перенесены в отложенные."
+            : "Выполненных пунктов нет.";
+        } else if (!proj.developer_client) {
+          emptyD.textContent = "Автор ещё не подключился к проекту.";
+        } else if (hasEmptyPlan) {
+          emptyD.textContent = "Завершённых этапов пока нет.";
+        } else {
+          emptyD.textContent = "Пока нет завершённых этапов — автор ведёт разработку первого пункта.";
+        }
         doneList.appendChild(emptyD);
       } else {
         doneItems.forEach((itemTxt) => {
@@ -3753,7 +4904,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       if (remItems.length === 0) {
         const emptyR = document.createElement("div");
         emptyR.className = "section-sub";
-        if (doneItems.length > 0 && defItems.length === 0) {
+        if (!isCompleted && hasEmptyPlan) {
+          emptyR.textContent = "План этапов ещё не составлен — автор заполнит карту при старте работы.";
+        } else if (doneItems.length > 0 && defItems.length === 0) {
           emptyR.textContent = "Все запланированные пункты выполнены ✓";
         } else if (doneItems.length > 0 && defItems.length > 0) {
           emptyR.textContent = "Оставшихся задач нет (часть перенесена в отложенные)";
@@ -3927,6 +5080,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       banner.append(bLeft, bRight);
       headerCard.append(h1, banner);
       headerArea.appendChild(headerCard);
+      if (!isCompleted && (!proj.developer_client || !proj.reviewer_client)) {
+        headerArea.appendChild(makeOnboardingInvitesCard({
+          isProject: true,
+          fullUrl: fullUrl,
+          developerClient: proj.developer_client,
+          reviewerClient: proj.reviewer_client
+        }));
+      }
       headerArea.appendChild(makeProjectMapCard(proj));
 
       if (projectLoadError) {
@@ -4294,7 +5455,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       );
 
       let selectedRoomId = selectedProjectReviewByProject.get(proj.project_id) || null;
+      const hasFullDetailLoaded = Boolean(activeProjectDetail && activeProjectDetail.project_id === proj.project_id);
       if (selectedRoomId && !reviews.some((r) => r.room_id === selectedRoomId)) {
+        if (hasFullDetailLoaded) {
+          selectedProjectReviewByProject.delete(proj.project_id);
+        }
         selectedRoomId = null;
       }
       if (!selectedRoomId) {
@@ -4373,9 +5538,18 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       if (!selRoom) {
         const waitCard = document.createElement("div");
         waitCard.className = "empty-card";
-        waitCard.textContent = isCompleted
-          ? ("Проект завершён до открытия первого ревью." + (proj.completion_summary ? (" Итог: " + proj.completion_summary) : ""))
-          : ("Ревью в проекте пока не открывались — автор ведёт разработку по карте проекта выше. Ссылка /p/" + proj.project_id + " уже готова для передачи ревьюеру.");
+        const projHasPlan = (proj.done_items || []).length > 0
+          || (proj.remaining_items || []).length > 0
+          || (proj.deferred_items || []).length > 0;
+        if (isCompleted) {
+          waitCard.textContent = "Проект завершён до открытия первого ревью." + (proj.completion_summary ? (" Итог: " + proj.completion_summary) : "");
+        } else if (!proj.developer_client) {
+          waitCard.textContent = "Связанные сессии ревью пока не открывались — подключи чаты автора и ревьюера по постоянной ссылке /p/" + proj.project_id + ".";
+        } else if (!projHasPlan) {
+          waitCard.textContent = "Связанные сессии ревью пока не открывались — " + proj.developer_client + " составляет план этапов проекта.";
+        } else {
+          waitCard.textContent = "Ревью в проекте пока не открывались — автор ведёт разработку по карте проекта выше. Ссылка /p/" + proj.project_id + " уже готова для передачи ревьюеру.";
+        }
         feedArea.appendChild(waitCard);
         if (!showSideCol) workspace.append(headerArea, feedArea);
         else workspace.append(headerArea, sideCol, feedArea);
@@ -4409,6 +5583,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
       const secRight = document.createElement("div");
       secRight.className = "section-head-right";
+      const roomDirectBtn = document.createElement("button");
+      roomDirectBtn.type = "button";
+      roomDirectBtn.className = "copy-btn";
+      roomDirectBtn.textContent = "Сессия /r/" + selRoom.room_id + " →";
+      roomDirectBtn.addEventListener("click", () => navigateTo(selRoom.room_id));
+      secRight.appendChild(roomDirectBtn);
       const secSub = document.createElement("span");
       secSub.className = "section-sub";
       secSub.textContent = "Свежие записи сверху";
@@ -4560,9 +5740,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     function render() {
       const prevActive = document.activeElement;
-      const restoreComposer = Boolean(prevActive && prevActive.id === "operatorMsgInput");
-      const selStart = restoreComposer ? prevActive.selectionStart : null;
-      const selEnd = restoreComposer ? prevActive.selectionEnd : null;
+      const restoreId = (prevActive && prevActive.id && PRESERVED_FOCUS_IDS.has(prevActive.id))
+        ? prevActive.id
+        : null;
+      const selStart = restoreId ? prevActive.selectionStart : null;
+      const selEnd = restoreId ? prevActive.selectionEnd : null;
 
       renderTopBar();
       syncDocumentTitle();
@@ -4576,34 +5758,22 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const routeId = currentRouteRoomId();
       if (routeProjId) {
         renderProject(root, routeProjId);
-        if (restoreComposer) {
-          const nextInput = document.getElementById("operatorMsgInput");
-          if (nextInput && !nextInput.disabled) {
-            nextInput.focus();
-            if (typeof nextInput.setSelectionRange === "function" && selStart !== null && selEnd !== null) {
-              try { nextInput.setSelectionRange(selStart, selEnd); } catch (e) {}
-            }
-            if (typeof activeMentionRefreshFn === "function") {
-              activeMentionRefreshFn();
-            }
-          }
-        }
       } else if (routeId) {
         renderRoom(root, routeId);
-        if (restoreComposer) {
-          const nextInput = document.getElementById("operatorMsgInput");
-          if (nextInput && !nextInput.disabled) {
-            nextInput.focus();
-            if (typeof nextInput.setSelectionRange === "function" && selStart !== null && selEnd !== null) {
-              try { nextInput.setSelectionRange(selStart, selEnd); } catch (e) {}
-            }
-            if (typeof activeMentionRefreshFn === "function") {
-              activeMentionRefreshFn();
-            }
-          }
-        }
       } else {
         renderOverview(root);
+      }
+      if (restoreId) {
+        const nextInput = document.getElementById(restoreId);
+        if (nextInput && !nextInput.disabled) {
+          nextInput.focus();
+          if (typeof nextInput.setSelectionRange === "function" && selStart !== null && selEnd !== null) {
+            try { nextInput.setSelectionRange(selStart, selEnd); } catch (e) {}
+          }
+          if (restoreId === "operatorMsgInput" && typeof activeMentionRefreshFn === "function") {
+            activeMentionRefreshFn();
+          }
+        }
       }
     }
 

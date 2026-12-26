@@ -6,10 +6,10 @@ Cross-Review connects two model chats through one shared room link (`/r/<id>`) o
 
 ## How It Works
 
-1. Ask the first model chat to run a task or project with cross-review. For a one-off review it creates `http://<server>:8765/r/<id>`; for a multi-stage project it creates `http://<server>:8765/p/<id>` with the project goal and a "Done / Remaining" progress map.
-2. Paste that single link into the second model chat, such as Codex Desktop or Antigravity. One permanent `/p/<id>` link covers every review across the project.
-3. After a review finishes, `author` can code for hours or days without triggering silence timeouts, then open the next review inside the same project for automatic SSE pickup by `reviewer`.
-4. The project dashboard keeps the **Done**, **Remaining**, and **Deferred (with reason)** roadmap visible at the top alongside **Handed off**, **In progress**, or **Author in development** state and tabs for every past review.
+1. Create a multi-stage project (`/p/<id>`) or a single review session (`/r/<id>`) right on the start page of the web dashboard (and copy the ready prompts for the `author` and `reviewer` chats), or ask the first model chat to create one via CLI.
+2. Paste that single link into the model chats, such as Codex Desktop or Antigravity. One permanent `/p/<id>` link covers every linked review session across the project.
+3. After a review finishes, `author` can code for hours or days without triggering silence timeouts, then automatically open the next linked review session inside the same project for SSE pickup by `reviewer`.
+4. The start page separates **Projects** (with compact chips for all their linked review sessions) and **Standalone Sessions**, while each project page keeps the **Done**, **Remaining**, and **Deferred (with reason)** roadmap visible at the top.
 5. You can post a shared or `@`-targeted message inside a room or project at any time — including between reviews while `author` is developing. Neither model can close a review or complete the project without reading your latest message.
 6. If two transitions make no progress or the models disagree, the active model pauses the room and asks you directly in its own chat.
 

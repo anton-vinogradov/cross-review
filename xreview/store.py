@@ -957,13 +957,13 @@ class ReviewStore:
                         ball_updated_at
                     ),
                     CASE
-                        WHEN turn_count = 0 AND ball = 'developer' AND reviewer_client != ''
+                        WHEN turn_count = 0 AND ball = 'developer' AND developer_client != '' AND reviewer_client != ''
                         THEN COALESCE(
                             (
-                                SELECT MIN(e2.created_at)
+                                SELECT MAX(e2.created_at)
                                 FROM room_events e2
                                 WHERE e2.room_id = rooms.room_id
-                                  AND e2.event_type = 'reviewer_joined'
+                                  AND e2.event_type IN ('reviewer_joined', 'developer_joined')
                                   AND e2.created_at >= rooms.ball_updated_at
                             ),
                             ball_updated_at
@@ -1055,7 +1055,7 @@ class ReviewStore:
                 FROM rooms
                 WHERE ball IN ('developer', 'reviewer')
                   AND timeout_notified_activity_at IS NULL
-                  AND (ball = 'reviewer' OR turn_count > 0 OR reviewer_client != '')
+                  AND (ball = 'reviewer' OR turn_count > 0 OR (developer_client != '' AND reviewer_client != ''))
                 """
             ).fetchone()
             earliest = row["earliest"] if row is not None else None
@@ -1838,15 +1838,34 @@ class ReviewStore:
     ) -> dict[str, Any]:
         if require_auth:
             self.verify_token(token)
+        raw_created_by = payload.get("created_by")
+        is_operator_created = False
+        if raw_created_by is not None:
+            if not isinstance(raw_created_by, str) or raw_created_by.strip() not in (
+                "operator",
+                "author",
+                "developer",
+            ):
+                raise ValidationError("created_by must be 'operator' or 'author'")
+            is_operator_created = raw_created_by.strip() == "operator"
+
         title = _clean_required_line(payload.get("title"), "title", MAX_TITLE_CHARS)
         subtask = _clean_optional_text(payload.get("subtask"), "subtask", MAX_SUBTASK_CHARS)
         if subtask:
             subtask = " ".join(subtask.split())
-        developer_client = _clean_required_line(
-            payload.get("developer_client") or "Author",
-            "developer_client",
-            MAX_CLIENT_CHARS,
-        )
+        if is_operator_created:
+            raw_dev_client = _clean_optional_text(
+                payload.get("developer_client"),
+                "developer_client",
+                MAX_CLIENT_CHARS,
+            )
+            developer_client = " ".join(raw_dev_client.split()) if raw_dev_client else ""
+        else:
+            developer_client = _clean_required_line(
+                payload.get("developer_client") or "Author",
+                "developer_client",
+                MAX_CLIENT_CHARS,
+            )
         reviewer_client = _clean_optional_text(
             payload.get("reviewer_client"),
             "reviewer_client",
@@ -1854,6 +1873,30 @@ class ReviewStore:
         )
         if reviewer_client:
             reviewer_client = " ".join(reviewer_client.split())
+
+        initial_message = _clean_optional_text(
+            payload.get("initial_message"),
+            "initial_message",
+            MAX_OPERATOR_MSG_CHARS,
+        )
+        raw_init_msg_target = payload.get("initial_message_target")
+        explicit_init_msg_target: str | None = None
+        if raw_init_msg_target is not None:
+            explicit_init_msg_target = resolve_operator_message_target(
+                text="",
+                explicit_target=raw_init_msg_target,
+                developer_client="",
+                reviewer_client="",
+            )
+        init_msg_author = (
+            _clean_required_line(
+                payload.get("initial_message_author") or "Оператор",
+                "initial_message_author",
+                MAX_CLIENT_CHARS,
+            )
+            if initial_message
+            else "Оператор"
+        )
 
         explicit_id = payload.get("room_id")
         if explicit_id is not None:
@@ -1863,6 +1906,8 @@ class ReviewStore:
 
         create_req_id = _clean_optional_request_id(payload.get("request_id"))
         initial_turn = payload.get("initial_turn")
+        if is_operator_created and initial_turn is not None:
+            raise ValidationError("operator-created room cannot include initial_turn")
         parsed_initial: tuple[str, str, str, str, str] | None = None
         if initial_turn is not None:
             if not isinstance(initial_turn, dict):
@@ -1914,6 +1959,13 @@ class ReviewStore:
                 else None
             ),
         }
+        if is_operator_created:
+            base_create_fields["created_by"] = "operator"
+        if initial_message:
+            base_create_fields["initial_message"] = initial_message
+            base_create_fields["initial_message_author"] = init_msg_author
+            if explicit_init_msg_target is not None:
+                base_create_fields["initial_message_target"] = explicit_init_msg_target
         legacy_create_hash = _payload_digest(base_create_fields)
         if subtask:
             with_subtask = dict(base_create_fields)
@@ -1961,8 +2013,12 @@ class ReviewStore:
 
                 initial_ball = "developer"
                 turn_count = 0
-                claimed_seq: int | None = 0
-                claimed_at: float | None = now
+                if is_operator_created and not developer_client:
+                    claimed_seq: int | None = None
+                    claimed_at: float | None = None
+                else:
+                    claimed_seq = 0
+                    claimed_at = now
                 if parsed_initial is not None:
                     act = parsed_initial[0]
                     initial_ball = (
@@ -2031,6 +2087,46 @@ class ReviewStore:
                             details,
                             turn_req_id,
                             p_hash,
+                            now,
+                        ),
+                    )
+
+                if initial_message:
+                    init_msg_target = resolve_operator_message_target(
+                        text=initial_message,
+                        explicit_target=explicit_init_msg_target,
+                        developer_client=developer_client,
+                        reviewer_client=reviewer_client,
+                    )
+                    init_msg_req_id = (
+                        f"init-msg-{create_req_id}"[:128]
+                        if create_req_id
+                        else f"init-msg-{uuid.uuid4().hex}"
+                    )
+                    init_msg_hash = _payload_digest(
+                        {
+                            "v": 2,
+                            "author_name": init_msg_author,
+                            "explicit_target": explicit_init_msg_target,
+                            "text": initial_message,
+                        }
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO operator_messages (
+                            room_id, project_id, after_turn_seq, after_review_number,
+                            author_name, target_role, message_kind, text,
+                            request_id, payload_hash, created_at
+                        ) VALUES (?, NULL, ?, 0, ?, ?, 'operator', ?, ?, ?, ?)
+                        """,
+                        (
+                            room_id,
+                            turn_count,
+                            init_msg_author,
+                            init_msg_target,
+                            initial_message,
+                            init_msg_req_id,
+                            init_msg_hash,
                             now,
                         ),
                     )
@@ -3255,6 +3351,17 @@ class ReviewStore:
         """Create a multi-review project with an explicit roadmap (`goal`, `done_items`, `remaining_items`)."""
         if require_auth:
             self.verify_token(token)
+        raw_created_by = payload.get("created_by")
+        is_operator_created = False
+        if raw_created_by is not None:
+            if not isinstance(raw_created_by, str) or raw_created_by.strip() not in (
+                "operator",
+                "author",
+                "developer",
+            ):
+                raise ValidationError("created_by must be 'operator' or 'author'")
+            is_operator_created = raw_created_by.strip() == "operator"
+
         title = _clean_required_line(payload.get("title"), "title", MAX_TITLE_CHARS)
         goal = _clean_required_line(payload.get("goal"), "goal", MAX_GOAL_CHARS)
         done_items = (
@@ -3262,11 +3369,14 @@ class ReviewStore:
             if payload.get("done_items") is not None
             else []
         )
-        remaining_items = _clean_map_items(
-            payload.get("remaining_items"),
-            "remaining_items",
-            allow_empty=True,
-        )
+        if is_operator_created and payload.get("remaining_items") is None:
+            remaining_items: list[str] = []
+        else:
+            remaining_items = _clean_map_items(
+                payload.get("remaining_items"),
+                "remaining_items",
+                allow_empty=True,
+            )
         deferred_items = _clean_deferred_items(payload.get("deferred_items"))
 
         raw_final_rev = payload.get("final_review", False)
@@ -3274,14 +3384,26 @@ class ReviewStore:
             raise ValidationError("final_review must be a boolean")
 
         initial_turn = payload.get("initial_turn")
-        if initial_turn is None and not remaining_items:
-            raise ValidationError("remaining_items must contain at least one item when starting a project")
-        if not done_items and not remaining_items and not deferred_items:
-            raise ValidationError("project map must contain at least one item")
-        if raw_final_rev and len(remaining_items) > 0:
-            raise ValidationError(
-                "final_review requires remaining_items to be empty; move postponed tasks to deferred_items with a reason"
-            )
+        if is_operator_created:
+            if initial_turn is not None:
+                raise ValidationError("operator-created project cannot include initial_turn")
+            if raw_final_rev:
+                raise ValidationError("operator-created project cannot start with final_review=True")
+            if (done_items or deferred_items) and not remaining_items:
+                raise ValidationError(
+                    "initial project plan must include at least one item in remaining_items"
+                )
+        else:
+            if initial_turn is None and not remaining_items:
+                raise ValidationError(
+                    "remaining_items must contain at least one item when starting a project"
+                )
+            if not done_items and not remaining_items and not deferred_items:
+                raise ValidationError("project map must contain at least one item")
+            if raw_final_rev and len(remaining_items) > 0:
+                raise ValidationError(
+                    "final_review requires remaining_items to be empty; move postponed tasks to deferred_items with a reason"
+                )
 
         raw_init_subtask = _clean_optional_text(
             payload.get("subtask"),
@@ -3304,11 +3426,19 @@ class ReviewStore:
             if raw_stage
             else (remaining_items[0] if remaining_items else "")
         )
-        developer_client = _clean_required_line(
-            payload.get("developer_client") or "Author",
-            "developer_client",
-            MAX_CLIENT_CHARS,
-        )
+        if is_operator_created:
+            raw_dev_client = _clean_optional_text(
+                payload.get("developer_client"),
+                "developer_client",
+                MAX_CLIENT_CHARS,
+            )
+            developer_client = " ".join(raw_dev_client.split()) if raw_dev_client else ""
+        else:
+            developer_client = _clean_required_line(
+                payload.get("developer_client") or "Author",
+                "developer_client",
+                MAX_CLIENT_CHARS,
+            )
         reviewer_client = _clean_optional_text(
             payload.get("reviewer_client"),
             "reviewer_client",
@@ -3316,6 +3446,30 @@ class ReviewStore:
         )
         if reviewer_client:
             reviewer_client = " ".join(reviewer_client.split())
+
+        initial_message = _clean_optional_text(
+            payload.get("initial_message"),
+            "initial_message",
+            MAX_OPERATOR_MSG_CHARS,
+        )
+        raw_init_msg_target = payload.get("initial_message_target")
+        explicit_init_msg_target: str | None = None
+        if raw_init_msg_target is not None:
+            explicit_init_msg_target = resolve_operator_message_target(
+                text="",
+                explicit_target=raw_init_msg_target,
+                developer_client="",
+                reviewer_client="",
+            )
+        init_msg_author = (
+            _clean_required_line(
+                payload.get("initial_message_author") or "Оператор",
+                "initial_message_author",
+                MAX_CLIENT_CHARS,
+            )
+            if initial_message
+            else "Оператор"
+        )
 
         explicit_pid = payload.get("project_id")
         if explicit_pid is not None:
@@ -3363,34 +3517,40 @@ class ReviewStore:
                 init_req_id or create_req_id or f"init-{uuid.uuid4().hex}",
             )
 
-        create_hash = _payload_digest(
-            {
-                "op": "create_project",
-                "project_id": explicit_pid,
-                "room_id": explicit_rid,
-                "title": title,
-                "review_title": cleaned_rev_title or "",
-                "goal": goal,
-                "current_stage": current_stage,
-                "subtask": cleaned_init_subtask,
-                "developer_client": developer_client,
-                "reviewer_client": reviewer_client,
-                "done_items": done_items,
-                "remaining_items": remaining_items,
-                "deferred_items": deferred_items,
-                "final_review": raw_final_rev,
-                "initial_turn": (
-                    {
-                        "action": parsed_initial[0],
-                        "summary_primary": parsed_initial[1],
-                        "summary_next": parsed_initial[2],
-                        "details": parsed_initial[3],
-                    }
-                    if parsed_initial is not None
-                    else None
-                ),
-            }
-        )
+        create_hash_fields: dict[str, Any] = {
+            "op": "create_project",
+            "project_id": explicit_pid,
+            "room_id": explicit_rid,
+            "title": title,
+            "review_title": cleaned_rev_title or "",
+            "goal": goal,
+            "current_stage": current_stage,
+            "subtask": cleaned_init_subtask,
+            "developer_client": developer_client,
+            "reviewer_client": reviewer_client,
+            "done_items": done_items,
+            "remaining_items": remaining_items,
+            "deferred_items": deferred_items,
+            "final_review": raw_final_rev,
+            "initial_turn": (
+                {
+                    "action": parsed_initial[0],
+                    "summary_primary": parsed_initial[1],
+                    "summary_next": parsed_initial[2],
+                    "details": parsed_initial[3],
+                }
+                if parsed_initial is not None
+                else None
+            ),
+        }
+        if is_operator_created:
+            create_hash_fields["created_by"] = "operator"
+        if initial_message:
+            create_hash_fields["initial_message"] = initial_message
+            create_hash_fields["initial_message_author"] = init_msg_author
+            if explicit_init_msg_target is not None:
+                create_hash_fields["initial_message_target"] = explicit_init_msg_target
+        create_hash = _payload_digest(create_hash_fields)
 
         now = self._clock()
         replayed = False
@@ -3540,6 +3700,45 @@ class ReviewStore:
                             now,
                         ),
                     )
+                    if initial_message:
+                        init_msg_target = resolve_operator_message_target(
+                            text=initial_message,
+                            explicit_target=explicit_init_msg_target,
+                            developer_client=developer_client,
+                            reviewer_client=reviewer_client,
+                        )
+                        init_msg_req_id = (
+                            f"init-msg-{create_req_id}"[:128]
+                            if create_req_id
+                            else f"init-msg-{uuid.uuid4().hex}"
+                        )
+                        init_msg_hash = _payload_digest(
+                            {
+                                "v": 2,
+                                "author_name": init_msg_author,
+                                "explicit_target": explicit_init_msg_target,
+                                "text": initial_message,
+                            }
+                        )
+                        conn.execute(
+                            """
+                            INSERT INTO operator_messages (
+                                room_id, project_id, after_turn_seq, after_review_number,
+                                author_name, target_role, message_kind, text,
+                                request_id, payload_hash, created_at
+                            ) VALUES (?, ?, 1, 1, ?, ?, 'operator', ?, ?, ?, ?)
+                            """,
+                            (
+                                room_id,
+                                project_id,
+                                init_msg_author,
+                                init_msg_target,
+                                initial_message,
+                                init_msg_req_id,
+                                init_msg_hash,
+                                now,
+                            ),
+                        )
                     self._record_event(
                         conn,
                         room_id,
@@ -3549,6 +3748,44 @@ class ReviewStore:
                         project_id=project_id,
                     )
                 else:
+                    if initial_message:
+                        init_msg_target = resolve_operator_message_target(
+                            text=initial_message,
+                            explicit_target=explicit_init_msg_target,
+                            developer_client=developer_client,
+                            reviewer_client=reviewer_client,
+                        )
+                        init_msg_req_id = (
+                            f"init-msg-{create_req_id}"[:128]
+                            if create_req_id
+                            else f"init-msg-{uuid.uuid4().hex}"
+                        )
+                        init_msg_hash = _payload_digest(
+                            {
+                                "v": 2,
+                                "author_name": init_msg_author,
+                                "explicit_target": explicit_init_msg_target,
+                                "text": initial_message,
+                            }
+                        )
+                        conn.execute(
+                            """
+                            INSERT INTO operator_messages (
+                                room_id, project_id, after_turn_seq, after_review_number,
+                                author_name, target_role, message_kind, text,
+                                request_id, payload_hash, created_at
+                            ) VALUES (NULL, ?, 0, 0, ?, ?, 'operator', ?, ?, ?, ?)
+                            """,
+                            (
+                                project_id,
+                                init_msg_author,
+                                init_msg_target,
+                                initial_message,
+                                init_msg_req_id,
+                                init_msg_hash,
+                                now,
+                            ),
+                        )
                     self._record_event(
                         conn,
                         None,
@@ -3925,15 +4162,25 @@ class ReviewStore:
                         ),
                     )
 
+                cur_done_before = [str(x) for x in _safe_json_list(p_row["done_items_json"])]
+                cur_rem_before = [str(x) for x in _safe_json_list(p_row["remaining_items_json"])]
+                cur_def_before = [
+                    {"item": str(d.get("item", "")), "reason": str(d.get("reason", ""))}
+                    for d in _safe_json_list(p_row["deferred_items_json"])
+                    if isinstance(d, dict)
+                ]
+                was_map_empty = (
+                    not cur_done_before and not cur_rem_before and not cur_def_before
+                )
                 eff_deferred = (
                     deferred_items_in
                     if deferred_items_in is not None
-                    else [
-                        {"item": str(d.get("item", "")), "reason": str(d.get("reason", ""))}
-                        for d in _safe_json_list(p_row["deferred_items_json"])
-                        if isinstance(d, dict)
-                    ]
+                    else cur_def_before
                 )
+                if was_map_empty and not remaining_items:
+                    raise ValidationError(
+                        "initialize project plan (remaining_items) before opening a final or empty-remaining review"
+                    )
                 if not done_items and not remaining_items and not eff_deferred:
                     raise ValidationError("project map must contain at least one item")
 
@@ -4209,13 +4456,22 @@ class ReviewStore:
                     for d in _safe_json_list(p_row["deferred_items_json"])
                     if isinstance(d, dict)
                 ]
+                was_map_empty = not cur_done and not cur_rem and not cur_def
+                touched_map_lists = (
+                    done_in is not None or rem_in is not None or def_in is not None
+                )
                 eff_done = done_in if done_in is not None else cur_done
                 eff_rem = rem_in if rem_in is not None else cur_rem
                 eff_def = def_in if def_in is not None else cur_def
                 eff_stage = cleaned_stage if has_stage else (p_row["current_stage"] or "")
                 eff_dev = explicit_client or p_row["developer_client"]
 
-                if not eff_done and not eff_rem and not eff_def:
+                if was_map_empty:
+                    if touched_map_lists and not eff_rem:
+                        raise ValidationError(
+                            "initial project plan must include at least one item in remaining_items"
+                        )
+                elif not eff_done and not eff_rem and not eff_def:
                     raise ValidationError("project map cannot have empty done_items and remaining_items")
                 if ar_row is not None and bool(ar_row["is_final_review"]) and len(eff_rem) > 0:
                     raise ValidationError(
@@ -4416,6 +4672,10 @@ class ReviewStore:
                     for d in _safe_json_list(p_row["deferred_items_json"])
                     if isinstance(d, dict)
                 ]
+                if not cur_done and not cur_rem and not cur_def:
+                    raise ValidationError(
+                        "cannot complete project before project plan (remaining_items) has been initialized"
+                    )
                 eff_done = done_in if done_in is not None else cur_done
                 eff_rem = rem_in if rem_in is not None else cur_rem
                 eff_def = def_in if def_in is not None else cur_def
@@ -4998,7 +5258,7 @@ class ReviewStore:
                         FROM rooms
                         WHERE ball IN ('developer', 'reviewer')
                           AND timeout_notified_activity_at IS NULL
-                          AND (ball = 'reviewer' OR turn_count > 0 OR reviewer_client != '')
+                          AND (ball = 'reviewer' OR turn_count > 0 OR (developer_client != '' AND reviewer_client != ''))
                           AND COALESCE(
                               ball_activity_at,
                               CASE
@@ -5097,7 +5357,11 @@ class ReviewStore:
                     if (
                         opp_cutoff is not None
                         and room_row["timeout_notified_activity_at"] is None
-                        and (ball == "reviewer" or cur_turn > 0 or bool(room_row["reviewer_client"]))
+                        and (
+                            ball == "reviewer"
+                            or cur_turn > 0
+                            or (bool(room_row["developer_client"]) and bool(room_row["reviewer_client"]))
+                        )
                         and eff_act <= opp_cutoff
                     ):
                         fire_kind = "opponent_timeout"

@@ -288,11 +288,18 @@ class ReviewHTTPApp:
                     )
                     return _json_response(200, {"projects": projects})
                 if method == "POST":
+                    self._verify_browser_origin(headers)
                     payload = self._parse_json_body(headers, body)
+                    is_op_shell = (
+                        payload.get("created_by") == "operator"
+                        and payload.get("initial_turn") is None
+                    )
+                    if is_op_shell and (self.require_write_auth or self.require_read_auth):
+                        self.store.verify_read_token(read_token)
                     project = self.store.create_project(
                         payload,
                         token=write_token,
-                        require_auth=self.require_write_auth,
+                        require_auth=(self.require_write_auth and not is_op_shell),
                     )
                     return _json_response(201, {"project": project})
                 return _json_response(405, {"code": "method_not_allowed", "error": "Method not allowed"})
@@ -397,11 +404,18 @@ class ReviewHTTPApp:
                     )
                     return _json_response(200, {"rooms": rooms})
                 if method == "POST":
+                    self._verify_browser_origin(headers)
                     payload = self._parse_json_body(headers, body)
+                    is_op_shell = (
+                        payload.get("created_by") == "operator"
+                        and payload.get("initial_turn") is None
+                    )
+                    if is_op_shell and (self.require_write_auth or self.require_read_auth):
+                        self.store.verify_read_token(read_token)
                     room = self.store.create_room(
                         payload,
                         token=write_token,
-                        require_auth=self.require_write_auth,
+                        require_auth=(self.require_write_auth and not is_op_shell),
                     )
                     return _json_response(201, {"room": room})
                 return _json_response(405, {"code": "method_not_allowed", "error": "Method not allowed"})
