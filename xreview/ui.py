@@ -1660,6 +1660,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     const messageErrorByRoom = new Map();
     const pendingMessageReqIds = new Map();
     const selectedProjectReviewByProject = new Map();
+    let authTokenDraft = "";
     let createFormOpen = false;
     let createFormMode = "project";
     const createDrafts = {
@@ -1670,6 +1671,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     const creatingByMode = { project: false, room: false };
     const createErrorByMode = { project: "", room: "" };
     const PRESERVED_FOCUS_IDS = new Set([
+      "authTokenInput",
       "operatorMsgInput",
       "createProjTitleInput",
       "createProjGoalInput",
@@ -1959,22 +1961,35 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
 
     function navigateToProject(projectId, explicitReviewRoomId) {
+      const chosenRoomId = explicitReviewRoomId || null;
       if (projectId) {
-        if (explicitReviewRoomId) {
-          selectedProjectReviewByProject.set(projectId, explicitReviewRoomId);
+        if (chosenRoomId) {
+          selectedProjectReviewByProject.set(projectId, chosenRoomId);
         } else {
           selectedProjectReviewByProject.delete(projectId);
         }
       }
       const targetPath = projectId ? ("/p/" + encodeURIComponent(projectId)) : "/";
+      const navState = projectId ? { selectedReviewRoomId: chosenRoomId } : null;
       if (window.location.pathname !== targetPath) {
-        window.history.pushState(null, "", targetPath);
+        window.history.pushState(navState, "", targetPath);
+      } else if (projectId && window.history && typeof window.history.replaceState === "function") {
+        window.history.replaceState(navState, "", targetPath);
       }
       applyRouteChange(null, projectId);
     }
 
-    window.addEventListener("popstate", () => {
-      applyRouteChange(currentRouteRoomId(), currentRouteProjectId());
+    window.addEventListener("popstate", (ev) => {
+      const projId = currentRouteProjectId();
+      if (projId) {
+        const st = (ev && ev.state !== undefined) ? ev.state : (window.history && window.history.state);
+        if (st && st.selectedReviewRoomId) {
+          selectedProjectReviewByProject.set(projId, st.selectedReviewRoomId);
+        } else {
+          selectedProjectReviewByProject.delete(projId);
+        }
+      }
+      applyRouteChange(currentRouteRoomId(), projId);
     });
 
     function formatClock(tsSec) {
@@ -2082,7 +2097,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             : ("Передано · ждёт подключения по ссылке" + turnSuffix),
           hint: room.reviewer_client
             ? ""
-            : "Передай ссылку этой страницы во второй чат — он подключится и заберёт ход в работу."
+            : (room.project_id
+              ? ("Передай постоянную ссылку проекта /p/" + room.project_id + " во второй чат — он подключится к текущему и следующим ревью проекта.")
+              : "Передай ссылку этой страницы во второй чат — он подключится и заберёт ход в работу.")
         };
       }
       if (room.ball === "operator_dev") {
@@ -2153,7 +2170,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           since: room.ball_updated_at || room.updated_at,
           badge: "Ждёт подключения автора",
           bannerTitle: "Сессия создана · ждёт подключения автора",
-          hint: "Скопируй запросы ниже в чаты автора и ревьюера — автор подключится и отправит первый ход."
+          hint: room.project_id
+            ? ("Скопируй запросы ниже с постоянной ссылкой /p/" + room.project_id + " в чаты автора и ревьюера.")
+            : "Скопируй запросы ниже в чаты автора и ревьюера — автор подключится и отправит первый ход."
         };
       }
       return {
@@ -2356,6 +2375,78 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       };
     }
 
+    function mergeTurnLists(listA, listB, latestA, latestB) {
+      const bySeq = new Map();
+      function addTurn(t) {
+        if (!t || t.seq === undefined || t.seq === null) return;
+        const seq = Number(t.seq);
+        const prev = bySeq.get(seq);
+        if (!prev) {
+          bySeq.set(seq, t);
+        } else {
+          const combined = Object.assign({}, prev, t);
+          if (prev.details && (t.details === undefined || t.details === null)) {
+            combined.details = prev.details;
+          }
+          bySeq.set(seq, combined);
+        }
+      }
+      (Array.isArray(listA) ? listA : []).forEach(addTurn);
+      (Array.isArray(listB) ? listB : []).forEach(addTurn);
+      addTurn(latestA);
+      addTurn(latestB);
+      return Array.from(bySeq.values()).sort((x, y) => Number(x.seq || 0) - Number(y.seq || 0));
+    }
+
+    function mergeOpMsgLists(listA, listB, latestA, latestB) {
+      const byId = new Map();
+      function addMsg(m) {
+        if (!m || m.id === undefined || m.id === null) return;
+        const id = Number(m.id);
+        const prev = byId.get(id);
+        byId.set(id, prev ? Object.assign({}, prev, m) : m);
+      }
+      (Array.isArray(listA) ? listA : []).forEach(addMsg);
+      (Array.isArray(listB) ? listB : []).forEach(addMsg);
+      addMsg(latestA);
+      addMsg(latestB);
+      return Array.from(byId.values()).sort((x, y) => Number(x.id || 0) - Number(y.id || 0));
+    }
+
+    function combineRoomViews(roomA, roomB) {
+      if (!roomA && !roomB) return null;
+      if (!roomA) {
+        return Object.assign({}, roomB, {
+          turns: mergeTurnLists(roomB.turns, null, roomB.latest_turn, null),
+          operator_messages: mergeOpMsgLists(roomB.operator_messages, null, roomB.latest_operator_message, null)
+        });
+      }
+      if (!roomB) {
+        return Object.assign({}, roomA, {
+          turns: mergeTurnLists(roomA.turns, null, roomA.latest_turn, null),
+          operator_messages: mergeOpMsgLists(roomA.operator_messages, null, roomA.latest_operator_message, null)
+        });
+      }
+      const seqA = Number(roomA.event_seq || 0);
+      const seqB = Number(roomB.event_seq || 0);
+      const older = seqB >= seqA ? roomA : roomB;
+      const fresher = seqB >= seqA ? roomB : roomA;
+      const merged = Object.assign({}, older);
+      Object.keys(fresher).forEach((k) => {
+        if (fresher[k] !== undefined) {
+          merged[k] = fresher[k];
+        }
+      });
+      merged.turns = mergeTurnLists(older.turns, fresher.turns, older.latest_turn, fresher.latest_turn);
+      merged.operator_messages = mergeOpMsgLists(
+        older.operator_messages,
+        fresher.operator_messages,
+        older.latest_operator_message,
+        fresher.latest_operator_message
+      );
+      return merged;
+    }
+
     function sortProjects(list) {
       return list.slice().sort((a, b) => {
         const aDone = a.status === "completed" ? 1 : 0;
@@ -2382,25 +2473,30 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         if (nextSeq < prevSeq) {
           return;
         }
-        const merged = Object.assign({}, prev, updated);
+        const merged = Object.assign({}, prev);
+        Object.keys(updated).forEach((k) => {
+          if (updated[k] !== undefined) {
+            merged[k] = updated[k];
+          }
+        });
         if (!updated.reviews && prev.reviews) {
           const accRevs = prev.reviews.slice();
           [updated.active_room, updated.latest_room].forEach((cand) => {
             if (cand && cand.room_id) {
               const rIdx = accRevs.findIndex((x) => x.room_id === cand.room_id);
-              if (rIdx >= 0) accRevs[rIdx] = Object.assign({}, accRevs[rIdx], cand);
-              else accRevs.unshift(cand);
+              if (rIdx >= 0) accRevs[rIdx] = combineRoomViews(cand, accRevs[rIdx]);
+              else accRevs.unshift(combineRoomViews(null, cand));
             }
           });
           merged.reviews = accRevs;
         }
         if (!updated.operator_messages && prev.operator_messages) {
-          const accOps = prev.operator_messages.slice();
-          if (updated.latest_operator_message && !accOps.some((m) => m.id === updated.latest_operator_message.id)) {
-            accOps.push(updated.latest_operator_message);
-            accOps.sort((a, b) => a.id - b.id);
-          }
-          merged.operator_messages = accOps;
+          merged.operator_messages = mergeOpMsgLists(
+            prev.operator_messages,
+            null,
+            prev.latest_operator_message,
+            updated.latest_operator_message
+          );
         }
         projects[idx] = merged;
       } else {
@@ -2415,35 +2511,38 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       if (!sumProj && !detProj) return null;
 
       const knownProjRooms = rooms.filter((r) => Boolean(r && r.project_id === projectId && r.room_id));
-      if (!sumProj) return detProj;
+      if (!sumProj) {
+        const hydratedOnlyDet = (detProj.reviews || []).map(
+          (r) => combineRoomViews(mergeRoomForDetailView(r.room_id), r)
+        );
+        return Object.assign({}, detProj, { reviews: hydratedOnlyDet });
+      }
       if (!detProj) {
         const fbMap = new Map();
-        knownProjRooms.forEach((r) => fbMap.set(r.room_id, r));
-        (sumProj.reviews || []).forEach((r) => {
-          if (r && r.room_id) {
-            const prev = fbMap.get(r.room_id);
-            if (!prev || Number(r.event_seq || 0) >= Number(prev.event_seq || 0)) {
-              fbMap.set(r.room_id, Object.assign({}, prev || {}, r));
-            }
-          }
-        });
-        [sumProj.active_room, sumProj.latest_room].forEach((cand) => {
-          if (cand && cand.room_id) {
-            const prev = fbMap.get(cand.room_id);
-            fbMap.set(cand.room_id, Object.assign({}, prev || {}, cand));
-          }
-        });
+        function putFallbackRoom(r) {
+          if (!r || !r.room_id) return;
+          const withGlobal = combineRoomViews(mergeRoomForDetailView(r.room_id), r);
+          fbMap.set(r.room_id, combineRoomViews(fbMap.get(r.room_id) || null, withGlobal));
+        }
+        knownProjRooms.forEach(putFallbackRoom);
+        (sumProj.reviews || []).forEach(putFallbackRoom);
+        [sumProj.active_room, sumProj.latest_room].forEach(putFallbackRoom);
         const fbRevs = Array.from(fbMap.values()).sort(
           (a, b) => (Number(b.review_number || 0) - Number(a.review_number || 0)) || ((b.created_at || 0) - (a.created_at || 0))
         );
-        const fbOps = sumProj.operator_messages
-          ? sumProj.operator_messages
-          : (sumProj.latest_operator_message ? [sumProj.latest_operator_message] : []);
-        return Object.assign({}, sumProj, { reviews: fbRevs, operator_messages: fbOps });
+        const fbOps = mergeOpMsgLists(sumProj.operator_messages, null, sumProj.latest_operator_message, null);
+        const fbActiveRoom = sumProj.active_room_id
+          ? (fbMap.get(sumProj.active_room_id) || combineRoomViews(null, sumProj.active_room))
+          : null;
+        return Object.assign({}, sumProj, {
+          active_room: fbActiveRoom,
+          reviews: fbRevs,
+          operator_messages: fbOps
+        });
       }
       const sumSeq = Number(sumProj.event_seq || 0);
       const detSeq = Number(detProj.event_seq || 0);
-      const fresher = sumSeq >= detSeq ? sumProj : detProj;
+      const fresher = sumSeq > detSeq ? sumProj : detProj;
       const authBaseReviews = Array.isArray(fresher.reviews)
         ? fresher.reviews
         : (detProj.reviews || []);
@@ -2453,57 +2552,47 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
       const revMap = new Map();
       authBaseReviews.forEach((r) => {
-        if (r && r.room_id) revMap.set(r.room_id, r);
+        if (r && r.room_id) {
+          revMap.set(r.room_id, combineRoomViews(null, r));
+        }
       });
-      knownProjRooms.forEach((r) => {
+      function mergeCandidateRoom(r) {
+        if (!r || !r.room_id) return;
         if (!revMap.has(r.room_id) && Number(r.event_seq || 0) <= authBaseSeq) {
           return;
         }
-        const prev = revMap.get(r.room_id);
-        const mergedKnown = mergeRoomForDetailView(r.room_id) || r;
-        if (!prev || Number(mergedKnown.event_seq || 0) >= Number(prev.event_seq || 0)) {
-          revMap.set(r.room_id, Object.assign({}, prev || {}, mergedKnown));
-        }
-      });
-      if (!Array.isArray(fresher.reviews)) {
-        (sumProj.reviews || []).forEach((r) => {
-          if (r && r.room_id && (revMap.has(r.room_id) || Number(r.event_seq || 0) > authBaseSeq)) {
-            const prev = revMap.get(r.room_id);
-            if (!prev || Number(r.event_seq || 0) >= Number(prev.event_seq || 0)) {
-              revMap.set(r.room_id, Object.assign({}, prev || {}, r));
-            }
-          }
-        });
+        const withGlobal = combineRoomViews(mergeRoomForDetailView(r.room_id), r);
+        const prev = revMap.get(r.room_id) || null;
+        revMap.set(r.room_id, prev ? combineRoomViews(withGlobal, prev) : withGlobal);
       }
-      [fresher.active_room, fresher.latest_room].forEach((cand) => {
-        if (cand && cand.room_id) {
-          const prev = revMap.get(cand.room_id);
-          const mergedRoom = mergeRoomForDetailView(cand.room_id) || cand;
-          revMap.set(cand.room_id, Object.assign({}, prev || {}, mergedRoom));
-        }
-      });
+      knownProjRooms.forEach(mergeCandidateRoom);
+      (sumProj.reviews || []).forEach(mergeCandidateRoom);
+      [detProj.active_room, detProj.latest_room, sumProj.active_room, sumProj.latest_room].forEach(mergeCandidateRoom);
+
       const mergedReviews = Array.from(revMap.values()).sort(
         (a, b) => (Number(b.review_number || 0) - Number(a.review_number || 0)) || ((b.created_at || 0) - (a.created_at || 0))
       );
 
-      const baseOps = (detProj.operator_messages || []).slice();
-      (sumProj.operator_messages || []).forEach((m) => {
-        if (!baseOps.some((x) => x.id === m.id)) baseOps.push(m);
-      });
-      const latestOp = fresher.latest_operator_message;
-      if (latestOp && !baseOps.some((m) => m.id === latestOp.id)) {
-        baseOps.push(latestOp);
-      }
-      baseOps.sort((a, b) => a.id - b.id);
+      const baseOps = mergeOpMsgLists(
+        detProj.operator_messages,
+        sumProj.operator_messages,
+        detProj.latest_operator_message,
+        sumProj.latest_operator_message
+      );
 
       const mergedActiveRoom = fresher.active_room_id
-        ? (mergeRoomForDetailView(fresher.active_room_id) || fresher.active_room)
+        ? (revMap.get(fresher.active_room_id) || mergeRoomForDetailView(fresher.active_room_id) || combineRoomViews(null, fresher.active_room))
         : null;
-      return Object.assign({}, detProj, fresher, {
-        active_room: mergedActiveRoom,
-        reviews: mergedReviews,
-        operator_messages: baseOps
+      const mergedProj = Object.assign({}, detProj);
+      Object.keys(fresher).forEach((k) => {
+        if (fresher[k] !== undefined) {
+          mergedProj[k] = fresher[k];
+        }
       });
+      mergedProj.active_room = mergedActiveRoom;
+      mergedProj.reviews = mergedReviews;
+      mergedProj.operator_messages = baseOps;
+      return mergedProj;
     }
 
     async function submitProjectOperatorMessage(projectId) {
@@ -2653,24 +2742,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         if (nextSeq < prevSeq) {
           return;
         }
-        const merged = Object.assign({}, prev, updated);
-        if (!updated.turns && prev.turns) {
-          const accTurns = prev.turns.slice();
-          if (updated.latest_turn && !accTurns.some((t) => t.seq === updated.latest_turn.seq)) {
-            accTurns.push(updated.latest_turn);
-            accTurns.sort((a, b) => a.seq - b.seq);
-          }
-          merged.turns = accTurns;
-        }
-        if (!updated.operator_messages && prev.operator_messages) {
-          const accOps = prev.operator_messages.slice();
-          if (updated.latest_operator_message && !accOps.some((m) => m.id === updated.latest_operator_message.id)) {
-            accOps.push(updated.latest_operator_message);
-            accOps.sort((a, b) => a.id - b.id);
-          }
-          merged.operator_messages = accOps;
-        }
-        rooms[idx] = merged;
+        rooms[idx] = Array.isArray(updated.turns)
+          ? combineRoomViews(prev, updated)
+          : combineRoomViews(updated, prev);
       } else {
         rooms.push(updated);
       }
@@ -2680,41 +2754,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     function mergeRoomForDetailView(roomId) {
       const sumRoom = rooms.find((r) => r.room_id === roomId) || null;
       const detRoom = (activeRoomDetail && activeRoomDetail.room_id === roomId) ? activeRoomDetail : null;
-      if (!sumRoom && !detRoom) return null;
-      if (!sumRoom) return detRoom;
-      if (!detRoom) {
-        const fallbackTurns = sumRoom.turns
-          ? sumRoom.turns
-          : (sumRoom.latest_turn ? [sumRoom.latest_turn] : []);
-        const fallbackOps = sumRoom.operator_messages
-          ? sumRoom.operator_messages
-          : (sumRoom.latest_operator_message ? [sumRoom.latest_operator_message] : []);
-        return Object.assign({}, sumRoom, { turns: fallbackTurns, operator_messages: fallbackOps });
-      }
-
-      const sumSeq = Number(sumRoom.event_seq || 0);
-      const detSeq = Number(detRoom.event_seq || 0);
-      const fresher = sumSeq >= detSeq ? sumRoom : detRoom;
-      const baseTurns = (detRoom.turns || []).slice();
-      (sumRoom.turns || []).forEach((t) => {
-        if (!baseTurns.some((x) => x.seq === t.seq)) baseTurns.push(t);
-      });
-      const latest = fresher.latest_turn;
-      if (latest && !baseTurns.some((t) => t.seq === latest.seq)) {
-        baseTurns.push(latest);
-      }
-      baseTurns.sort((a, b) => a.seq - b.seq);
-
-      const baseOps = (detRoom.operator_messages || []).slice();
-      (sumRoom.operator_messages || []).forEach((m) => {
-        if (!baseOps.some((x) => x.id === m.id)) baseOps.push(m);
-      });
-      const latestOp = fresher.latest_operator_message;
-      if (latestOp && !baseOps.some((m) => m.id === latestOp.id)) {
-        baseOps.push(latestOp);
-      }
-      baseOps.sort((a, b) => a.id - b.id);
-      return Object.assign({}, detRoom, fresher, { turns: baseTurns, operator_messages: baseOps });
+      return combineRoomViews(sumRoom, detRoom);
     }
 
     async function submitOperatorMessage(roomId) {
@@ -3057,6 +3097,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     function renderLogin(root) {
       const card = document.createElement("div");
+      card.id = "authLoginCard";
       card.className = "auth-card";
       const h = document.createElement("h1");
       h.className = "auth-title";
@@ -3068,8 +3109,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       form.className = "auth-form";
       const inp = document.createElement("input");
       inp.type = "password";
+      inp.id = "authTokenInput";
       inp.className = "auth-input";
       inp.placeholder = "Токен сервера (admin.token)";
+      inp.value = authTokenDraft;
+      inp.addEventListener("input", () => {
+        authTokenDraft = inp.value;
+      });
       const btn = document.createElement("button");
       btn.type = "submit";
       btn.className = "auth-btn";
@@ -3091,7 +3137,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           err.textContent = "Неверный токен.";
           return;
         }
+        authTokenDraft = "";
         needsLogin = false;
+        render();
         await boot();
       });
 
@@ -3197,15 +3245,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       return { valid: Boolean(rTitle), payload: rPayload, sig: rSig };
     }
 
-    function isCreateDraftDirty(mode) {
-      if (mode === "project") {
-        const d = createDrafts.project;
-        return Boolean(d.title.trim() || d.goal.trim() || d.stages.trim() || d.initialMessage.trim());
-      }
-      const rd = createDrafts.room;
-      return Boolean(rd.title.trim() || rd.subtask.trim() || rd.initialMessage.trim());
-    }
-
     function openCreateForm(mode) {
       createFormMode = mode === "room" ? "room" : "project";
       createFormOpen = true;
@@ -3241,7 +3280,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         });
         if (resp.status === 401) {
           creatingByMode[targetMode] = false;
-          needsLogin = true;
+          const stillOnSameCreateForm = !currentRouteProjectId()
+            && !currentRouteRoomId()
+            && createFormOpen
+            && createFormMode === targetMode;
+          if (stillOnSameCreateForm) {
+            createErrorByMode[targetMode] = "";
+            needsLogin = true;
+          } else {
+            createErrorByMode[targetMode] = "Для создания нужен вход по токену администратора.";
+          }
           render();
           return;
         }
@@ -3255,7 +3303,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         }
         creatingByMode[targetMode] = false;
         if (!resp.ok) {
-          if (resp.status >= 400 && resp.status < 500 && resp.status !== 409) {
+          if (
+            (resp.status >= 400 && resp.status < 500 && resp.status !== 409)
+            || Boolean(data && data.code === "idempotency_key_mismatch")
+          ) {
             const curAtt = pendingCreateAttemptByMode[targetMode];
             if (curAtt && curAtt.reqId === reqId) {
               pendingCreateAttemptByMode[targetMode] = null;
@@ -3292,11 +3343,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           createErrorByMode[targetMode] = "";
         }
 
-        const otherMode = targetMode === "project" ? "room" : "project";
-        const otherModeBusyOrDirty = Boolean(creatingByMode[otherMode] || isCreateDraftDirty(otherMode));
         const stillOnOverview = !currentRouteProjectId() && !currentRouteRoomId() && !needsLogin;
-        const userSwitchedToOtherWork = createFormMode !== targetMode && otherModeBusyOrDirty;
-        if (stillOnOverview && attemptStillMatches && draftStillMatches && !userSwitchedToOtherWork) {
+        const sameOpenFormAndMode = stillOnOverview && createFormOpen && createFormMode === targetMode;
+        if (sameOpenFormAndMode && attemptStillMatches && draftStillMatches) {
           createFormOpen = false;
           if (targetMode === "project") {
             activeProjectDetail = createdObj;
@@ -3306,9 +3355,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             navigateTo(createdObj.room_id);
           }
           return;
-        }
-        if (attemptStillMatches && draftStillMatches && !otherModeBusyOrDirty) {
-          createFormOpen = false;
         }
         render();
       } catch (e) {
@@ -3381,10 +3427,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       function syncCreateSubmitState() {
         const curSending = Boolean(creatingByMode[mode]);
         const built = buildCreatePayloadAndSig(mode);
-        const prevAtt = pendingCreateAttemptByMode[mode];
-        if (prevAtt && prevAtt.sig !== built.sig) {
-          pendingCreateAttemptByMode[mode] = null;
-        }
         submitBtn.disabled = curSending || !built.valid;
         if (curSending) {
           submitBtn.textContent = "Создание...";
@@ -4136,7 +4178,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       backBtn.className = "back-btn";
       if (room && room.project_id) {
         backBtn.textContent = "← К проекту";
-        backBtn.addEventListener("click", () => navigateToProject(room.project_id));
+        backBtn.addEventListener("click", () => navigateToProject(room.project_id, room.room_id));
       } else {
         backBtn.textContent = "← Ко всем чатам";
         backBtn.addEventListener("click", () => navigateTo(null));
@@ -4252,12 +4294,19 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       banner.append(bLeft, bRight);
       headerCard.append(h1, banner);
       headerArea.appendChild(headerCard);
-      if (!isDone && (!room.developer_client || !room.reviewer_client)) {
+      const isLinkedProjectRoom = Boolean(room.project_id);
+      const projForRoom = isLinkedProjectRoom ? mergeProjectForDetailView(room.project_id) : null;
+      const inviteDev = room.developer_client || (projForRoom && projForRoom.developer_client) || "";
+      const inviteRev = room.reviewer_client || (projForRoom && projForRoom.reviewer_client) || "";
+      const inviteUrl = isLinkedProjectRoom
+        ? (window.location.origin + "/p/" + room.project_id)
+        : fullUrl;
+      if (!isDone && (!inviteDev || !inviteRev)) {
         headerArea.appendChild(makeOnboardingInvitesCard({
-          isProject: false,
-          fullUrl: fullUrl,
-          developerClient: room.developer_client,
-          reviewerClient: room.reviewer_client
+          isProject: isLinkedProjectRoom,
+          fullUrl: inviteUrl,
+          developerClient: inviteDev,
+          reviewerClient: inviteRev
         }));
       }
 
@@ -5483,6 +5532,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           tabBtn.textContent = "Ревью № " + rNum + (isCurrentActive ? " (активно)" : (revItem.is_final_review ? " (финал)" : ""));
           tabBtn.addEventListener("click", () => {
             selectedProjectReviewByProject.set(proj.project_id, revItem.room_id);
+            if (window.history && typeof window.history.replaceState === "function") {
+              window.history.replaceState({ selectedReviewRoomId: revItem.room_id }, "", window.location.pathname);
+            }
             render();
           });
           tabsBar.appendChild(tabBtn);
@@ -5739,6 +5791,17 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
 
     function render() {
+      renderTopBar();
+      syncDocumentTitle();
+      const root = document.getElementById("appRoot");
+      if (needsLogin) {
+        if (!document.getElementById("authLoginCard")) {
+          root.replaceChildren();
+          renderLogin(root);
+        }
+        return;
+      }
+
       const prevActive = document.activeElement;
       const restoreId = (prevActive && prevActive.id && PRESERVED_FOCUS_IDS.has(prevActive.id))
         ? prevActive.id
@@ -5746,14 +5809,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const selStart = restoreId ? prevActive.selectionStart : null;
       const selEnd = restoreId ? prevActive.selectionEnd : null;
 
-      renderTopBar();
-      syncDocumentTitle();
-      const root = document.getElementById("appRoot");
       root.replaceChildren();
-      if (needsLogin) {
-        renderLogin(root);
-        return;
-      }
       const routeProjId = currentRouteProjectId();
       const routeId = currentRouteRoomId();
       if (routeProjId) {

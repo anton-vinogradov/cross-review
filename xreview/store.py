@@ -960,10 +960,10 @@ class ReviewStore:
                         WHEN turn_count = 0 AND ball = 'developer' AND developer_client != '' AND reviewer_client != ''
                         THEN COALESCE(
                             (
-                                SELECT MAX(e2.created_at)
+                                SELECT MIN(e2.created_at)
                                 FROM room_events e2
                                 WHERE e2.room_id = rooms.room_id
-                                  AND e2.event_type IN ('reviewer_joined', 'developer_joined')
+                                  AND e2.event_type = 'reviewer_joined'
                                   AND e2.created_at >= rooms.ball_updated_at
                             ),
                             ball_updated_at
@@ -1942,6 +1942,10 @@ class ReviewStore:
                 details,
                 init_req_id or create_req_id or f"init-{uuid.uuid4().hex}",
             )
+            if action == "done" and initial_message:
+                raise ValidationError(
+                    "cannot create an already-closed room (action='done') with an unread initial_message"
+                )
 
         base_create_fields: dict[str, Any] = {
             "room_id": explicit_id,
@@ -2098,11 +2102,7 @@ class ReviewStore:
                         developer_client=developer_client,
                         reviewer_client=reviewer_client,
                     )
-                    init_msg_req_id = (
-                        f"init-msg-{create_req_id}"[:128]
-                        if create_req_id
-                        else f"init-msg-{uuid.uuid4().hex}"
-                    )
+                    init_msg_req_id = f"init-msg-{uuid.uuid4().hex}"
                     init_msg_hash = _payload_digest(
                         {
                             "v": 2,
@@ -3707,11 +3707,7 @@ class ReviewStore:
                             developer_client=developer_client,
                             reviewer_client=reviewer_client,
                         )
-                        init_msg_req_id = (
-                            f"init-msg-{create_req_id}"[:128]
-                            if create_req_id
-                            else f"init-msg-{uuid.uuid4().hex}"
-                        )
+                        init_msg_req_id = f"init-msg-{uuid.uuid4().hex}"
                         init_msg_hash = _payload_digest(
                             {
                                 "v": 2,
@@ -3755,11 +3751,7 @@ class ReviewStore:
                             developer_client=developer_client,
                             reviewer_client=reviewer_client,
                         )
-                        init_msg_req_id = (
-                            f"init-msg-{create_req_id}"[:128]
-                            if create_req_id
-                            else f"init-msg-{uuid.uuid4().hex}"
-                        )
+                        init_msg_req_id = f"init-msg-{uuid.uuid4().hex}"
                         init_msg_hash = _payload_digest(
                             {
                                 "v": 2,

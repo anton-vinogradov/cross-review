@@ -4835,6 +4835,954 @@ vm.runInContext(uiCode, sandbox);
                 f"Node Start Page UI test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
             )
 
+    def test_create_room_rejects_done_initial_turn_with_unread_initial_message_and_preserves_done_without_message(
+        self,
+    ) -> None:
+        """Session 2 P2 #5: reject closed room creation with unread initial_message; allow closed room without message."""
+        from xreview.server import HttpResponse
+
+        with tempfile.TemporaryDirectory() as tmp:
+            harness = SwappableServerHarness(Path(tmp) / "done_init_msg.db")
+            try:
+                bad_res = harness.app.dispatch(
+                    "POST",
+                    "/api/rooms",
+                    headers={"Content-Type": "application/json"},
+                    body=json.dumps(
+                        {
+                            "title": "Test",
+                            "initial_message": "Проверь",
+                            "initial_turn": {
+                                "action": "done",
+                                "summary_primary": "S",
+                                "summary_next": "N",
+                            },
+                        }
+                    ).encode("utf-8"),
+                )
+                assert isinstance(bad_res, HttpResponse)
+                bad_body = json.loads(bad_res.body)
+                self.assertEqual(bad_res.status, 400)
+                self.assertEqual(bad_body["code"], "bad_request")
+                self.assertIn("initial_message", bad_body["error"])
+
+                conn = sqlite3.connect(harness.store.db_path)
+                try:
+                    for table in ("rooms", "turns", "operator_messages", "room_events"):
+                        cnt = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                        self.assertEqual(cnt, 0, f"expected 0 rows in {table} after rejected creation")
+                finally:
+                    conn.close()
+
+                ok_res = harness.app.dispatch(
+                    "POST",
+                    "/api/rooms",
+                    headers={"Content-Type": "application/json"},
+                    body=json.dumps(
+                        {
+                            "title": "Closed Without Message",
+                            "initial_turn": {
+                                "action": "done",
+                                "summary_primary": "S",
+                                "summary_next": "N",
+                            },
+                        }
+                    ).encode("utf-8"),
+                )
+                assert isinstance(ok_res, HttpResponse)
+                self.assertEqual(ok_res.status, 201)
+                ok_data = json.loads(ok_res.body)
+                self.assertEqual(ok_data["room"]["ball"], "done")
+                self.assertEqual(ok_data["room"]["turn_count"], 1)
+            finally:
+                harness.close()
+
+    def test_initial_message_uses_independent_internal_idempotency_key_without_colliding_with_init_msg_prefix(
+        self,
+    ) -> None:
+        """Session 2 P3 #2: initial_message internal request_id never collides with client request_id='init-msg-<key>'."""
+        from xreview.server import HttpResponse
+
+        def post_json(harness: SwappableServerHarness, path: str, obj: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            res = harness.app.dispatch(
+                "POST",
+                path,
+                headers={"Content-Type": "application/json"},
+                body=json.dumps(obj).encode("utf-8"),
+            )
+            assert isinstance(res, HttpResponse)
+            return res.status, json.loads(res.body)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            harness = SwappableServerHarness(Path(tmp) / "init_msg_key.db")
+            try:
+                st_r1, r1 = post_json(
+                    harness,
+                    "/api/rooms",
+                    {
+                        "created_by": "operator",
+                        "title": "Room Note",
+                        "initial_message": "Первое примечание",
+                        "request_id": "note",
+                    },
+                )
+                self.assertEqual(st_r1, 201)
+                rid = r1["room"]["room_id"]
+
+                # Creation replay with same request_id still returns the single created room & message:
+                st_r1_rep, r1_rep = post_json(
+                    harness,
+                    "/api/rooms",
+                    {
+                        "created_by": "operator",
+                        "title": "Room Note",
+                        "initial_message": "Первое примечание",
+                        "request_id": "note",
+                    },
+                )
+                self.assertEqual(st_r1_rep, 201)
+                self.assertEqual(r1_rep["room"]["room_id"], rid)
+                self.assertEqual(len(r1_rep["room"]["operator_messages"]), 1)
+
+                # Separate message with request_id='init-msg-note' must NOT get 409 or false replay:
+                st_m2, m2 = post_json(
+                    harness,
+                    f"/api/rooms/{rid}/messages",
+                    {"text": "Второе сообщение", "request_id": "init-msg-note"},
+                )
+                self.assertEqual(st_m2, 200)
+                self.assertFalse(m2["replayed"])
+                self.assertEqual(len(m2["room"]["operator_messages"]), 2)
+
+                # Same guarantee in project mode even when follow-up message text matches initial_message:
+                st_p1, p1 = post_json(
+                    harness,
+                    "/api/projects",
+                    {
+                        "created_by": "operator",
+                        "title": "Proj Note",
+                        "goal": "Check key",
+                        "initial_message": "Повторяемый текст",
+                        "request_id": "pnote",
+                    },
+                )
+                self.assertEqual(st_p1, 201)
+                pid = p1["project"]["project_id"]
+
+                st_pm2, pm2 = post_json(
+                    harness,
+                    f"/api/projects/{pid}/messages",
+                    {"text": "Повторяемый текст", "request_id": "init-msg-pnote"},
+                )
+                self.assertEqual(st_pm2, 200)
+                self.assertFalse(pm2["replayed"])
+                self.assertEqual(len(pm2["project"]["operator_messages"]), 2)
+            finally:
+                harness.close()
+
+    def test_b04bfc8_migration_turn_zero_reviewer_rename_fires_timeout_at_first_join_plus_four_hours(
+        self,
+    ) -> None:
+        """Session 2 P3 #1: migrating a pre-ball_activity_at DB uses first reviewer_joined on silent turn 0."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "legacy_b04bfc8.db"
+            t0 = 1000.0
+            t_join = 2000.0
+            t_rename = t_join + 3 * 3600.0
+            conn = sqlite3.connect(db_path)
+            try:
+                conn.executescript(
+                    """
+                    CREATE TABLE rooms (
+                        room_id TEXT PRIMARY KEY,
+                        title TEXT NOT NULL,
+                        developer_client TEXT NOT NULL DEFAULT '',
+                        reviewer_client TEXT NOT NULL DEFAULT '',
+                        ball TEXT NOT NULL,
+                        turn_count INTEGER NOT NULL DEFAULT 0,
+                        ball_claimed_turn_seq INTEGER,
+                        ball_claimed_at REAL,
+                        event_seq INTEGER NOT NULL DEFAULT 0,
+                        create_request_id TEXT UNIQUE,
+                        create_payload_hash TEXT,
+                        created_at REAL NOT NULL,
+                        updated_at REAL NOT NULL,
+                        ball_updated_at REAL NOT NULL
+                    );
+                    CREATE TABLE room_events (
+                        event_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                        room_id TEXT,
+                        event_type TEXT NOT NULL,
+                        turn_seq INTEGER,
+                        created_at REAL NOT NULL
+                    );
+                    """
+                )
+                conn.execute(
+                    """
+                    INSERT INTO rooms (
+                        room_id, title, developer_client, reviewer_client, ball, turn_count,
+                        ball_claimed_turn_seq, ball_claimed_at, event_seq, created_at, updated_at, ball_updated_at
+                    ) VALUES ('leg-r0', 'Legacy Turn 0', 'Antigravity', 'CodexRenamed', 'developer', 0, 0, ?, 3, ?, ?, ?)
+                    """,
+                    (t0, t0, t_rename, t0),
+                )
+                conn.execute(
+                    "INSERT INTO room_events (room_id, event_type, turn_seq, created_at) VALUES ('leg-r0', 'room_created', NULL, ?)",
+                    (t0,),
+                )
+                conn.execute(
+                    "INSERT INTO room_events (room_id, event_type, turn_seq, created_at) VALUES ('leg-r0', 'reviewer_joined', NULL, ?)",
+                    (t_join,),
+                )
+                conn.execute(
+                    "INSERT INTO room_events (room_id, event_type, turn_seq, created_at) VALUES ('leg-r0', 'reviewer_joined', NULL, ?)",
+                    (t_rename,),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            now = [t_join + 4 * 3600.0 - 1.0]
+            store = ReviewStore(db_path, clock=lambda: now[0])
+            self.assertEqual(store.check_expired_opponent_timeouts(), [])
+            room_before = store.get_room("leg-r0")
+            assert room_before is not None
+            self.assertFalse(room_before["opponent_timed_out"])
+
+            now[0] = t_join + 4 * 3600.0
+            fired = store.check_expired_opponent_timeouts()
+            self.assertEqual([r["room_id"] for r in fired], ["leg-r0"])
+            room_after = store.get_room("leg-r0")
+            assert room_after is not None
+            self.assertTrue(room_after["opponent_timed_out"])
+
+    def _run_dashboard_node_harness(self, scenario_js: str) -> None:
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node binary not installed")
+        script_start = DASHBOARD_HTML.index("<script>") + len("<script>")
+        script_end = DASHBOARD_HTML.rindex("</script>")
+        ui_js = DASHBOARD_HTML[script_start:script_end]
+        dom_prelude_js = r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+const uiCode = fs.readFileSync(process.argv[2], "utf8");
+
+function makeDom() {
+  const roots = [];
+  function makeEl(tag) {
+    const el = {
+      tagName: tag.toUpperCase(), id: "", className: "", value: "", type: "",
+      placeholder: "", disabled: false, open: false, title: "", dataset: {}, style: {},
+      children: [], parentNode: null, listeners: {}, selectionStart: 0, selectionEnd: 0,
+      classList: {
+        _set: new Set(),
+        add(c) { this._set.add(c); },
+        remove(c) { this._set.delete(c); },
+        contains(c) { return this._set.has(c); }
+      },
+      appendChild(ch) {
+        if (!ch) return ch;
+        ch.parentNode = el;
+        el.children.push(ch);
+        return ch;
+      },
+      append(...ns) { ns.forEach(n => el.appendChild(n)); },
+      replaceChildren(...ns) {
+        el.children.forEach(c => { c.parentNode = null; });
+        el.children = [];
+        el._txt = "";
+        ns.forEach(n => el.appendChild(n));
+      },
+      addEventListener(ev, fn) { (el.listeners[ev] = el.listeners[ev] || []).push(fn); },
+      focus() { doc.activeElement = el; },
+      setSelectionRange(s, e) { el.selectionStart = s; el.selectionEnd = e; },
+      select() {},
+      trigger(ev, obj) {
+        let stopped = false;
+        const evObj = Object.assign({
+          preventDefault() {},
+          stopPropagation() { stopped = true; }
+        }, obj || {});
+        (el.listeners[ev] || []).forEach(fn => fn(evObj));
+        return stopped;
+      },
+      click() {
+        if (el.disabled) return;
+        let cur = el;
+        while (cur) {
+          if (cur.trigger("click")) break;
+          cur = cur.parentNode;
+        }
+      },
+      submit() { el.trigger("submit"); }
+    };
+    Object.defineProperty(el, "textContent", {
+      get() {
+        if (el.children.length === 0) return el._txt || "";
+        return (el._txt || "") + el.children.map(c => c.textContent).join(" ");
+      },
+      set(v) {
+        el.children.forEach(c => { c.parentNode = null; });
+        el.children = [];
+        el._txt = String(v ?? "");
+      }
+    });
+    return el;
+  }
+
+  function findById(node, targetId) {
+    if (!node) return null;
+    if (node.id === targetId) return node;
+    for (const ch of (node.children || [])) {
+      const f = findById(ch, targetId);
+      if (f) return f;
+    }
+    return null;
+  }
+
+  const byId = {};
+  const doc = {
+    title: "", activeElement: null,
+    body: { appendChild() {}, removeChild() {} },
+    createElement(t) { return makeEl(t); },
+    getElementById(id) {
+      for (const r of roots) {
+        const f = findById(r, id);
+        if (f) return f;
+      }
+      return null;
+    },
+    querySelectorAll() { return []; },
+    execCommand() { return true; }
+  };
+  ["homeBtn", "topCountTag", "topRoomRoles", "ssePill", "sseText", "appRoot"].forEach(id => {
+    const e = makeEl("div");
+    e.id = id;
+    roots.push(e);
+    byId[id] = e;
+  });
+  return { doc, byId };
+}
+
+function findBtnByText(node, sub) {
+  if (!node) return null;
+  if (node.tagName === "BUTTON" && String(node.textContent || "").includes(sub)) return node;
+  for (const ch of (node.children || [])) {
+    const f = findBtnByText(ch, sub);
+    if (f) return f;
+  }
+  return null;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            ui_path = Path(tmp) / "ui.js"
+            harness_path = Path(tmp) / "harness.js"
+            ui_path.write_text(ui_js, encoding="utf-8")
+            harness_path.write_text(dom_prelude_js + "\n" + scenario_js, encoding="utf-8")
+            proc = subprocess.run(
+                [node_bin, str(harness_path), str(ui_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"Dashboard Node harness failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+            )
+
+    def test_ui_create_edit_revert_retry_reuses_request_id_and_mints_fresh_key_after_confirmed_success(
+        self,
+    ) -> None:
+        """Session 2 P2 #1: edit-then-revert after dropped response reuses request_id; next creation gets fresh key."""
+        self._run_dashboard_node_harness(
+            r"""
+const { doc, byId } = makeDom();
+let activeES = null;
+function FakeES() { this.listeners = {}; activeES = this; }
+FakeES.prototype.addEventListener = function(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); };
+FakeES.prototype.close = function() {};
+
+const win = {
+  location: { pathname: "/", origin: "http://example.test:8765" },
+  history: { pushState(_s, _t, u) { win.location.pathname = u; } },
+  addEventListener() {}
+};
+
+const projByReq = new Map();
+const roomByReq = new Map();
+let dropNextProj = false;
+let dropNextRoom = false;
+
+async function fetchMock(url, opts) {
+  if (url === "/api/auth") return { ok: true, status: 200, async json() { return { require_read_auth: false, authenticated: true }; } };
+  if (url === "/api/projects" && opts && opts.method === "POST") {
+    const b = JSON.parse(opts.body);
+    let obj = projByReq.get(b.request_id);
+    if (!obj) {
+      obj = {
+        project_id: "p-" + (projByReq.size + 1), title: b.title, goal: b.goal, current_stage: "",
+        developer_client: "", reviewer_client: "", status: "active", phase: "developing",
+        done_items: [], remaining_items: [], deferred_items: [], review_count: 0, active_room_id: null,
+        state_version: 1, event_seq: 10 + projByReq.size, updated_at: 100, reviews: [],
+        operator_messages: b.initial_message ? [{ id: 1, text: b.initial_message, kind: "operator", target_role: "both", created_at: 100 }] : []
+      };
+      projByReq.set(b.request_id, obj);
+    }
+    if (dropNextProj) { dropNextProj = false; throw new Error("dropped response"); }
+    return { ok: true, status: 201, async json() { return { project: obj }; } };
+  }
+  if (url.startsWith("/api/projects/p-")) {
+    const pid = url.split("/").pop();
+    const found = Array.from(projByReq.values()).find(x => x.project_id === pid);
+    return { ok: true, status: 200, async json() { return { project: found }; } };
+  }
+  if (url === "/api/rooms" && opts && opts.method === "POST") {
+    const b = JSON.parse(opts.body);
+    let obj = roomByReq.get(b.request_id);
+    if (!obj) {
+      obj = {
+        room_id: "r-" + (roomByReq.size + 1), project_id: null, title: b.title, subtask: b.subtask || "",
+        developer_client: "", reviewer_client: "", ball: "developer", work_state: "handed_off",
+        turn_count: 0, event_seq: 20 + roomByReq.size, updated_at: 110, ball_updated_at: 110, turns: [],
+        operator_messages: b.initial_message ? [{ id: 2, text: b.initial_message, kind: "operator", target_role: "both", after_turn_seq: 0, created_at: 110 }] : []
+      };
+      roomByReq.set(b.request_id, obj);
+    }
+    if (dropNextRoom) { dropNextRoom = false; throw new Error("dropped response"); }
+    return { ok: true, status: 201, async json() { return { room: obj }; } };
+  }
+  if (url.startsWith("/api/rooms/r-")) {
+    const rid = url.split("/").pop();
+    const found = Array.from(roomByReq.values()).find(x => x.room_id === rid);
+    return { ok: true, status: 200, async json() { return { room: found }; } };
+  }
+  throw new Error("unexpected fetch: " + url);
+}
+
+vm.runInNewContext(uiCode, {
+  window: win, document: doc, navigator: {}, EventSource: FakeES, fetch: fetchMock,
+  setInterval: () => 1, setTimeout: () => 1,
+  Date, Number, String, Boolean, Object, Array, Set, Map, Math, JSON, encodeURIComponent
+});
+
+(async () => {
+  await new Promise(r => setTimeout(r, 10));
+
+  // Project mode: drop response -> edit title +1 char -> revert title -> retry -> still 1 project; then create same text again -> 2 projects!
+  doc.getElementById("openCreateProjectBtn").click();
+  let pt = doc.getElementById("createProjTitleInput");
+  let pg = doc.getElementById("createProjGoalInput");
+  let pm = doc.getElementById("createProjMsgInput");
+  pt.value = "Биллинг"; pt.trigger("input");
+  pg.value = "Цель"; pg.trigger("input");
+  pm.value = "Примечание"; pm.trigger("input");
+
+  dropNextProj = true;
+  doc.getElementById("overviewCreatePanel").submit();
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(projByReq.size, 1);
+
+  pt = doc.getElementById("createProjTitleInput");
+  pt.value = "Биллинг!"; pt.trigger("input");
+  pt.value = "Биллинг"; pt.trigger("input");
+  doc.getElementById("overviewCreatePanel").submit();
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(projByReq.size, 1, "edit-then-revert in project mode must reuse request_id");
+  assert.strictEqual(win.location.pathname, "/p/p-1");
+
+  byId.homeBtn.click();
+  doc.getElementById("openCreateProjectBtn").click();
+  pt = doc.getElementById("createProjTitleInput");
+  pg = doc.getElementById("createProjGoalInput");
+  pm = doc.getElementById("createProjMsgInput");
+  pt.value = "Биллинг"; pt.trigger("input");
+  pg.value = "Цель"; pg.trigger("input");
+  pm.value = "Примечание"; pm.trigger("input");
+  doc.getElementById("overviewCreatePanel").submit();
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(projByReq.size, 2, "next project creation with identical text after confirmed success must mint a new request_id");
+
+  // Room mode: drop response -> edit title +1 char -> revert title -> retry -> 1 room; then create same text again -> 2 rooms!
+  byId.homeBtn.click();
+  doc.getElementById("openCreateRoomBtn").click();
+  let rt = doc.getElementById("createRoomTitleInput");
+  let rm = doc.getElementById("createRoomMsgInput");
+  rt.value = "Ревью PR"; rt.trigger("input");
+  rm.value = "Проверь SQL"; rm.trigger("input");
+
+  dropNextRoom = true;
+  doc.getElementById("overviewCreatePanel").submit();
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(roomByReq.size, 1);
+
+  rt = doc.getElementById("createRoomTitleInput");
+  rt.value = "Ревью PR2"; rt.trigger("input");
+  rt.value = "Ревью PR"; rt.trigger("input");
+  doc.getElementById("overviewCreatePanel").submit();
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(roomByReq.size, 1, "edit-then-revert in room mode must reuse request_id");
+  assert.strictEqual(win.location.pathname, "/r/r-1");
+
+  byId.homeBtn.click();
+  doc.getElementById("openCreateRoomBtn").click();
+  rt = doc.getElementById("createRoomTitleInput");
+  rm = doc.getElementById("createRoomMsgInput");
+  rt.value = "Ревью PR"; rt.trigger("input");
+  rm.value = "Проверь SQL"; rm.trigger("input");
+  doc.getElementById("overviewCreatePanel").submit();
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(roomByReq.size, 2, "next room creation with identical text after confirmed success must mint a new request_id");
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+        )
+
+    def test_ui_linked_project_session_room_page_uses_permanent_project_url_in_invites_and_hint(
+        self,
+    ) -> None:
+        """Session 2 P2 #2: /r/<id> of a project-linked session invites models to /p/<project_id>; standalone keeps /r/<id>."""
+        self._run_dashboard_node_harness(
+            r"""
+const { doc, byId } = makeDom();
+let activeES = null;
+function FakeES() { this.listeners = {}; activeES = this; }
+FakeES.prototype.addEventListener = function(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); };
+FakeES.prototype.close = function() {};
+FakeES.prototype.emit = function(ev, obj) { (this.listeners[ev] || []).forEach(fn => fn({ data: JSON.stringify(obj) })); };
+
+const win = {
+  location: { pathname: "/p/demo", origin: "http://example.test:8765" },
+  history: { pushState(_s, _t, u) { win.location.pathname = u; } },
+  addEventListener() {}
+};
+
+const rLinked = {
+  room_id: "demo-1", project_id: "demo", review_number: 1, is_final_review: false,
+  title: "Review 1", subtask: "Schema", developer_client: "Antigravity", reviewer_client: "",
+  ball: "reviewer", work_state: "handed_off", turn_count: 1, event_seq: 5, updated_at: 100, ball_updated_at: 100,
+  latest_turn: { seq: 1, actor: "developer", client_name: "Antigravity", action: "review", ball_after: "reviewer", summary_primary: "Ready", summary_next: "Check", created_at: 100 },
+  turns: [{ seq: 1, actor: "developer", client_name: "Antigravity", action: "review", ball_after: "reviewer", summary_primary: "Ready", summary_next: "Check", created_at: 100 }],
+  operator_messages: []
+};
+const pDemo = {
+  project_id: "demo", title: "Demo Project", goal: "Goal", current_stage: "Schema",
+  developer_client: "Antigravity", reviewer_client: "", status: "active", phase: "in_review",
+  done_items: [], remaining_items: ["Schema"], deferred_items: [], review_count: 1,
+  active_room_id: "demo-1", active_room: rLinked, latest_room: rLinked, reviews: [rLinked],
+  operator_messages: [], state_version: 2, event_seq: 5, updated_at: 100
+};
+const rStandalone = {
+  room_id: "solo-1", project_id: null, title: "Solo Room", subtask: "Check",
+  developer_client: "Antigravity", reviewer_client: "", ball: "reviewer", work_state: "handed_off",
+  turn_count: 1, event_seq: 6, updated_at: 105, ball_updated_at: 105,
+  latest_turn: { seq: 1, actor: "developer", client_name: "Antigravity", action: "review", ball_after: "reviewer", summary_primary: "Solo", summary_next: "Check", created_at: 105 },
+  turns: [{ seq: 1, actor: "developer", client_name: "Antigravity", action: "review", ball_after: "reviewer", summary_primary: "Solo", summary_next: "Check", created_at: 105 }],
+  operator_messages: []
+};
+
+let copied = "";
+async function fetchMock(url) {
+  if (url === "/api/auth") return { ok: true, status: 200, async json() { return { require_read_auth: false, authenticated: true }; } };
+  if (url === "/api/projects/demo") return { ok: true, status: 200, async json() { return { project: pDemo }; } };
+  if (url === "/api/rooms/demo-1") return { ok: true, status: 200, async json() { return { room: rLinked }; } };
+  if (url === "/api/rooms/solo-1") return { ok: true, status: 200, async json() { return { room: rStandalone }; } };
+  throw new Error("unexpected fetch: " + url);
+}
+
+vm.runInNewContext(uiCode, {
+  window: win, document: doc, navigator: { clipboard: { async writeText(t) { copied = t; } } },
+  EventSource: FakeES, fetch: fetchMock, setInterval: () => 1, setTimeout: () => 1,
+  Date, Number, String, Boolean, Object, Array, Set, Map, Math, JSON, encodeURIComponent
+});
+
+(async () => {
+  await new Promise(r => setTimeout(r, 10));
+  activeES.emit("snapshot", { event_seq: 6, rooms: [rLinked, rStandalone], projects: [pDemo] });
+  await new Promise(r => setTimeout(r, 10));
+
+  // Click direct room history link "Сессия /r/demo-1 →" from /p/demo:
+  const directBtn = findBtnByText(byId.appRoot, "Сессия /r/demo-1");
+  assert(directBtn, "direct room history link must stay available");
+  directBtn.click();
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(win.location.pathname, "/r/demo-1");
+
+  // Hint and copied prompts on /r/demo-1 must invite to permanent /p/demo, NEVER /r/demo-1!
+  assert(byId.appRoot.textContent.includes("/p/demo"), "banner hint on project-linked room must point to /p/demo");
+  assert(!byId.appRoot.textContent.includes("ссылку этой страницы"), "project-linked room must not tell user to share /r/demo-1");
+  doc.getElementById("copyReviewerInviteBtn").click();
+  assert(copied.includes("http://example.test:8765/p/demo") && !copied.includes("/r/demo-1"), "reviewer invite must use /p/demo");
+  assert(copied.includes("связанные сессии ревью"), "reviewer invite must use project role instructions");
+  doc.getElementById("copyAuthorInviteBtn").click();
+  assert(copied.includes("http://example.test:8765/p/demo") && !copied.includes("/r/demo-1"), "author invite must use /p/demo");
+
+  // Navigate to standalone /r/solo-1 -> invites and hint still use /r/solo-1!
+  byId.homeBtn.click();
+  const sessZone = doc.getElementById("overviewSessionsZone");
+  sessZone.children[1].children[0].click();
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(win.location.pathname, "/r/solo-1");
+  doc.getElementById("copyReviewerInviteBtn").click();
+  assert(copied.includes("http://example.test:8765/r/solo-1"), "standalone room invite keeps /r/solo-1");
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+        )
+
+    def test_ui_delayed_create_responses_and_login_screen_sse_do_not_interrupt_current_user_work(
+        self,
+    ) -> None:
+        """Session 2 P2 #3: delayed create 201/401 respects current open form & mode, and SSE preserves login input."""
+        self._run_dashboard_node_harness(
+            r"""
+const { doc, byId } = makeDom();
+let activeES = null;
+function FakeES() { this.listeners = {}; activeES = this; }
+FakeES.prototype.addEventListener = function(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); };
+FakeES.prototype.close = function() {};
+FakeES.prototype.emit = function(ev, obj) { (this.listeners[ev] || []).forEach(fn => fn({ data: JSON.stringify(obj) })); };
+
+const win = {
+  location: { pathname: "/", origin: "http://example.test:8765" },
+  history: { pushState(_s, _t, u) { win.location.pathname = u; } },
+  addEventListener() {}
+};
+
+const pRead = {
+  project_id: "p-read", title: "Readable Project", goal: "Public read", current_stage: "Stage 1",
+  developer_client: "Antigravity", reviewer_client: "Codex", status: "active", phase: "developing",
+  done_items: [], remaining_items: ["Stage 1"], deferred_items: [], review_count: 0, active_room_id: null,
+  reviews: [], operator_messages: [], state_version: 1, event_seq: 3, updated_at: 90
+};
+
+let holdRoomCreate = null;
+let holdProj401 = null;
+let returnWrite401 = false;
+let roomSeq = 0;
+
+async function fetchMock(url, opts) {
+  if (url === "/api/auth" && (!opts || !opts.method || opts.method === "GET")) {
+    return { ok: true, status: 200, async json() { return { require_read_auth: false, authenticated: false }; } };
+  }
+  if (url === "/api/projects/p-read") {
+    return { ok: true, status: 200, async json() { return { project: pRead }; } };
+  }
+  if (url === "/api/rooms" && opts && opts.method === "POST") {
+    const b = JSON.parse(opts.body);
+    if (holdRoomCreate === "hold") {
+      await new Promise(res => { holdRoomCreate = res; });
+    }
+    if (returnWrite401) {
+      return { ok: false, status: 401, async json() { return { error: "unauthorized" }; } };
+    }
+    roomSeq += 1;
+    const created = {
+      room_id: "r-bg-" + roomSeq, project_id: null, title: b.title, subtask: "",
+      developer_client: "", reviewer_client: "", ball: "developer", work_state: "handed_off",
+      turn_count: 0, event_seq: 30 + roomSeq, updated_at: 120 + roomSeq, ball_updated_at: 120 + roomSeq
+    };
+    return { ok: true, status: 201, async json() { return { room: created }; } };
+  }
+  if (url === "/api/projects" && opts && opts.method === "POST") {
+    if (holdProj401 === "hold") {
+      await new Promise(res => { holdProj401 = res; });
+    }
+    return { ok: false, status: 401, async json() { return { error: "unauthorized" }; } };
+  }
+  throw new Error("unexpected fetch: " + url);
+}
+
+vm.runInNewContext(uiCode, {
+  window: win, document: doc, navigator: {}, EventSource: FakeES, fetch: fetchMock,
+  setInterval: () => 1, setTimeout: () => 1,
+  Date, Number, String, Boolean, Object, Array, Set, Map, Math, JSON, encodeURIComponent
+});
+
+(async () => {
+  await new Promise(r => setTimeout(r, 10));
+  activeES.emit("snapshot", { event_seq: 5, rooms: [], projects: [pRead] });
+
+  // 1. Submit delayed room -> switch to Project tab and focus empty createProjTitleInput (0 chars typed!) -> must NOT close or redirect!
+  doc.getElementById("openCreateRoomBtn").click();
+  let rt = doc.getElementById("createRoomTitleInput");
+  rt.value = "Фоновая комната 1"; rt.trigger("input");
+  holdRoomCreate = "hold";
+  doc.getElementById("overviewCreatePanel").submit();
+  await new Promise(r => setTimeout(r, 5));
+
+  doc.getElementById("createModeProjectTab").click();
+  const emptyProjTitle = doc.getElementById("createProjTitleInput");
+  emptyProjTitle.focus();
+  assert.strictEqual(emptyProjTitle.value, "", "second draft is completely empty");
+
+  let release = holdRoomCreate; holdRoomCreate = null; release();
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(win.location.pathname, "/", "delayed room 201 must not redirect when user switched to empty project tab");
+  assert(doc.getElementById("overviewCreatePanel"), "create panel must stay open on project mode");
+  assert.strictEqual(doc.activeElement, doc.getElementById("createProjTitleInput"), "focus stays in project title input");
+  assert(doc.getElementById("overviewSessionsZone").textContent.includes("Фоновая комната 1"), "background room added to list");
+
+  // 2. Submit delayed room -> click "Закрыть" -> delayed 201 updates list WITHOUT redirecting to /r/...!
+  doc.getElementById("createModeRoomTab").click();
+  rt = doc.getElementById("createRoomTitleInput");
+  rt.value = "Фоновая комната 2"; rt.trigger("input");
+  holdRoomCreate = "hold";
+  doc.getElementById("overviewCreatePanel").submit();
+  await new Promise(r => setTimeout(r, 5));
+
+  doc.getElementById("closeCreatePanelBtn").click();
+  assert.strictEqual(doc.getElementById("overviewCreatePanel"), null);
+  release = holdRoomCreate; holdRoomCreate = null; release();
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(win.location.pathname, "/", "delayed room 201 after closing panel must stay on /");
+  assert(doc.getElementById("overviewSessionsZone").textContent.includes("Фоновая комната 2"), "second background room added to list");
+
+  // 3. Submit delayed project (will 401) -> navigate to readable /p/p-read -> delayed 401 must NOT hijack /p/p-read with login screen!
+  doc.getElementById("openCreateProjectBtn").click();
+  const pt = doc.getElementById("createProjTitleInput");
+  const pg = doc.getElementById("createProjGoalInput");
+  pt.value = "Черновик 401"; pt.trigger("input");
+  pg.value = "Цель 401"; pg.trigger("input");
+  holdProj401 = "hold";
+  doc.getElementById("overviewCreatePanel").submit();
+  await new Promise(r => setTimeout(r, 5));
+
+  doc.getElementById("projectCard_p-read").click();
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(win.location.pathname, "/p/p-read");
+
+  release = holdProj401; holdProj401 = null; release();
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(win.location.pathname, "/p/p-read");
+  assert.strictEqual(doc.getElementById("authLoginCard"), null, "delayed 401 must not replace readable /p/p-read with login screen");
+  assert(byId.appRoot.textContent.includes("Readable Project"));
+
+  // 4. Normal 401 on open form shows login screen, preserves draft, and SSE room_update on login screen does NOT wipe typed token!
+  byId.homeBtn.click();
+  doc.getElementById("openCreateRoomBtn").click();
+  rt = doc.getElementById("createRoomTitleInput");
+  rt.value = "Сохраняемый черновик"; rt.trigger("input");
+  returnWrite401 = true;
+  doc.getElementById("overviewCreatePanel").submit();
+  await new Promise(r => setTimeout(r, 10));
+
+  const loginCardBefore = doc.getElementById("authLoginCard");
+  const tokenInput = doc.getElementById("authTokenInput");
+  assert(loginCardBefore && tokenInput, "normal 401 on active form opens login screen");
+  tokenInput.focus();
+  tokenInput.value = "typed-secret-halfway";
+  tokenInput.trigger("input");
+
+  activeES.emit("room_update", { event_seq: 99, project: Object.assign({}, pRead, { event_seq: 99 }) });
+  assert.strictEqual(doc.getElementById("authLoginCard"), loginCardBefore, "SSE must not tear down open login card");
+  assert.strictEqual(doc.getElementById("authTokenInput").value, "typed-secret-halfway", "SSE must not wipe typed login token");
+  assert.strictEqual(doc.activeElement, tokenInput, "login input keeps focus across SSE");
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+        )
+
+    def test_ui_project_summary_fallback_on_delayed_or_503_detail_and_history_tab_restoration(
+        self,
+    ) -> None:
+        """Session 2 P2 #4 & P3 #3: summary fallback on 503 + deduplicated GET, and Back/Forward + '← К проекту' tab restore."""
+        self._run_dashboard_node_harness(
+            r"""
+const { doc, byId } = makeDom();
+function countOccurrences(haystack, needle) {
+  return String(haystack || "").split(needle).length - 1;
+}
+
+let activeES = null;
+function FakeES() { this.listeners = {}; activeES = this; }
+FakeES.prototype.addEventListener = function(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); };
+FakeES.prototype.close = function() {};
+FakeES.prototype.emit = function(ev, obj) { (this.listeners[ev] || []).forEach(fn => fn({ data: JSON.stringify(obj) })); };
+
+const histEntries = [{ state: null, url: "/" }];
+let histIdx = 0;
+const winListeners = {};
+const win = {
+  location: { pathname: "/", origin: "http://example.test:8765" },
+  history: {
+    get state() { return histEntries[histIdx].state; },
+    pushState(st, _t, u) {
+      histEntries.splice(histIdx + 1);
+      histEntries.push({ state: st, url: u });
+      histIdx = histEntries.length - 1;
+      win.location.pathname = u;
+    },
+    replaceState(st, _t, u) {
+      histEntries[histIdx] = { state: st, url: u };
+      win.location.pathname = u;
+    },
+    back() {
+      assert(histIdx > 0, "cannot go back past start");
+      histIdx -= 1;
+      win.location.pathname = histEntries[histIdx].url;
+      (winListeners.popstate || []).forEach(fn => fn({ state: histEntries[histIdx].state }));
+    },
+    forward() {
+      assert(histIdx + 1 < histEntries.length, "cannot go forward past end");
+      histIdx += 1;
+      win.location.pathname = histEntries[histIdx].url;
+      (winListeners.popstate || []).forEach(fn => fn({ state: histEntries[histIdx].state }));
+    }
+  },
+  addEventListener(ev, fn) { (winListeners[ev] = winListeners[ev] || []).push(fn); }
+};
+
+const r1Summary = {
+  room_id: "r-h1", project_id: "p-hist", review_number: 1, is_final_review: false,
+  title: "Review 1", subtask: "Arch", developer_client: "Antigravity", reviewer_client: "Codex",
+  ball: "done", work_state: "done", turn_count: 2, event_seq: 10, updated_at: 100, ball_updated_at: 100,
+  latest_turn: { seq: 2, actor: "reviewer", client_name: "Codex", action: "done", ball_after: "done", summary_primary: "R1_LATEST_SUMMARY", summary_next: "Proceed", created_at: 100 },
+  latest_operator_message: { id: 3, room_id: "r-h1", after_turn_seq: 1, kind: "operator", target_role: "both", author_name: "Оператор", text: "R1_OP_NOTE", created_at: 95 }
+};
+const r2Summary = {
+  room_id: "r-h2", project_id: "p-hist", review_number: 2, is_final_review: false,
+  title: "Review 2", subtask: "Impl", developer_client: "Antigravity", reviewer_client: "Codex",
+  ball: "reviewer", work_state: "in_progress", turn_count: 1, event_seq: 15, updated_at: 150, ball_updated_at: 150, ball_claimed_at: 150,
+  latest_turn: { seq: 1, actor: "developer", client_name: "Antigravity", action: "review", ball_after: "reviewer", summary_primary: "R2_TURN1_SUMMARY", summary_next: "Review", created_at: 150 },
+  latest_operator_message: null
+};
+const pSummary = {
+  project_id: "p-hist", title: "History Project", goal: "Test fallback & popstate", current_stage: "Impl",
+  developer_client: "Antigravity", reviewer_client: "Codex", status: "active", phase: "in_review",
+  done_items: ["Arch"], remaining_items: ["Impl"], deferred_items: [], review_count: 2,
+  active_room_id: "r-h2", active_room: r2Summary, latest_room: r2Summary,
+  state_version: 3, event_seq: 15, updated_at: 150
+};
+
+const r1Full = Object.assign({}, r1Summary, {
+  turns: [
+    { seq: 1, actor: "developer", client_name: "Antigravity", action: "review", ball_after: "reviewer", summary_primary: "R1_TURN1_FULL", summary_next: "Check", details: "R1_D1", created_at: 90 },
+    { seq: 2, actor: "reviewer", client_name: "Codex", action: "done", ball_after: "done", summary_primary: "R1_LATEST_SUMMARY", summary_next: "Proceed", details: "R1_D2", created_at: 100 }
+  ],
+  operator_messages: [r1Summary.latest_operator_message]
+});
+const r2Full = Object.assign({}, r2Summary, {
+  turns: [
+    { seq: 1, actor: "developer", client_name: "Antigravity", action: "review", ball_after: "reviewer", summary_primary: "R2_TURN1_SUMMARY", summary_next: "Review", details: "R2_D1", created_at: 150 }
+  ],
+  operator_messages: []
+});
+
+let holdProjGet = "hold503";
+async function fetchMock(url) {
+  if (url === "/api/auth") return { ok: true, status: 200, async json() { return { require_read_auth: false, authenticated: true }; } };
+  if (url === "/api/projects/p-hist") {
+    if (holdProjGet === "hold503") {
+      await new Promise(res => { holdProjGet = res; });
+      return { ok: false, status: 503, async json() { return { error: "unavailable" }; } };
+    }
+    if (holdProjGet === "fail503") {
+      return { ok: false, status: 503, async json() { return { error: "unavailable" }; } };
+    }
+    return {
+      ok: true, status: 200,
+      async json() {
+        return { project: Object.assign({}, pSummary, { reviews: [r2Full, r1Full], operator_messages: [r1Summary.latest_operator_message] }) };
+      }
+    };
+  }
+  if (url === "/api/rooms/r-h1") {
+    return { ok: true, status: 200, async json() { return { room: r1Full }; } };
+  }
+  throw new Error("unexpected fetch: " + url);
+}
+
+vm.runInNewContext(uiCode, {
+  window: win, document: doc, navigator: {}, EventSource: FakeES, fetch: fetchMock,
+  setInterval: () => 1, setTimeout: () => 1,
+  Date, Number, String, Boolean, Object, Array, Set, Map, Math, JSON, encodeURIComponent
+});
+
+(async () => {
+  await new Promise(r => setTimeout(r, 10));
+  activeES.emit("snapshot", { event_seq: 15, rooms: [r1Summary, r2Summary], projects: [pSummary] });
+
+  // 1. Click Session #1 chip while GET is held -> summary turn & operator message render immediately!
+  doc.getElementById("linkedSessionChip_p-hist_1").click();
+  assert(byId.appRoot.textContent.includes("R1_LATEST_SUMMARY"), "Session #1 latest_turn visible while GET is pending");
+  assert(byId.appRoot.textContent.includes("R1_OP_NOTE"), "Session #1 latest_operator_message visible while GET is pending");
+
+  // Release GET with 503 -> warning says "Показана актуальная сводка", and both #1 and #2 show their summary turns!
+  const rel503 = holdProjGet; holdProjGet = "fail503"; rel503();
+  await new Promise(r => setTimeout(r, 10));
+  assert(byId.appRoot.textContent.includes("Показана актуальная сводка"), "503 fallback warning shown");
+  assert(byId.appRoot.textContent.includes("R1_LATEST_SUMMARY"), "Session #1 summary stays visible after 503");
+  assert(byId.appRoot.textContent.includes("R1_OP_NOTE"), "Session #1 operator note stays visible after 503");
+
+  doc.getElementById("reviewTab_2").click();
+  assert(byId.appRoot.textContent.includes("R2_TURN1_SUMMARY"), "Session #2 latest_turn visible after 503");
+
+  // Now let GET succeed (200) -> full history loads with zero duplicates!
+  holdProjGet = "ok200";
+  doc.getElementById("reviewTab_1").click();
+  activeES.emit("room_update", { event_seq: 15, project: pSummary });
+  await new Promise(r => setTimeout(r, 10));
+  assert(byId.appRoot.textContent.includes("R1_TURN1_FULL"), "full turn 1 loaded on 200");
+  assert.strictEqual(countOccurrences(byId.appRoot.textContent, "R1_LATEST_SUMMARY"), 1, "turn 2 not duplicated after 200");
+  assert.strictEqual(countOccurrences(byId.appRoot.textContent, "R1_OP_NOTE"), 1, "operator message not duplicated after 200");
+
+  // Emit newer SSE turn #2 for Session #2 while subsequent GET returns 503 -> Session #2 shows BOTH R2_TURN1_SUMMARY and R2_TURN2_SSE!
+  holdProjGet = "fail503";
+  const r2Turn2Sse = Object.assign({}, r2Summary, {
+    turn_count: 2, ball: "developer", work_state: "handed_off", event_seq: 20,
+    latest_turn: { seq: 2, actor: "reviewer", client_name: "Codex", action: "return", ball_after: "developer", summary_primary: "R2_TURN2_SSE", summary_next: "Fix", created_at: 180 }
+  });
+  activeES.emit("room_update", {
+    event_seq: 20,
+    room: r2Turn2Sse,
+    project: Object.assign({}, pSummary, { event_seq: 20, active_room: r2Turn2Sse, latest_room: r2Turn2Sse })
+  });
+  await new Promise(r => setTimeout(r, 10));
+  doc.getElementById("reviewTab_2").click();
+  assert(byId.appRoot.textContent.includes("R2_TURN1_SUMMARY") && byId.appRoot.textContent.includes("R2_TURN2_SSE"), "both prior turn and new SSE latest_turn preserved on Session #2");
+
+  // 2. Navigation history & "← К проекту":
+  holdProjGet = "ok200";
+  byId.homeBtn.click();
+  // Visit A: open Session #1 from Home
+  doc.getElementById("linkedSessionChip_p-hist_1").click();
+  await new Promise(r => setTimeout(r, 10));
+  assert(byId.appRoot.textContent.includes("Просмотр архива Ревью № 1"), "Visit A is on Session #1");
+
+  // Go Home, then Visit B: click Project card itself (opens Session #2)
+  byId.homeBtn.click();
+  doc.getElementById("projectCard_p-hist").click();
+  await new Promise(r => setTimeout(r, 10));
+  assert(byId.appRoot.textContent.includes("Ревью № 2 · переходы"), "Visit B is on active Session #2");
+
+  // Two Browser Back presses -> back to Home, then back to Visit A (/p/p-hist on Session #1)!
+  win.history.back();
+  assert.strictEqual(win.location.pathname, "/");
+  win.history.back();
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(win.location.pathname, "/p/p-hist");
+  assert(byId.appRoot.textContent.includes("Просмотр архива Ревью № 1"), "Browser Back x2 must restore Session #1");
+
+  // Two Browser Forward presses -> restores Visit B (/p/p-hist on Session #2)!
+  win.history.forward();
+  win.history.forward();
+  await new Promise(r => setTimeout(r, 10));
+  assert(byId.appRoot.textContent.includes("Ревью № 2 · переходы"), "Browser Forward x2 must restore Session #2");
+
+  // Switch to Session #1 tab, open direct room page /r/r-h1, and click "← К проекту" -> stays on Session #1!
+  doc.getElementById("reviewTab_1").click();
+  findBtnByText(byId.appRoot, "Сессия /r/r-h1").click();
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(win.location.pathname, "/r/r-h1");
+  findBtnByText(byId.appRoot, "← К проекту").click();
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(win.location.pathname, "/p/p-hist");
+  assert(byId.appRoot.textContent.includes("Просмотр архива Ревью № 1"), "'← К проекту' from /r/r-h1 must preserve Session #1 selection");
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
