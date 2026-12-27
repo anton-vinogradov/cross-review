@@ -2020,6 +2020,285 @@ class SkillAndConfigTest(unittest.TestCase):
             for fl in req_flags:
                 self.assertIn(fl, help_out, f"CLI '{subcmd} --help' missing documented flag {fl!r}")
 
+    def test_replan_during_final_review_updates_goal_spec_and_preserves_all_four_artifact_statuses(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str).resolve()
+            harness = SwappableServerHarness(tmp / "replan4.db", version="1" * 40)
+            try:
+                c = harness.client()
+                created_proj = c.create_project(
+                    title="Four-status replan check",
+                    goal="Deliver initial two modules.",
+                    goal_spec="Outcome: M1 and M2 tested.",
+                    done_items=[],
+                    remaining_items=["Stage 1", "Stage 2"],
+                    artifacts=[
+                        {"key": "m1", "title": "Module 1", "status": "ready", "summary": "Done M1"},
+                        {"key": "m2", "title": "Module 2", "status": "ready", "summary": "Done M2"},
+                        {"key": "m3", "title": "Module 3", "status": "in_progress", "summary": "WIP M3"},
+                    ],
+                    developer_client="Antigravity",
+                    initial_turn={
+                        "summary_primary": "Initial plan.",
+                        "summary_next": "Verify M1 and plan.",
+                    },
+                    request_id="mk-p4",
+                )
+                pid = created_proj["project_id"]
+                r1_id = created_proj["active_room_id"]
+                # Reviewer selectively verifies only `m1` on Session #1 close (`m2` stays `ready`, `m3` stays `in_progress`):
+                c.send_turn(
+                    room_id=r1_id,
+                    actor="reviewer",
+                    client_name="Codex",
+                    action="done",
+                    expected_turn_seq=1,
+                    seen_operator_msg_id=0,
+                    expected_state_version=1,
+                    verified_artifact_keys=["m1"],
+                    summary_primary="Verified m1.",
+                    summary_next="Finish m3.",
+                    request_id="r1-done",
+                )
+                # Author finishes m3 (`ready`, preserving `m1` as `verified` and `m2` as `ready`) and opens Final Review #2:
+                c.update_project_progress(
+                    project_id=pid,
+                    actor="developer",
+                    client_name="Antigravity",
+                    expected_state_version=2,
+                    artifacts=[
+                        {"key": "m1", "title": "Module 1", "status": "verified", "summary": "Done M1"},
+                        {"key": "m2", "title": "Module 2", "status": "ready", "summary": "Done M2"},
+                        {"key": "m3", "title": "Module 3", "status": "ready", "summary": "Done M3"},
+                    ],
+                )
+                r2 = c.start_project_review(
+                    project_id=pid,
+                    client_name="Antigravity",
+                    expected_state_version=3,
+                    done_items=["Stage 1", "Stage 2"],
+                    remaining_items=[],
+                    final_review=True,
+                    summary_primary="All 3 modules ready.",
+                    summary_next="Final check.",
+                    request_id="r2-open",
+                )
+                r2_id = r2["room"]["room_id"]
+                c.send_project_operator_message(pid, text="Expand M3 and add M4 benchmark", request_id="op-m4")
+                c.send_turn(
+                    room_id=r2_id,
+                    actor="reviewer",
+                    client_name="Codex",
+                    action="return",
+                    expected_turn_seq=1,
+                    seen_operator_msg_id=1,
+                    summary_primary="Operator added M4 and expanded M3.",
+                    summary_next="Replan with final_review=false.",
+                    request_id="r2-ret",
+                )
+                replan_pf = tmp / "replan4.json"
+                replan_pf.write_text(
+                    json.dumps(
+                        {
+                            "room": f"http://127.0.0.1:8765/r/{r2_id}",
+                            "role": "author",
+                            "expected_seq": 2,
+                            "expected_state_version": 4,
+                            "subtask": "Replanning goal_spec and 4 artifact statuses",
+                            "goal": "Deliver M1-M4 with benchmark.",
+                            "goal_spec": "Outcome: M1-M4 tested and benchmarked.",
+                            "remaining_items": ["Expand M3 and add M4"],
+                            "final_review": False,
+                            "artifacts": [
+                                {"key": "m1", "title": "Module 1", "status": "verified", "summary": "Done M1"},
+                                {"key": "m2", "title": "Module 2", "status": "ready", "summary": "Done M2"},
+                                {"key": "m3", "title": "Module 3", "status": "in_progress", "summary": "Reworking M3"},
+                                {"key": "m4", "title": "Module 4", "status": "planned", "summary": "Planned M4"},
+                            ],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                with (
+                    patch.dict(
+                        os.environ,
+                        {
+                            "XREVIEW_SERVER": "http://127.0.0.1:8765",
+                            "XREVIEW_CONFIG_DIR": str(tmp / "cfg"),
+                            "XREVIEW_STATE_DIR": str(tmp / "state"),
+                        },
+                        clear=False,
+                    ),
+                    patch("xreview.cli.ReviewClient", side_effect=lambda *a, **kw: harness.client()),
+                    patch("sys.stdout", io.StringIO()),
+                ):
+                    self.assertEqual(cli.main(["progress", "--payload-file", str(replan_pf)]), 0)
+                c.send_turn(
+                    room_id=r2_id,
+                    actor="developer",
+                    client_name="Antigravity",
+                    action="review",
+                    expected_turn_seq=2,
+                    seen_operator_msg_id=1,
+                    summary_primary="Replanned goal_spec and 4 artifacts.",
+                    summary_next="Confirm revised plan.",
+                    request_id="r2-rev",
+                )
+                closed = c.send_turn(
+                    room_id=r2_id,
+                    actor="reviewer",
+                    client_name="Codex",
+                    action="done",
+                    expected_turn_seq=3,
+                    seen_operator_msg_id=1,
+                    summary_primary="Plan aligned.",
+                    summary_next="Proceed with M3/M4.",
+                    request_id="r2-done",
+                )
+                proj = closed["project"]
+                self.assertEqual(proj["phase"], "developing")
+                self.assertEqual(proj["goal_spec"], "Outcome: M1-M4 tested and benchmarked.")
+                statuses = {a["key"]: a["status"] for a in proj["artifacts"]}
+                self.assertEqual(
+                    statuses,
+                    {"m1": "verified", "m2": "ready", "m3": "in_progress", "m4": "planned"},
+                )
+            finally:
+                harness.close()
+
+    def test_standalone_room_rejects_project_fields_and_developing_project_supports_start_ask_operator(
+        self,
+    ) -> None:
+        from xreview.client import RemoteAPIError
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str).resolve()
+            harness = SwappableServerHarness(tmp / "standalone_and_pause.db", version="1" * 40)
+            try:
+                c = harness.client()
+                # 1. Standalone `/r/<id>` rejects project map/artifact fields on `progress` and `send` with HTTP 400:
+                standalone = c.create_room(
+                    title="Standalone PR check",
+                    developer_client="Antigravity",
+                    subtask="Checking diff",
+                    initial_turn={
+                        "summary_primary": "Initial PR review request.",
+                        "summary_next": "Inspect SQLite lock handling.",
+                    },
+                    request_id="st-create",
+                )
+                st_id = standalone["room_id"]
+                with self.assertRaises(RemoteAPIError) as e_prog:
+                    c.update_progress(
+                        room_id=st_id,
+                        actor="reviewer",
+                        client_name="Codex",
+                        expected_turn_seq=1,
+                        subtask="Reviewing",
+                        goal_spec="Not allowed on standalone room",
+                    )
+                self.assertEqual(e_prog.exception.status, 400)
+
+                with self.assertRaises(RemoteAPIError) as e_send:
+                    c.send_turn(
+                        room_id=st_id,
+                        actor="reviewer",
+                        client_name="Codex",
+                        action="done",
+                        expected_turn_seq=1,
+                        seen_operator_msg_id=0,
+                        verified_artifact_keys=["anything"],
+                        summary_primary="Done.",
+                        summary_next="None.",
+                        request_id="st-bad-verify",
+                    )
+                self.assertEqual(e_send.exception.status, 400)
+
+                # 2. Between project reviews (`phase == "developing"`), `start` with `"action": "ask_operator"`
+                #    opens a linked session directly in `operator_dev` pause and resumes via `send` (`action: "review"`):
+                created_p = c.create_project(
+                    title="Pause between reviews check",
+                    goal="Ship feature cleanly.",
+                    done_items=[],
+                    remaining_items=["Stage 1", "Stage 2"],
+                    developer_client="Antigravity",
+                    initial_turn={
+                        "summary_primary": "Plan.",
+                        "summary_next": "Approve Stage 1.",
+                    },
+                    request_id="p-ask-1",
+                )
+                pid = created_p["project_id"]
+                r1_id = created_p["active_room_id"]
+                c.send_turn(
+                    room_id=r1_id,
+                    actor="reviewer",
+                    client_name="Codex",
+                    action="done",
+                    expected_turn_seq=1,
+                    seen_operator_msg_id=0,
+                    summary_primary="Stage 1 aligned.",
+                    summary_next="Develop Stage 2.",
+                    request_id="p-ask-r1-done",
+                )
+
+                env_patch = patch.dict(
+                    os.environ,
+                    {
+                        "XREVIEW_SERVER": "http://127.0.0.1:8765",
+                        "XREVIEW_CONFIG_DIR": str(tmp / "cfg"),
+                        "XREVIEW_STATE_DIR": str(tmp / "state"),
+                    },
+                    clear=False,
+                )
+                ask_pf = tmp / "start-ask-op.json"
+                ask_pf.write_text(
+                    json.dumps(
+                        {
+                            "project": f"http://127.0.0.1:8765/p/{pid}",
+                            "action": "ask_operator",
+                            "expected_state_version": 2,
+                            "done_items": ["Stage 1"],
+                            "remaining_items": ["Stage 2"],
+                            "summary": "Need product decision on retention TTL.",
+                            "next": "Answer in author chat to resume.",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                ask_out = io.StringIO()
+                with env_patch, patch("xreview.cli.ReviewClient", side_effect=lambda *a, **kw: harness.client()), patch("sys.stdout", ask_out):
+                    self.assertEqual(cli.main(["start", "--payload-file", str(ask_pf)]), 0)
+                opened_ask = json.loads(ask_out.getvalue())
+                self.assertEqual(opened_ask["active_room"]["ball"], "operator_dev")
+                r2_id = opened_ask["active_room"]["room_id"]
+
+                resume_pf = tmp / "resume-from-ask.json"
+                resume_pf.write_text(
+                    json.dumps(
+                        {
+                            "room": f"http://127.0.0.1:8765/r/{r2_id}",
+                            "role": "author",
+                            "action": "review",
+                            "expected_seq": 1,
+                            "seen_operator_msg_id": 0,
+                            "summary": "User chose 30-day retention; implemented Stage 2.",
+                            "next": "Review Stage 2 implementation.",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                res_out = io.StringIO()
+                with env_patch, patch("xreview.cli.ReviewClient", side_effect=lambda *a, **kw: harness.client()), patch("sys.stdout", res_out):
+                    self.assertEqual(cli.main(["send", "--payload-file", str(resume_pf)]), 0)
+                resumed = json.loads(res_out.getvalue())
+                self.assertEqual(resumed["room"]["ball"], "reviewer")
+                self.assertEqual(resumed["room"]["turn_count"], 2)
+            finally:
+                harness.close()
+
 
 if __name__ == "__main__":
     unittest.main()

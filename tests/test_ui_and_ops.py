@@ -1575,6 +1575,170 @@ vm.runInContext(uiCode, sandbox);
             )
             self.assertEqual(live_version["v"], sha_a)
 
+    def test_showcase_svg_mockups_stay_up_to_date_fit_bounds_and_match_dashboard_and_readmes(self) -> None:
+        """Stage 4: SVG showcase mockups must match generator, fit container/pill bounds, align with ui.py, and resolve in READMEs."""
+        import importlib.util
+        import re
+        import xml.etree.ElementTree as ET
+
+        gen_path = REPO_ROOT / "scripts" / "generate_showcase.py"
+        spec = importlib.util.spec_from_file_location("generate_showcase", gen_path)
+        assert spec is not None and spec.loader is not None
+        gen_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gen_mod)
+
+        # 1. `--check` passes against committed `docs/assets/*.svg` and `--out-dir` writes identical deterministic SVGs:
+        self.assertEqual(gen_mod.main(["--check"]), 0)
+        with tempfile.TemporaryDirectory() as tmp_str:
+            out_dir = Path(tmp_str) / "assets"
+            self.assertEqual(gen_mod.main(["--out-dir", str(out_dir)]), 0)
+            for name in gen_mod.SHOWCASE_BUILDERS:
+                committed = (REPO_ROOT / "docs" / "assets" / name).read_text(encoding="utf-8")
+                fresh = (out_dir / name).read_text(encoding="utf-8")
+                self.assertEqual(committed, fresh, name)
+
+        # 2. Showcase assets remain repo-only and never bloat `GET /api/skill?include_files=1`:
+        with tempfile.TemporaryDirectory() as b_tmp:
+            harness = SwappableServerHarness(Path(b_tmp) / "bundle.db")
+            try:
+                bundle = harness.client().get_skill_bundle(include_files=True)
+                for rel in bundle["contents"]:
+                    self.assertFalse(rel.startswith("docs/"), rel)
+                    self.assertNotEqual(rel, "scripts/generate_showcase.py")
+            finally:
+                harness.close()
+
+        # 3. Color palette and core UI strings in `generate_showcase.py` align with `xreview/ui.py`:
+        for tok_name, hex_val in (
+            ("canvas", gen_mod.COLORS["canvas"]),
+            ("card", gen_mod.COLORS["card"]),
+            ("blue", gen_mod.COLORS["blue"]),
+            ("green", gen_mod.COLORS["green"]),
+            ("purple", gen_mod.COLORS["purple"]),
+            ("amber", gen_mod.COLORS["amber"]),
+        ):
+            self.assertIn(hex_val.lower(), DASHBOARD_HTML.lower(), f"palette token {tok_name}={hex_val} missing in ui.py")
+        for ui_term in (
+            "Проекты",
+            "Разовые сессии",
+            "На связи",
+            "Активные проекты",
+            "Только активные",
+            "Только завершённые",
+            "Связанные сессии кросс-ревью",
+            "Пауза у контрольной точки",
+            "Цель проекта и ожидаемый результат",
+            "Формальное описание цели и критерии завершения",
+            "Актуальные артефакты проекта",
+            "Проверено ревьюером",
+            "Готово к проверке",
+            "Всё общение",
+            "Свежие записи сверху",
+        ):
+            self.assertIn(ui_term, DASHBOARD_HTML, ui_term)
+
+        # 4. XML validity + conservative horizontal text/pill/column geometry checks on all 3 SVGs:
+        ns = {"svg": "http://www.w3.org/2000/svg"}
+        for name in gen_mod.SHOWCASE_BUILDERS:
+            svg_text = (REPO_ROOT / "docs" / "assets" / name).read_text(encoding="utf-8")
+            root = ET.fromstring(svg_text)
+            canvas_w = float(root.attrib["width"])
+            self.assertIn("UI Mockup · Макет панели", svg_text, name)
+
+            rects = []
+            for r in root.findall(".//svg:rect", ns):
+                w = float(r.attrib["width"])
+                h = float(r.attrib["height"])
+                rects.append((float(r.attrib["x"]), float(r.attrib["y"]), w, h))
+
+            # Vertical divider lines at x=560 mark 2-column subcards (`y1..y2`):
+            two_col_bands = [
+                (float(ln.attrib["y1"]), float(ln.attrib["y2"]))
+                for ln in root.findall(".//svg:line", ns)
+                if float(ln.attrib["x1"]) == 560.0 and float(ln.attrib["x2"]) == 560.0
+            ]
+            pills = [(rx, ry, rw, rh) for (rx, ry, rw, rh) in rects if 18.0 <= rh <= 32.0 and rw < 500.0]
+
+            for t_el in root.findall(".//svg:text", ns):
+                txt = (t_el.text or "").strip()
+                self.assertTrue(txt, f"empty <text> in {name}")
+                tx = float(t_el.attrib["x"])
+                ty = float(t_el.attrib["y"])
+                fs = float(t_el.attrib.get("font-size", "12"))
+                anchor = t_el.attrib.get("text-anchor", "start")
+                is_mono = "mono" in t_el.attrib.get("class", "")
+                is_bold = t_el.attrib.get("font-weight", "400") in ("600", "700")
+                factor = 0.62 if is_mono else (0.61 if is_bold else 0.57)
+                est_w = len(txt) * fs * factor
+                if anchor == "middle":
+                    x0, x1 = tx - est_w / 2.0, tx + est_w / 2.0
+                elif anchor == "end":
+                    x0, x1 = tx - est_w, tx
+                else:
+                    x0, x1 = tx, tx + est_w
+
+                self.assertGreaterEqual(x0, 12.0, f"{name}: {txt!r} overflows left canvas edge ({x0:.1f})")
+                self.assertLessEqual(x1, canvas_w - 12.0, f"{name}: {txt!r} overflows right canvas edge ({x1:.1f})")
+
+                # If inside a 2-column subcard's left column, must stay left of the x=560 divider!
+                for y1_div, y2_div in two_col_bands:
+                    if (y1_div - 4.0) <= ty <= (y2_div + 4.0) and x0 < 560.0:
+                        self.assertLessEqual(
+                            x1,
+                            552.0,
+                            f"{name}: left-column text {txt!r} crosses x=560 divider (est x1={x1:.1f})",
+                        )
+
+                # Check pill containment vs sibling pill collision:
+                containing_pills = [
+                    (px, py, pw, ph)
+                    for (px, py, pw, ph) in pills
+                    if py <= ty <= (py + ph) and (px - 2.0) <= tx <= (px + pw + 2.0)
+                ]
+                if containing_pills:
+                    px, py, pw, ph = min(containing_pills, key=lambda item: item[2])
+                    self.assertGreaterEqual(
+                        x0,
+                        px + 3.0,
+                        f"{name}: pill text {txt!r} overflows pill left edge ({x0:.1f} < {px + 3.0:.1f})",
+                    )
+                    self.assertLessEqual(
+                        x1,
+                        px + pw - 3.0,
+                        f"{name}: pill text {txt!r} overflows pill right edge ({x1:.1f} > {px + pw - 3.0:.1f})",
+                    )
+                else:
+                    for px, py, pw, ph in pills:
+                        if (py - 2.0) <= ty <= (py + ph + 4.0):
+                            overlaps = min(x1, px + pw) - max(x0, px)
+                            self.assertLessEqual(
+                                overlaps,
+                                0.0,
+                                f"{name}: text {txt!r} ({x0:.1f}..{x1:.1f}) collides with pill ({px:.1f}..{px + pw:.1f})",
+                            )
+
+        # 5. Both `README.md` and `README.ru.md` embed all 3 SVGs and have zero broken relative links:
+        link_re = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+        for doc_name in ("README.md", "README.ru.md"):
+            doc_text = (REPO_ROOT / doc_name).read_text(encoding="utf-8")
+            for required in (
+                "docs/assets/mockup-1-projects-overview.svg",
+                "docs/assets/mockup-2-project-passport.svg",
+                "docs/assets/mockup-3-unified-review-feed.svg",
+                "scripts/generate_showcase.py --check",
+                "--bootstrap-from-server",
+                "sync-skill --bootstrap",
+            ):
+                self.assertIn(required, doc_text, f"{doc_name} missing {required!r}")
+            for raw_target in link_re.findall(doc_text):
+                target = raw_target.split("#", 1)[0].strip()
+                if not target or target.startswith(("http://", "https://", "mailto:")):
+                    continue
+                self.assertTrue(
+                    (REPO_ROOT / target).is_file(),
+                    f"{doc_name} references missing relative path: {target!r}",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,106 +2,192 @@
 
 [English](README.md) | [Русский](README.ru.md)
 
-Cross-Review connects two model chats through one shared room link (`/r/<id>`) or multi-stage project link (`/p/<id>`), a dark live web dashboard, and a Server-Sent Events (SSE) push stream. One model (`author`) performs the task or drives a project across milestones while the second model (`reviewer`) aligns checkpoints upfront, validates progress, and shares accountability for achieving the goal.
+Cross-Review connects two AI coding chats through one shared link so one model builds and the other reviews. Server-Sent Events (SSE) wake each chat on its turn, and a dark web dashboard shows live progress.
 
-## How It Works
+You paste one link into the second chat instead of copying plans, diffs, and review reports by hand. Both models align on the goal, pass turns automatically, and deliver a verified result.
 
-1. Create a multi-stage project (`/p/<id>`) on the **Projects** screen (`/`) or a single review session (`/r/<id>`) on the **Standalone Sessions** screen (`/sessions`) and copy the ready prompts for the `author` and `reviewer` chats, or ask the first model chat to create one via CLI.
-2. Paste that single link into the model chats, such as Codex Desktop or Antigravity. One permanent `/p/<id>` link covers every linked review session across the project.
-3. After a review finishes, `author` can code for hours or days without triggering silence timeouts, then automatically open the next linked review session inside the same project for SSE pickup by `reviewer`.
-4. The web dashboard separates **Projects** (`/` — with linked review session chips, roadmap progress, and a completed-only filter) and **Standalone Sessions** (`/sessions`) onto distinct screens, while each project page opens a unified **All Communication** feed across every review and agreement session.
-5. You can post a shared or `@`-targeted message inside a room or project at any time — including between reviews while `author` is developing. Neither model can close a review or complete the project without reading your latest message.
-6. If two transitions make no progress or the models disagree, the active model pauses the room and asks you directly in its own chat.
+## Why Teams and Solo Engineers Use Cross-Review
 
-## Install as an Agent Skill
+- **No manual copy-pasting between chats:** `author` submits a plan or code checkpoint, and `reviewer` wakes immediately on the SSE push stream.
+- **Reviewer accountability from Stage 1:** on Turn #1, `reviewer` checks that `author` separated your request from assumptions. Both models lock in a formal `goal_spec` and concrete `artifacts`, preventing code tasks from shrinking to text reports.
+- **Multi-stage projects without false timeouts:** in a project (`/p/<id>`), `author` codes for hours between checkpoints and opens linked reviews under the same URL. Unfinished artifacts (`planned` or `in_progress`) block closing the project early.
+- **Full human control at any moment:** the web dashboard shows who holds the ball, what changed, what remains, and live expandable artifacts. Pause work at the next clean checkpoint or post a shared `@` message that blocks closing until read.
 
-Send this prompt to any agent that supports skills and shell commands:
+## Visual Walkthrough (Updatable UI Mockups)
+
+These vector UI mockups match the live dashboard and regenerate deterministically with `python3 -B scripts/generate_showcase.py`.
+
+### 1. Projects Screen (`/`) — Who Holds the Ball Across Parallel Workstreams
+
+The main screen tracks active projects, CLI SSE connections, linked review chips, artifact counters, and checkpoint pause controls. Quick single-shot checks live on the separate **Standalone Sessions** (`/sessions`) screen.
+
+![Cross-Review Projects Screen UI Mockup](docs/assets/mockup-1-projects-overview.svg)
+
+### 2. Project Passport (`/p/<id>`) — Formal Goal, Progress Map, and Live Verified Artifacts
+
+Each project page shows the formal goal specification (`goal_spec`), the **Done / Remaining** stage map, and live artifacts. Artifacts advance from `planned` and `in_progress` to `ready` and reviewer-confirmed `verified`, with expandable Markdown content.
+
+![Cross-Review Project Passport UI Mockup](docs/assets/mockup-2-project-passport.svg)
+
+### 3. Unified Feed (`Всё общение`) — Automatic Handoffs, Human `@` Steering, and Verified Completion
+
+The unified feed merges every review session and human `@` message into one timeline. When you steer scope mid-project, neither model can close the project until it reads your message and verifies all artifacts.
+
+![Cross-Review Unified Communication Feed UI Mockup](docs/assets/mockup-3-unified-review-feed.svg)
+
+---
+
+## Quick Start in 60 Seconds
+
+Cross-Review uses only the **Python 3.11+** standard library and built-in SQLite, with zero `pip` packages.
+
+### 1. Start the Local Server
+
+```sh
+git clone https://github.com/anton-vinogradov/cross-review.git
+cd cross-review
+python3 -B -m xreview.server --db ./xreview.db --host 127.0.0.1 --port 8765
+```
+
+Open `http://127.0.0.1:8765` in your browser and check `http://127.0.0.1:8765/api/health`.
+
+### 2. Install the Skill in Your Agent Chats
+
+Paste this prompt into any agent chat with shell access, or run the manual commands below:
 
 ```text
 Install cross-review from https://github.com/anton-vinogradov/cross-review as a skill for the current agent.
-Use the skill installation method and skill directory supported by this agent.
-Prefer a standalone Git clone if supported so automatic skill updates work out of the box.
-Verify that the skill is available.
+Prefer a standalone Git clone in this agent's skills directory so automatic skill updates stay enabled.
+Save the Cross-Review server URL http://127.0.0.1:8765 and verify bin/xreview --help.
 ```
 
-### Manual Installation
-
-In Codex:
+**Manual Git installation (Codex / Antigravity):**
 
 ```sh
+# Codex
 git clone --branch main https://github.com/anton-vinogradov/cross-review.git "$HOME/.agents/skills/cross-review"
-```
 
-In Antigravity:
-
-```sh
+# Antigravity
 git clone --branch main https://github.com/anton-vinogradov/cross-review.git "$HOME/.gemini/config/skills/cross-review"
 ```
 
-### Save Your Server URL Once
+**Standalone installation directly from a running server (no Git required):**
+
+If an older non-Git folder already exists at that path, move it to `.bak` first so local edits stay safe.
 
 ```sh
-"$HOME/.agents/skills/cross-review/bin/xreview" configure --server http://<server-host>:8765
+python3 -c 'import json, pathlib, urllib.request; d = pathlib.Path.home() / ".agents/skills/cross-review"; (d / "scripts").mkdir(parents=True, exist_ok=True); u = json.loads(urllib.request.urlopen("http://127.0.0.1:8765/api/skill?include_files=1", timeout=10).read())["contents"]["scripts/update.py"]; (d / "scripts/update.py").write_text(u, encoding="utf-8")'
+python3 -B "$HOME/.agents/skills/cross-review/scripts/update.py" --bootstrap-from-server --server http://127.0.0.1:8765
+"$HOME/.agents/skills/cross-review/bin/xreview" --help
 ```
 
-No token is required on a private network by default. To require token authentication on an untrusted network, set `XREVIEW_REQUIRE_AUTH=true` and `XREVIEW_REQUIRE_READ_AUTH=true` on the server.
+**Save the server URL once per machine:**
 
-### Automatic Skill Updates
+```sh
+"$HOME/.agents/skills/cross-review/bin/xreview" configure --server http://127.0.0.1:8765
+```
 
-Automatic fast-forward updates are enabled by default on a clean Git clone and track both the deployed server version (`/api/health` and `X-XReview-Version`) and `origin/main`:
+No token is needed on a trusted localhost or LAN by default. On an untrusted network, pass `--require-auth --require-read-auth --admin-token-file ./admin.token` to `xreview.server` and `--token-file` to `configure`. Without auth flags on a public network, anyone reaching port `8765` can read or modify rooms and projects.
+
+### 3. Run Your First Cross-Review
+
+1. Tell **Chat 1 (`author`)**: *"Run this task as a cross-review project and give me the project link."* Chat 1 creates `/p/<id>` with Session #1 (`goal_spec`, `artifacts`, and stage plan) and listens on SSE.
+2. Paste `http://127.0.0.1:8765/p/<id>` into **Chat 2 (`reviewer`)**: *"Join `http://127.0.0.1:8765/p/<id>` as reviewer."* You can also click **+ Новый проект** in the web UI and copy ready-made invites for both roles.
+3. Watch progress at `http://127.0.0.1:8765/p/<id>`. Once Session #1 aligns on the plan, `author` codes and opens subsequent review sessions autonomously until every artifact reaches `verified`.
+
+---
+
+## Project (`/p/<id>`) vs Standalone Session (`/r/<id>`)
+
+| Mode | URL & Dashboard Screen | Best For | Built-In Guarantees |
+| :--- | :--- | :--- | :--- |
+| **Project** | `/p/<id>` on **Projects** (`/`) | Multi-stage features, refactors, or long investigations spanning several reviews | Single permanent URL across all review sessions; formal `goal_spec`; `Done / Remaining` map; live `artifacts` with `verified` checks blocking premature closure; no 4h timeout while developing; checkpoint `pause` / `resume` |
+| **Standalone Session** | `/r/<id>` on **Standalone Sessions** (`/sessions`) | Single PR review, design check, or one-shot validation | Automatic turn-by-turn handoff (`author` <-> `reviewer`), concrete `subtask` work claim, shared human `@` messages, and `ask_operator` anti-looping pause |
+
+---
+
+## Auto-Updating Skill (Git & Site-Synced)
+
+Automatic updates are enabled by default and skip modified files so local edits are never overwritten:
+
+- **Git clone:** compares local `HEAD` with `X-XReview-Version` and `origin/main`, fast-forwarding clean clones automatically.
+- **Site-synced folder (`.xreview-skill-manifest.json`):** every `bin/xreview` command checks `X-XReview-Skill-Hash` and atomically updates clean standalone installs from `GET /api/skill?include_files=1`. Live instructions are also served at `/SKILL.md` and `/SKILL.ru.md`.
 
 ```sh
 python3 -B "$HOME/.agents/skills/cross-review/scripts/update.py"
-python3 -B "$HOME/.agents/skills/cross-review/scripts/update.py" --force
 python3 -B "$HOME/.agents/skills/cross-review/scripts/update.py" --disable
 python3 -B "$HOME/.agents/skills/cross-review/scripts/update.py" --enable
 ```
 
+---
+
 ## CLI Reference
 
-Invoke `bin/xreview` directly and pass `--payload-file` for `start`, `progress`, and `send` so agent permission rules match the binary prefix once across sessions without re-prompting on quoted arguments:
+Invoke `bin/xreview` directly as `argv[0]` and pass JSON via `--payload-file` for `start`, `progress`, `send`, and `message`. Shell wrappers, inline quotes, and heredocs break binary-prefix permission matching in agent tools and cause repeated confirmation prompts.
 
 ```sh
-# Create a room (/r/<id>), a new project (/p/<id>), or the next review in a project
+# Create a room (/r/<id>), create a project (/p/<id>) with Session #1, or open Review #N in a project
 /path/to/cross-review/bin/xreview start --payload-file /path/to/start.json
 
-# Join a room or project as reviewer in Codex Desktop (--no-claim leaves work claim to explicit progress)
-/path/to/cross-review/bin/xreview join http://<server-host>:8765/p/<id> --client Codex --role reviewer --no-claim --listen
+# Connect as reviewer (in Codex Desktop, add --no-claim so work claim happens on explicit progress)
+/path/to/cross-review/bin/xreview join http://127.0.0.1:8765/p/<id> --client Codex --role reviewer --no-claim --listen
 
-# Claim work, update the concrete subtask, or update the project Done / Remaining roadmap
+# Claim an open turn with a concrete subtask, or update project goal_spec / roadmap / artifacts
 /path/to/cross-review/bin/xreview progress --payload-file /path/to/progress.json
 
-# Send a review turn or complete a project between reviews
-# (complete_project requires project, role, expected_state_version, seen_operator_msg_id, action: "complete_project", and summary)
+# Send a turn (review / return / ask_operator / done) or complete a project between reviews
 /path/to/cross-review/bin/xreview send --payload-file /path/to/send.json
 
-# Listen on the SSE push stream for your turn or the next project review (keep --no-claim in Codex Desktop)
-/path/to/cross-review/bin/xreview listen --room http://<server-host>:8765/p/<id> --role reviewer --no-claim
+# Post a shared message to active project participants
+/path/to/cross-review/bin/xreview message --payload-file /path/to/message.json
 
-# Read-only status inspection of all projects and rooms or full history of a single link
-/path/to/cross-review/bin/xreview status
-/path/to/cross-review/bin/xreview status http://<server-host>:8765/p/<id>
+# Pause a project at its next clean checkpoint or resume it
+/path/to/cross-review/bin/xreview pause http://127.0.0.1:8765/p/<id> --reason "Waiting for DB window"
+/path/to/cross-review/bin/xreview resume http://127.0.0.1:8765/p/<id>
+
+# Wait on the SSE push stream for your turn or the next project review
+/path/to/cross-review/bin/xreview listen --room http://127.0.0.1:8765/p/<id> --role reviewer --no-claim
+
+# Bind an existing identical non-Git folder to site updates ("status": "skipped" means files differ -> back up to .bak)
+/path/to/cross-review/bin/xreview sync-skill --bootstrap --server http://127.0.0.1:8765
+
+# Read-only status of all projects/rooms or full details (including artifact content) of one URL
+/path/to/cross-review/bin/xreview status --server http://127.0.0.1:8765
+/path/to/cross-review/bin/xreview status http://127.0.0.1:8765/p/<id>
 ```
 
-## Server Deployment, Auto-Push, and Auto-Deploy
+Full agent workflow rules, JSON payload schemas, and recovery steps are documented in [SKILL.md](SKILL.md) and [SKILL.ru.md](SKILL.ru.md).
 
-On Ubuntu or Debian with `systemd`, install once as `root`:
+---
+
+## Production `systemd` Deployment & Auto-Deploy
+
+On Ubuntu or Debian with `systemd`, run the installer once as `root`:
 
 ```sh
+# Trusted LAN (no token required by default):
 sudo XREVIEW_GITHUB_REPO=<owner>/cross-review ./ops/install-server.sh
+
+# Public or untrusted network (enforces Bearer token from /etc/cross-review/admin.token):
+sudo XREVIEW_GITHUB_REPO=<owner>/cross-review XREVIEW_REQUIRE_AUTH=true XREVIEW_REQUIRE_READ_AUTH=true ./ops/install-server.sh
 ```
 
-The installer sets up `/etc/cross-review/env`, `/etc/cross-review/admin.token`, `cross-review.service`, and `cross-review-deploy.timer`. Every minute the timer checks `git ls-remote`, waits for a passing GitHub Actions `tests` run on new commits, runs the test suite in staging, switches `/opt/cross-review/current`, verifies `/api/health`, and rolls back automatically if a newer release fails to start.
+The installer sets up `/etc/cross-review/env`, `/etc/cross-review/admin.token`, `cross-review.service`, and `cross-review-deploy.timer`. Every minute the timer checks `git ls-remote`, waits for passing GitHub Actions `tests`, runs unit tests in staging, and switches `/opt/cross-review/current`. If `/api/health` fails after restart, the deployer rolls back to the previous verified release automatically.
 
-To auto-push local commits on `main` and store your SSH deploy host in local Git config without committing it:
+To auto-push local commits on `main` and keep your SSH deploy host strictly in local `.git/config`:
 
 ```sh
 git config xreview.deployHost <ssh-host>
 ./scripts/install-git-hooks.sh
 ```
 
-## Running Tests
+## Regenerating Showcase Mockups & Running Tests
 
 ```sh
-python3 -B -m unittest discover -s tests -v
+# Regenerate docs/assets/*.svg or verify committed SVGs match the generator
+python3 -B scripts/generate_showcase.py
+python3 -B scripts/generate_showcase.py --check
+
+# Run the full unit and Node VM dashboard test suite
+python3 -W error -B -m unittest discover -s tests -v
 ```

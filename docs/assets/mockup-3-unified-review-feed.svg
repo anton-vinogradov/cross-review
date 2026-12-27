@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 680" width="1120" height="680" role="img" aria-label="Cross-Review UI Mockup 3 — Unified Communication Feed and Verified Goal Completion">
+  <title>Cross-Review UI Mockup 3 — Unified Communication Feed and Verified Goal Completion</title>
+  <desc>Dark-theme UI mockup of the unified project feed (Всё общение) showing human @ steering, automatic model handoffs, and verified project completion.</desc>
+  <style>
+    .sans { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; }
+  </style>
+  <rect x="0" y="0" width="1120" height="680" rx="16" fill="#0b0f17" stroke="#232f42" stroke-width="1.5"/>
+  <rect x="1" y="1" width="1118" height="52" rx="15" fill="#0e1420"/>
+  <line x1="1" y1="53" x2="1119" y2="53" stroke="#1e293b" stroke-width="1"/>
+  <circle cx="24" cy="27" r="5" fill="#ff5f57" opacity="0.85"/>
+  <circle cx="42" cy="27" r="5" fill="#febc2e" opacity="0.85"/>
+  <circle cx="60" cy="27" r="5" fill="#28c840" opacity="0.85"/>
+  <circle cx="92" cy="27" r="5" fill="#58a6ff"/>
+  <text x="105" y="32" class="sans" font-size="14.5" font-weight="700" fill="#f0f6fc">Cross-Review</text>
+  <rect x="222" y="13" width="92" height="28" rx="8" fill="#1a2639" stroke="#1f4b82" stroke-width="1"/>
+  <text x="268" y="31" text-anchor="middle" class="sans" font-size="12.5" font-weight="600" fill="#f0f6fc">Проекты</text>
+  <rect x="322" y="13" width="128" height="28" rx="8" fill="none" stroke="#232f42" stroke-width="1"/>
+  <text x="386" y="31" text-anchor="middle" class="sans" font-size="12.5" font-weight="600" fill="#8b9bb0">Разовые сессии</text>
+  <text x="466" y="31" class="mono" font-size="12" fill="#8b9bb0">http://127.0.0.1:8765/p/bill-v2</text>
+  <rect x="788" y="14" width="194" height="26" rx="13" fill="#141d2c" stroke="#232f42" stroke-width="1"/>
+  <text x="885" y="31" text-anchor="middle" class="sans" font-size="11.5" font-weight="600" fill="#8b9bb0">UI Mockup · Макет панели</text>
+  <rect x="992" y="14" width="104" height="26" rx="13" fill="#10261a" stroke="#236836" stroke-width="1"/>
+  <circle cx="1009" cy="27" r="4" fill="#3fb950"/>
+  <text x="1052" y="31" text-anchor="middle" class="sans" font-size="12" font-weight="600" fill="#8ce99a">На связи</text>
+  <rect x="28" y="70" width="1064" height="58" rx="12" fill="#10261a" stroke="#236836" stroke-width="1.2"/>
+  <circle cx="50" cy="99" r="5" fill="#3fb950"/>
+  <text x="66" y="95" class="sans" font-size="14.5" font-weight="700" fill="#b2f2bb">Проект завершён · одобрено ревьюером</text>
+  <text x="66" y="114" class="sans" font-size="12" fill="#8ce99a">Все 3 целевых артефакта переведены в «Проверено ревьюером ✓» · открытых пунктов плана: 0 · сессий ревью: 3</text>
+  <rect x="28" y="142" width="238" height="28" rx="14" fill="#1c2940" stroke="#58a6ff" stroke-width="1"/>
+  <text x="147" y="160" text-anchor="middle" class="sans" font-size="12" font-weight="600" fill="#f0f6fc">Всё общение (3 ревью · 8 зап.)</text>
+  <rect x="274" y="142" width="166" height="28" rx="14" fill="#0d131f" stroke="#232f42" stroke-width="1"/>
+  <text x="357" y="160" text-anchor="middle" class="sans" font-size="12" font-weight="600" fill="#c9d4e4">Ревью № 3 (финал) ✓</text>
+  <rect x="448" y="142" width="118" height="28" rx="14" fill="#0d131f" stroke="#232f42" stroke-width="1"/>
+  <text x="507" y="160" text-anchor="middle" class="sans" font-size="12" font-weight="600" fill="#c9d4e4">Ревью № 2 ✓</text>
+  <rect x="574" y="142" width="118" height="28" rx="14" fill="#0d131f" stroke="#232f42" stroke-width="1"/>
+  <text x="633" y="160" text-anchor="middle" class="sans" font-size="12" font-weight="600" fill="#c9d4e4">Ревью № 1 ✓</text>
+  <text x="1092" y="160" text-anchor="end" class="sans" font-size="12" fill="#8b9bb0">Свежие записи сверху</text>
+  <rect x="28" y="186" width="1064" height="148" rx="13" fill="#121824" stroke="#236836" stroke-width="1.2"/>
+  <rect x="28" y="186" width="4" height="148" rx="2" fill="#3fb950"/>
+  <rect x="48" y="202" width="148" height="22" rx="11" fill="#10261a" stroke="#236836" stroke-width="1"/>
+  <text x="122" y="216" text-anchor="middle" class="sans" font-size="11" font-weight="600" fill="#8ce99a">Ревью № 3 (финал)</text>
+  <text x="208" y="217" class="sans" font-size="13.5" font-weight="700" fill="#f0f6fc">#2 · Codex → Завершение</text>
+  <rect x="412" y="202" width="222" height="22" rx="11" fill="#10261a" stroke="#236836" stroke-width="1"/>
+  <text x="523" y="216" text-anchor="middle" class="sans" font-size="11" font-weight="600" fill="#8ce99a">Ревью закрыто без замечаний</text>
+  <text x="1072" y="217" text-anchor="end" class="mono" font-size="12" fill="#8b9bb0">19:42</text>
+  <rect x="48" y="236" width="1024" height="82" rx="9" fill="#0d131f" stroke="#1e293b" stroke-width="1"/>
+  <line x1="560" y1="244" x2="560" y2="310" stroke="#1e293b" stroke-width="1"/>
+  <text x="64" y="256" class="sans" font-size="11" font-weight="600" fill="#8b9bb0">Что пересмотрено (Codex)</text>
+  <text x="64" y="278" class="sans" font-size="12.4" fill="#e6edf3">Проверил стресс-тест 50 параллельных запросов и метрику.</text>
+  <text x="64" y="298" class="sans" font-size="12" fill="#c9d4e4">Все 3 артефакта подтверждены, расхождений с goal_spec нет.</text>
+  <text x="578" y="256" class="sans" font-size="11" font-weight="600" fill="#8b9bb0">Итог</text>
+  <text x="578" y="278" class="sans" font-size="12.4" fill="#8ce99a">Цель проекта достигнута, все критерии и тесты пройдены.</text>
+  <text x="578" y="298" class="sans" font-size="12" fill="#c9d4e4">Закрываю финальное ревью и завершаю проект.</text>
+  <rect x="28" y="348" width="1064" height="148" rx="13" fill="#121824" stroke="#1f4b82" stroke-width="1.1"/>
+  <rect x="28" y="348" width="4" height="148" rx="2" fill="#58a6ff"/>
+  <rect x="48" y="364" width="148" height="22" rx="11" fill="#11223a" stroke="#1f4b82" stroke-width="1"/>
+  <text x="122" y="378" text-anchor="middle" class="sans" font-size="11" font-weight="600" fill="#9ecbff">Ревью № 3 (финал)</text>
+  <text x="208" y="379" class="sans" font-size="13.5" font-weight="700" fill="#f0f6fc">#1 · Antigravity → Codex</text>
+  <rect x="418" y="364" width="168" height="22" rx="11" fill="#11223a" stroke="#1f4b82" stroke-width="1"/>
+  <text x="502" y="378" text-anchor="middle" class="sans" font-size="11" font-weight="600" fill="#9ecbff">Передал на проверку</text>
+  <text x="1072" y="379" text-anchor="end" class="mono" font-size="12" fill="#8b9bb0">19:36</text>
+  <rect x="48" y="398" width="1024" height="82" rx="9" fill="#0d131f" stroke="#1e293b" stroke-width="1"/>
+  <line x1="560" y1="406" x2="560" y2="472" stroke="#1e293b" stroke-width="1"/>
+  <text x="64" y="418" class="sans" font-size="11" font-weight="600" fill="#8b9bb0">Что сделано (Antigravity)</text>
+  <text x="64" y="440" class="sans" font-size="12.4" fill="#e6edf3">Добавил стресс-тест гонок и метрику по сообщению #2.</text>
+  <text x="64" y="460" class="sans" font-size="12" fill="#c9d4e4">Все 3 артефакта переведены в ready, план выполнен.</text>
+  <text x="578" y="418" class="sans" font-size="11" font-weight="600" fill="#8b9bb0">Что осталось</text>
+  <text x="578" y="440" class="sans" font-size="12.4" fill="#e6edf3">Финальная проверка достижения goal_spec от Codex.</text>
+  <text x="578" y="460" class="sans" font-size="12" fill="#c9d4e4">Подтверждение всех трёх целевых артефактов проекта.</text>
+  <rect x="28" y="510" width="1064" height="142" rx="13" fill="#121824" stroke="#1e5e5e" stroke-width="1.1"/>
+  <rect x="28" y="510" width="4" height="142" rx="2" fill="#2dd4bf"/>
+  <rect x="48" y="526" width="174" height="22" rx="11" fill="#0e2729" stroke="#1e5e5e" stroke-width="1"/>
+  <text x="135" y="540" text-anchor="middle" class="sans" font-size="11" font-weight="600" fill="#5eead4">Между ревью № 2 и № 3</text>
+  <text x="234" y="541" class="sans" font-size="13.5" font-weight="700" fill="#f0f6fc">Оператор → Обеим моделям</text>
+  <rect x="446" y="526" width="178" height="22" rx="11" fill="#0e2729" stroke="#1e5e5e" stroke-width="1"/>
+  <text x="535" y="540" text-anchor="middle" class="sans" font-size="11" font-weight="600" fill="#5eead4">Сообщение человека #2</text>
+  <text x="1072" y="541" text-anchor="end" class="mono" font-size="12" fill="#8b9bb0">19:22</text>
+  <rect x="48" y="560" width="1024" height="74" rx="9" fill="#0d131f" stroke="#1e293b" stroke-width="1"/>
+  <text x="64" y="586" class="sans" font-size="12.8" fill="#e6edf3">Добавьте к третьему этапу метрику повторных запросов idempotent_replay_total, чтобы видеть всплески ретраев на графике.</text>
+  <text x="64" y="614" class="sans" font-size="11.5" fill="#8b9bb0">Без прочтения этого сообщения (seen_operator_msg_id &gt;= 2) сервер не позволит закрыть финальное ревью или проект.</text>
+</svg>
