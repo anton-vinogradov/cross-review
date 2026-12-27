@@ -9404,6 +9404,211 @@ vm.runInNewContext(uiCode, {
             finally:
                 harness.close()
 
+    def test_retry_post_413_or_401_keeps_existing_journal_and_fresh_request_in_second_session_preserves_legacy_journal(
+        self,
+    ) -> None:
+        from xreview.client import NetworkTransportError
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            harness = SwappableServerHarness(tmp / "retry_413_401.db")
+            cfg_dir = tmp / "retry-cfg"
+            state_dir = cfg_dir / "state"
+            cfg_dir.mkdir()
+            isolated_env = {
+                "XREVIEW_CONFIG_DIR": str(cfg_dir),
+                "XREVIEW_STATE_DIR": str(state_dir),
+            }
+            try:
+                # 1. Start with goal_spec + 10 x 16,000-char Cyrillic artifacts commits on V2, drops response,
+                #    then retry POST hits 413 (old body limit) and 401 (changed write auth) -> journal preserved!
+                pf = tmp / "start-big.json"
+                pf.write_text(
+                    json.dumps(
+                        {
+                            "server": "http://127.0.0.1:8765",
+                            "title": "Ten Cyrillic Artifacts",
+                            "goal": "No duplicate after retry 413 or 401",
+                            "goal_spec": "Полное описание цели",
+                            "remaining_items": ["Этап 1"],
+                            "artifacts": [
+                                {
+                                    "key": f"doc-{i}",
+                                    "title": f"Документ {i}",
+                                    "status": "ready",
+                                    "summary": f"Сводка {i}",
+                                    "content": "Ж" * 16_000,
+                                }
+                                for i in range(10)
+                            ],
+                        },
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
+                mode = ["drop_after_post"]
+
+                def _make_client(base_url: str = "http://127.0.0.1:8765", token: str | None = None) -> ReviewClient:
+                    c = harness.client(token=token)
+                    c.base_url = base_url.rstrip("/")
+                    real_t = c._transport
+
+                    def _tr(
+                        method: str,
+                        path: str,
+                        headers: dict[str, str],
+                        body: bytes | None,
+                        timeout: float,
+                    ) -> tuple[int, bytes]:
+                        if mode[0] == "drop_after_post":
+                            st, raw = real_t(method, path, headers, body, timeout)
+                            if method == "POST" and path == "/api/projects":
+                                raise NetworkTransportError("dropped response after commit")
+                            return st, raw
+                        if mode[0] == "post_413" and method == "POST":
+                            return 413, b'{"code":"payload_too_large","error":"old 256 KiB limit"}'
+                        if mode[0] == "post_401" and method == "POST":
+                            return 401, b'{"code":"unauthorized","error":"missing write token"}'
+                        return real_t(method, path, headers, body, timeout)
+
+                    c._transport = _tr
+                    return c
+
+                with (
+                    patch.dict(os.environ, isolated_env, clear=False),
+                    patch.object(cli, "ReviewClient", side_effect=_make_client),
+                ):
+                    with self.assertRaises(NetworkTransportError):
+                        cli.main(["start", "--payload-file", str(pf)])
+                self.assertEqual(len(harness.client().list_projects()), 1)
+                self.assertEqual(len(list(state_dir.glob("pending-*.json"))), 1)
+
+                for err_mode, exp_code in (("post_413", 413), ("post_401", 401)):
+                    mode[0] = err_mode
+                    with (
+                        patch.dict(os.environ, isolated_env, clear=False),
+                        patch.object(cli, "ReviewClient", side_effect=_make_client),
+                    ):
+                        with self.assertRaises(RemoteAPIError) as r_err:
+                            cli.main(["start", "--payload-file", str(pf)])
+                    self.assertEqual(r_err.exception.status, exp_code)
+                    self.assertEqual(len(list(state_dir.glob("pending-*.json"))), 1)
+
+                mode[0] = "healthy"
+                out_replay = io.StringIO()
+                with (
+                    patch.dict(os.environ, isolated_env, clear=False),
+                    patch.object(cli, "ReviewClient", side_effect=_make_client),
+                    patch("sys.stdout", out_replay),
+                ):
+                    self.assertEqual(cli.main(["start", "--payload-file", str(pf)]), 0)
+                self.assertEqual(len(harness.client().list_projects()), 1)
+                self.assertEqual(list(state_dir.glob("pending-*.json")), [])
+
+                # Also verify `status --server http://127.0.0.1:8765` and `status http://127.0.0.1:8765/p/<id>` both succeed:
+                only_pid = harness.client().list_projects()[0]["project_id"]
+                for st_args in (
+                    ["status", "--server", "http://127.0.0.1:8765"],
+                    ["status", f"http://127.0.0.1:8765/p/{only_pid}"],
+                ):
+                    st_buf = io.StringIO()
+                    with (
+                        patch.dict(os.environ, isolated_env, clear=False),
+                        patch.object(cli, "ReviewClient", side_effect=_make_client),
+                        patch("sys.stdout", st_buf),
+                    ):
+                        self.assertEqual(cli.main(st_args), 0)
+
+                # 2. Chat 1 has an unfinished legacy session-less journal (`1cf5cb1` format without `"session"`):
+                #    Chat 2 running `start --session s2 --fresh-request` MUST NOT delete Chat 1's legacy journal!
+                room_pf = tmp / "start-room.json"
+                room_pf.write_text(
+                    json.dumps(
+                        {
+                            "server": "http://127.0.0.1:8765",
+                            "title": "Shared Room Title",
+                            "client": "Antigravity",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                # Chat 1 commits Room 1 and drops response; convert its journal to legacy session-less format:
+                def _drop_room_once_client(base_url: str = "http://127.0.0.1:8765", token: str | None = None) -> ReviewClient:
+                    c = harness.client(token=token)
+                    c.base_url = base_url.rstrip("/")
+                    real_t = c._transport
+
+                    def _tr(method: str, path: str, headers: dict[str, str], body: bytes | None, timeout: float):
+                        st, raw = real_t(method, path, headers, body, timeout)
+                        if mode[0] == "drop_room" and method == "POST" and path == "/api/rooms":
+                            raise NetworkTransportError("dropped room response")
+                        return st, raw
+
+                    c._transport = _tr
+                    return c
+
+                mode[0] = "drop_room"
+                with (
+                    patch.dict(os.environ, isolated_env, clear=False),
+                    patch.object(cli, "ReviewClient", side_effect=_drop_room_once_client),
+                ):
+                    with self.assertRaises(NetworkTransportError):
+                        cli.main(["start", "--payload-file", str(room_pf)])
+                self.assertEqual(len(harness.client().list_rooms()), 1)
+                cur_j = next(state_dir.glob("pending-*.json"))
+                cur_j_data = json.loads(cur_j.read_text(encoding="utf-8"))
+                cur_j.unlink()
+                legacy_intent = dict(cur_j_data["intent"])
+                legacy_intent.pop("session", None)
+                legacy_digest = cli._intent_digest(legacy_intent)
+                legacy_j_path = state_dir / f"pending-{legacy_digest[:32]}.json"
+                legacy_j_path.write_text(
+                    json.dumps(
+                        {
+                            "intent_digest": legacy_digest,
+                            "request_id": cur_j_data["request_id"],
+                            "intent": legacy_intent,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+                mode[0] = "healthy"
+                # Without `--fresh-request`, Chat 2 (`--session s2`) stops with AmbiguousPendingRequestError:
+                with (
+                    patch.dict(os.environ, isolated_env, clear=False),
+                    patch.object(cli, "ReviewClient", side_effect=_drop_room_once_client),
+                ):
+                    with self.assertRaises(cli.AmbiguousPendingRequestError):
+                        cli.main(["start", "--session", "s2", "--payload-file", str(room_pf)])
+
+                # With `--fresh-request`, Chat 2 (`--session s2`) creates Room 2 WITHOUT deleting Chat 1's legacy journal:
+                out_s2 = io.StringIO()
+                with (
+                    patch.dict(os.environ, isolated_env, clear=False),
+                    patch.object(cli, "ReviewClient", side_effect=_drop_room_once_client),
+                    patch("sys.stdout", out_s2),
+                ):
+                    self.assertEqual(
+                        cli.main(["start", "--session", "s2", "--fresh-request", "--payload-file", str(room_pf)]),
+                        0,
+                    )
+                self.assertTrue(legacy_j_path.is_file())
+                self.assertEqual(len(harness.client().list_rooms()), 2)
+
+                # Chat 1 retries its original `start` -> replays its preserved legacy journal and gets Room 1 (still 2 rooms!):
+                out_s1 = io.StringIO()
+                with (
+                    patch.dict(os.environ, isolated_env, clear=False),
+                    patch.object(cli, "ReviewClient", side_effect=_drop_room_once_client),
+                    patch("sys.stdout", out_s1),
+                ):
+                    self.assertEqual(cli.main(["start", "--payload-file", str(room_pf)]), 0)
+                self.assertEqual(len(harness.client().list_rooms()), 2)
+                self.assertFalse(legacy_j_path.exists())
+            finally:
+                harness.close()
+
 
 if __name__ == "__main__":
     unittest.main()

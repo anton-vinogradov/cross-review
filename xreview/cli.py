@@ -799,9 +799,18 @@ def acquire_durable_request_id(
         if ex_2f6.get("intent_digest") == d_2f6 and isinstance(ex_2f6.get("request_id"), str):
             candidate_records.append(("2f650c5", p_2f6, ex_2f6["request_id"]))
 
+    op = str(intent.get("op", ""))
     if fresh_request:
-        for _, cand_path, _ in candidate_records:
-            clear_durable_request_id(cand_path)
+        for kind, cand_path, _ in candidate_records:
+            if kind == "current" or _is_legacy_pending_unambiguous(
+                state_dir=state_dir,
+                op=op,
+                session_id=session_id,
+                server_url=server_url,
+                room_id=room_id,
+                canonical_role=canonical_role,
+            ):
+                clear_durable_request_id(cand_path)
         clear_durable_request_id(journal_path)
         candidate_records.clear()
 
@@ -811,7 +820,6 @@ def acquire_durable_request_id(
                 return explicit_request_id, cand_path, True
         return explicit_request_id, None, False
 
-    op = str(intent.get("op", ""))
     for kind, cand_path, cand_req_id in candidate_records:
         if kind == "current":
             return cand_req_id, cand_path, True
@@ -841,20 +849,19 @@ def acquire_durable_request_id(
 
 
 def _should_clear_journal_on_remote_error(exc: RemoteAPIError, reused_existing: bool) -> bool:
+    # A rejection on a retry says nothing about whether an earlier attempt already committed:
+    # never discard a previously issued pending request_id until a receipt is printed or --fresh-request is passed.
+    if reused_existing:
+        return False
     if bool(getattr(exc, "after_mutation", False)):
         return False
     if exc.code == "idempotency_key_mismatch":
         return False
-    if reused_existing:
-        if bool(getattr(exc, "before_mutation", False)):
-            return False
-        if exc.status in (408, 429, 501) or exc.status >= 500:
-            return False
-    if exc.status == 408 and not bool(getattr(exc, "before_mutation", False)):
+    if bool(getattr(exc, "before_mutation", False)):
+        return True
+    if exc.status == 408:
         return False
     if 400 <= exc.status < 500:
-        return True
-    if exc.status == 501 and not reused_existing:
         return True
     return False
 
@@ -869,9 +876,17 @@ def _handle_journal_on_remote_error(
         clear_durable_request_id(journal_path)
         return
     if journal_path is not None and exc.code == "idempotency_key_mismatch":
+        proj_m = re.search(r"existing project_id=([A-Za-z0-9._-]+)", exc.message)
+        room_m = re.search(r"existing room_id=([A-Za-z0-9._-]+)", exc.message)
+        if proj_m:
+            status_cmd = f"status {server_url}/p/{proj_m.group(1)}"
+        elif room_m:
+            status_cmd = f"status {server_url}/r/{room_m.group(1)}"
+        else:
+            status_cmd = f"status --server {server_url}"
         hint = (
             f"; kept pending request_id journal at {journal_path} to prevent duplicates — "
-            f"inspect the existing object via 'status {server_url}' (or its /p/<id> or /r/<id> URL above), "
+            f"inspect the existing object via '{status_cmd}', "
             "or pass --fresh-request ('\"fresh_request\": true') to start a new operation"
         )
         if hint not in str(exc):

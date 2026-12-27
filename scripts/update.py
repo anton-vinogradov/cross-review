@@ -297,6 +297,61 @@ def fetch_server_skill_bundle(server_url: str, include_files: bool) -> dict[str,
     return payload
 
 
+KNOWN_BUNDLE_PARENT_REL_DIRS = frozenset(
+    {"."} | {Path(p).parent.as_posix() for p in KNOWN_BUNDLE_REL_PATHS}
+)
+
+
+def _is_recognized_site_stage_dir(stage_dir: Path) -> bool:
+    """Return True only for `.xreview-stage.<digits>` dirs containing exclusively known bundle/bytecode entries."""
+    if stage_dir.parent != ROOT or stage_dir.is_symlink() or not stage_dir.is_dir():
+        return False
+    cname = stage_dir.name
+    if not cname.startswith(SITE_STAGE_PREFIX):
+        return False
+    pid_part = cname[len(SITE_STAGE_PREFIX) :]
+    if not pid_part.isdigit():
+        return False
+    for entry in stage_dir.rglob("*"):
+        if entry.is_symlink():
+            return False
+        inner_rel = entry.relative_to(stage_dir).as_posix()
+        if entry.is_dir():
+            if inner_rel not in KNOWN_BUNDLE_PARENT_REL_DIRS and entry.name != "__pycache__":
+                return False
+        else:
+            if inner_rel not in KNOWN_BUNDLE_REL_PATHS and not _is_generated_bytecode_path(inner_rel):
+                return False
+    return True
+
+
+def _is_recognized_site_temp_file_rel_path(rel_path: str) -> bool:
+    """Match only exact numeric-PID updater temp files for known bundle paths and root metadata."""
+    p = Path(rel_path)
+    parts = p.parts
+    if not parts:
+        return False
+    parent_rel = p.parent.as_posix()
+    leaf = parts[-1]
+    if parent_rel == ".":
+        for root_tmp_prefix in (
+            f".{SITE_MANIFEST_NAME}.tmp.",
+            f".{SITE_JOURNAL_NAME}.tmp.",
+        ):
+            if leaf.startswith(root_tmp_prefix) and leaf[len(root_tmp_prefix) :].isdigit():
+                return True
+    if parent_rel in KNOWN_BUNDLE_PARENT_REL_DIRS:
+        if leaf.startswith(SITE_PROBE_PREFIX) and leaf[len(SITE_PROBE_PREFIX) :].isdigit():
+            return True
+    if leaf.startswith(".") and ".rb." in leaf[1:]:
+        orig_name, pid_part = leaf[1:].rsplit(".rb.", 1)
+        if pid_part.isdigit() and orig_name:
+            orig_rel = orig_name if parent_rel == "." else f"{parent_rel}/{orig_name}"
+            if orig_rel in KNOWN_BUNDLE_REL_PATHS:
+                return True
+    return False
+
+
 def _is_site_internal_rel_path(rel_path: str) -> bool:
     if rel_path in SITE_INTERNAL_FILES:
         return True
@@ -304,39 +359,24 @@ def _is_site_internal_rel_path(rel_path: str) -> bool:
     if not parts:
         return False
     if parts[0].startswith(SITE_STAGE_PREFIX):
-        return True
-    leaf = parts[-1]
-    if (
-        leaf.startswith(SITE_PROBE_PREFIX)
-        or leaf.startswith(f".{SITE_MANIFEST_NAME}.tmp.")
-        or leaf.startswith(f".{SITE_JOURNAL_NAME}.tmp.")
-        or (leaf.startswith(".") and ".rb." in leaf)
-    ):
-        return True
-    return False
+        return _is_recognized_site_stage_dir(ROOT / parts[0])
+    return _is_recognized_site_temp_file_rel_path(rel_path)
 
 
 def _cleanup_stale_site_temp_entries() -> None:
-    """Under exclusive `update_lock('site')`, remove temp dirs/files left by an interrupted updater PID."""
+    """Under exclusive `update_lock('site')` after clean verification, remove recognized numeric-PID updater leftovers."""
     for child in list(ROOT.iterdir()):
-        cname = child.name
-        if child.is_dir() and cname.startswith(SITE_STAGE_PREFIX):
-            shutil.rmtree(child, ignore_errors=True)
-        elif child.is_file() and (
-            cname.startswith(SITE_PROBE_PREFIX)
-            or cname.startswith(f".{SITE_MANIFEST_NAME}.tmp.")
-            or cname.startswith(f".{SITE_JOURNAL_NAME}.tmp.")
-        ):
-            try:
-                child.unlink()
-            except OSError:
-                pass
-    for sub_probe in list(ROOT.rglob("*")):
-        if sub_probe.is_file():
-            sname = sub_probe.name
-            if sname.startswith(SITE_PROBE_PREFIX) or (sname.startswith(".") and ".rb." in sname):
+        if child.is_dir() and not child.is_symlink():
+            if _is_recognized_site_stage_dir(child):
+                shutil.rmtree(child, ignore_errors=True)
+    for cand in list(ROOT.rglob("*")):
+        if cand.is_file() or cand.is_symlink():
+            if cand.is_symlink():
+                continue
+            rel = cand.relative_to(ROOT).as_posix()
+            if _is_recognized_site_temp_file_rel_path(rel):
                 try:
-                    sub_probe.unlink()
+                    cand.unlink()
                 except OSError:
                     pass
 
@@ -505,11 +545,11 @@ def update_from_site(
         return
 
     with update_lock("site"):
-        _cleanup_stale_site_temp_entries()
         if not enabled("site"):
             emit("disabled", "automatic updates have been disabled")
             return
         manifest = _verify_clean_site_directory(bootstrap=bootstrap)
+        _cleanup_stale_site_temp_entries()
         initial_disk_shas = {
             rel: hashlib.sha256((ROOT / rel).read_bytes()).hexdigest()
             for rel in _list_non_ignored_site_files()
@@ -643,6 +683,7 @@ def update_from_site(
 
             manifest_path = ROOT / SITE_MANIFEST_NAME
             prev_manifest_bytes = manifest_path.read_bytes() if manifest_path.is_file() else None
+            prev_journal_bytes = journal_path.read_bytes() if journal_path.is_file() else None
             backup_files: dict[str, tuple[bytes, int]] = {}
             for exist_rel in actual_pre_swap:
                 exist_p = ROOT / exist_rel
@@ -654,24 +695,19 @@ def update_from_site(
                     raise ValueError("local changes or extra files preserved; update skipped")
                 backup_files[exist_rel] = (exist_raw, st_mode)
 
-            effective_old_files: dict[str, Any] = {}
-            if isinstance(manifest, dict):
-                prior_old = manifest.get("journal_old_files")
-                if isinstance(prior_old, dict):
-                    effective_old_files.update(prior_old)
-                elif isinstance(manifest.get("files"), dict):
-                    effective_old_files.update(manifest["files"])
-            for rel, (raw_b, _) in sorted(backup_files.items()):
-                effective_old_files.setdefault(
-                    rel,
-                    {
-                        "sha256": hashlib.sha256(raw_b).hexdigest(),
-                        "size": len(raw_b),
-                    },
-                )
+            # Record the exact verified pre-swap file snapshot in the journal so consecutive
+            # interruptions across V1 -> V2 -> V3 (or V1 rollback) always accept the true on-disk files,
+            # while `skill_hash` preserves the original release baseline for reporting `old`.
+            pre_swap_files = {
+                rel: {
+                    "sha256": hashlib.sha256(raw_b).hexdigest(),
+                    "size": len(raw_b),
+                }
+                for rel, (raw_b, _) in sorted(backup_files.items())
+            }
             effective_old_manifest = {
                 "skill_hash": reported_old_hash,
-                "files": effective_old_files,
+                "files": pre_swap_files,
             }
             journal_payload = {
                 "old_manifest": effective_old_manifest,
@@ -703,7 +739,7 @@ def update_from_site(
                 )
                 tmp_man.replace(manifest_path)
             except BaseException:
-                # Best-effort transactional rollback to the exact pre-update state:
+                # Best-effort transactional rollback to the exact pre-attempt state:
                 rollback_ok = True
                 for added_rel in set(verified_raw.keys()) - set(backup_files.keys()):
                     try:
@@ -732,10 +768,18 @@ def update_from_site(
                 except OSError:
                     rollback_ok = False
                 if rollback_ok:
-                    try:
-                        journal_path.unlink()
-                    except OSError:
-                        pass
+                    if prev_journal_bytes is not None:
+                        try:
+                            rb_j = ROOT / f".{SITE_JOURNAL_NAME}.tmp.{os.getpid()}"
+                            rb_j.write_bytes(prev_journal_bytes)
+                            rb_j.replace(journal_path)
+                        except OSError:
+                            pass
+                    else:
+                        try:
+                            journal_path.unlink()
+                        except OSError:
+                            pass
                 raise
 
             try:

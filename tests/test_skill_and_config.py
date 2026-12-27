@@ -1527,6 +1527,182 @@ class SkillAndConfigTest(unittest.TestCase):
             finally:
                 harness.close()
 
+    def test_updater_preserves_foreign_rb_and_stage_files_and_recovers_across_v1_v2_v3_and_failed_recovery_rollback(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str).resolve()
+            srv_skill_root = tmp / "srv-multi"
+            srv_skill_root.mkdir()
+            for rel in (
+                "SKILL.md",
+                "SKILL.ru.md",
+                "scripts/update.py",
+                "bin/xreview",
+                "xreview/__init__.py",
+                "xreview/cli.py",
+                "xreview/client.py",
+                "xreview/store.py",
+                "xreview/server.py",
+                "xreview/ui.py",
+            ):
+                dst = srv_skill_root / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(REPO_ROOT / rel, dst)
+
+            site_dir = tmp / "site-multi-install"
+            site_dir.mkdir()
+            (site_dir / "scripts").mkdir()
+            shutil.copy2(REPO_ROOT / "scripts" / "update.py", site_dir / "scripts" / "update.py")
+
+            harness = SwappableServerHarness(tmp / "multi.db", version="1" * 40)
+            harness.app = type(harness.app)(harness.store, version="1" * 40, skill_root=srv_skill_root)
+            try:
+                spec = importlib.util.spec_from_file_location(
+                    "multi_update_mod",
+                    site_dir / "scripts" / "update.py",
+                )
+                assert spec is not None and spec.loader is not None
+                multi_mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(multi_mod)
+
+                class _FakeResp(io.BytesIO):
+                    def __init__(self, status: int, raw: bytes) -> None:
+                        super().__init__(raw)
+                        self.status = status
+
+                    def __enter__(self) -> "_FakeResp":
+                        return self
+
+                    def __exit__(self, *exc_info: object) -> None:
+                        self.close()
+
+                def _fake_urlopen(req: object, timeout: float = 10.0) -> _FakeResp:
+                    full_url = getattr(req, "full_url", "")
+                    path_and_q = full_url.split("http://127.0.0.1:8765", 1)[1]
+                    st, body = harness.transport("GET", path_and_q, {"Accept": "application/json"}, None, timeout)
+                    return _FakeResp(st, body)
+
+                # Bootstrap V1:
+                buf_b = io.StringIO()
+                with patch.object(multi_mod, "urlopen", side_effect=_fake_urlopen), patch("sys.stdout", buf_b):
+                    multi_mod.main(["--bootstrap-from-server", "--force", "--server", "http://127.0.0.1:8765"])
+                self.assertEqual(json.loads(buf_b.getvalue())["status"], "updated")
+                v1_man = json.loads((site_dir / ".xreview-skill-manifest.json").read_text(encoding="utf-8"))
+                v1_md = (site_dir / "SKILL.md").read_text(encoding="utf-8")
+                v1_cli = (site_dir / "xreview" / "cli.py").read_text(encoding="utf-8")
+
+                # 1. Foreign user files (`xreview/.build.rb.swp`, `.local.rb.bak`, `.xreview-stage.backup/my-notes.md`,
+                #    and `.xreview-stage.12345/my-notes.md`) MUST NOT be deleted on same-version check or `skipped`!
+                foreign_1 = site_dir / "xreview" / ".build.rb.swp"
+                foreign_2 = site_dir / ".local.rb.bak"
+                foreign_3 = site_dir / ".xreview-stage.backup" / "my-notes.md"
+                foreign_4 = site_dir / ".xreview-stage.12345" / "my-notes.md"
+                foreign_3.parent.mkdir(parents=True, exist_ok=True)
+                foreign_4.parent.mkdir(parents=True, exist_ok=True)
+                for fp in (foreign_1, foreign_2, foreign_3, foreign_4):
+                    fp.write_text("user-owned", encoding="utf-8")
+
+                for add_keep in (False, True):
+                    if add_keep:
+                        (site_dir / "keep.txt").write_text("keep", encoding="utf-8")
+                    buf_f = io.StringIO()
+                    with patch.object(multi_mod, "urlopen", side_effect=_fake_urlopen), patch("sys.stdout", buf_f):
+                        multi_mod.main(["--force", "--server", "http://127.0.0.1:8765"])
+                    self.assertEqual(json.loads(buf_f.getvalue())["status"], "skipped")
+                    for fp in (foreign_1, foreign_2, foreign_3, foreign_4):
+                        self.assertTrue(fp.is_file(), f"foreign file deleted: {fp}")
+
+                # Remove foreign files, leave genuine numeric-PID updater leftovers -> cleaned up on clean run!
+                for fp in (foreign_1, foreign_2, site_dir / "keep.txt"):
+                    fp.unlink()
+                shutil.rmtree(foreign_3.parent)
+                shutil.rmtree(foreign_4.parent)
+                real_stage = site_dir / ".xreview-stage.54321"
+                real_stage.mkdir()
+                (real_stage / "SKILL.md").write_text(v1_md, encoding="utf-8")
+                real_rb = site_dir / "xreview" / ".cli.py.rb.54321"
+                real_rb.write_text(v1_cli, encoding="utf-8")
+                real_probe = site_dir / ".xreview-write-probe.54321"
+                real_probe.write_text("ok", encoding="utf-8")
+
+                buf_clean = io.StringIO()
+                with patch.object(multi_mod, "urlopen", side_effect=_fake_urlopen), patch("sys.stdout", buf_clean):
+                    multi_mod.main(["--force", "--server", "http://127.0.0.1:8765"])
+                self.assertEqual(json.loads(buf_clean.getvalue())["status"], "current")
+                self.assertFalse(real_stage.exists())
+                self.assertFalse(real_rb.exists())
+                self.assertFalse(real_probe.exists())
+
+                # 2. Multi-version double interruption:
+                #    Start on V1 -> interrupt V2 install after replacing `xreview/cli.py` ->
+                #    switch server to V3 -> interrupt recovery after replacing `SKILL.md` ->
+                #    next `--force` recovers cleanly to V3 with `old == v1_man["skill_hash"]`!
+                v2_cli = v1_cli + "\n# v2-cli-marker\n"
+                (srv_skill_root / "xreview" / "cli.py").write_text(v2_cli, encoding="utf-8")
+                harness.app = type(harness.app)(harness.store, version="2" * 40, skill_root=srv_skill_root)
+                v2_bundle = harness.client().get_skill_bundle(include_files=True)
+
+                # Simulate interrupted V1 -> V2 after `xreview/cli.py` swapped:
+                (site_dir / ".xreview-update-journal.json").write_text(
+                    json.dumps(
+                        {
+                            "old_manifest": v1_man,
+                            "target_manifest": {"skill_hash": v2_bundle["skill_hash"], "files": v2_bundle["files"]},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                (site_dir / "xreview" / "cli.py").write_text(v2_cli, encoding="utf-8")
+
+                # Switch server to V3 and simulate SIGKILL right after journal rewrite + `SKILL.md` swap (before `cli.py` swap!):
+                v3_md = v1_md + "\n<!-- v3-md-marker -->\n"
+                v3_cli = v1_cli + "\n# v3-cli-marker\n"
+                (srv_skill_root / "SKILL.md").write_text(v3_md, encoding="utf-8")
+                (srv_skill_root / "xreview" / "cli.py").write_text(v3_cli, encoding="utf-8")
+                harness.app = type(harness.app)(harness.store, version="3" * 40, skill_root=srv_skill_root)
+
+                orig_replace = Path.replace
+                v3_bundle = harness.client().get_skill_bundle(include_files=True)
+                captured_journal_bytes: list[bytes] = []
+
+                def _capture_journal_and_abort(self_p: Path, target_p: Path) -> Path:
+                    if target_p == (site_dir / "SKILL.ru.md") and ".xreview-stage." in str(self_p):
+                        captured_journal_bytes.append((site_dir / ".xreview-update-journal.json").read_bytes())
+                        raise OSError("simulated transient write failure on SKILL.ru.md")
+                    return orig_replace(self_p, target_p)
+
+                buf_int2 = io.StringIO()
+                with (
+                    patch.object(multi_mod, "urlopen", side_effect=_fake_urlopen),
+                    patch.object(Path, "replace", _capture_journal_and_abort),
+                    patch("sys.stdout", buf_int2),
+                ):
+                    multi_mod.main(["--force", "--server", "http://127.0.0.1:8765"])
+                # Notice! Even on the Python exception path above (Scenario 4b: failed write during recovery!),
+                # rollback restored pre-attempt state AND kept `.xreview-update-journal.json` so recovery is NOT stuck!
+                self.assertTrue((site_dir / ".xreview-update-journal.json").is_file())
+                self.assertEqual((site_dir / "xreview" / "cli.py").read_text(encoding="utf-8"), v2_cli)
+
+                # Now ALSO test true SIGKILL state after 2nd interruption (`SKILL.md` = V3, `cli.py` = V2, rest = V1, journal = captured_journal_bytes[0]):
+                self.assertEqual(len(captured_journal_bytes), 1)
+                (site_dir / ".xreview-update-journal.json").write_bytes(captured_journal_bytes[0])
+                (site_dir / "SKILL.md").write_text(v3_md, encoding="utf-8")
+
+                # Next `--force` succeeds to V3 (and would fail if user edited a file by hand):
+                buf_v3_ok = io.StringIO()
+                with patch.object(multi_mod, "urlopen", side_effect=_fake_urlopen), patch("sys.stdout", buf_v3_ok):
+                    multi_mod.main(["--force", "--server", "http://127.0.0.1:8765"])
+                res_v3 = json.loads(buf_v3_ok.getvalue())
+                self.assertEqual(res_v3["status"], "updated")
+                self.assertEqual(res_v3["old"], v1_man["skill_hash"])
+                self.assertEqual(res_v3["skill_hash"], v3_bundle["skill_hash"])
+                self.assertEqual((site_dir / "SKILL.md").read_text(encoding="utf-8"), v3_md)
+                self.assertEqual((site_dir / "xreview" / "cli.py").read_text(encoding="utf-8"), v3_cli)
+                self.assertFalse((site_dir / ".xreview-update-journal.json").exists())
+            finally:
+                harness.close()
+
 
 if __name__ == "__main__":
     unittest.main()
