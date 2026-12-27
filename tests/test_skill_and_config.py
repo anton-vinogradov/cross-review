@@ -1050,7 +1050,8 @@ class SkillAndConfigTest(unittest.TestCase):
 
     def test_interrupted_site_update_rolls_back_and_recovers_from_crash_journal(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
-            tmp = Path(tmp_str)
+            raw_tmp = Path(tmp_str)
+            tmp = raw_tmp.resolve()
             srv_skill_root = tmp / "srv-rb"
             srv_skill_root.mkdir()
             for rel in (
@@ -1069,10 +1070,15 @@ class SkillAndConfigTest(unittest.TestCase):
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(REPO_ROOT / rel, dst)
 
-            site_dir = tmp / "site-rb-install"
-            site_dir.mkdir()
-            (site_dir / "scripts").mkdir()
-            shutil.copy2(REPO_ROOT / "scripts" / "update.py", site_dir / "scripts" / "update.py")
+            real_site_dir = tmp / "site-rb-install"
+            real_site_dir.mkdir()
+            (real_site_dir / "scripts").mkdir()
+            shutil.copy2(REPO_ROOT / "scripts" / "update.py", real_site_dir / "scripts" / "update.py")
+            # Access `site_dir` via an explicit symlink so `site_dir != site_dir.resolve()` is always exercised
+            # even when OS TMPDIR itself is not a symlink:
+            via_symlink = tmp / "symlink-parent"
+            via_symlink.symlink_to(tmp, target_is_directory=True)
+            site_dir = via_symlink / "site-rb-install"
 
             harness = SwappableServerHarness(tmp / "rb.db", version="1" * 40)
             harness.app = type(harness.app)(harness.store, version="1" * 40, skill_root=srv_skill_root)
@@ -1119,15 +1125,24 @@ class SkillAndConfigTest(unittest.TestCase):
                 )
                 harness.app = type(harness.app)(harness.store, version="2" * 40, skill_root=srv_skill_root)
 
-                # 1. Make `xreview/` directory read-only (0555) -> pre-flight / rollback keeps V1 completely intact!
-                #    Under root (e.g. systemd pre-deploy tests with CAP_DAC_OVERRIDE), enforce 0555 on write_bytes too.
+                # 1. Make `xreview/` directory read-only (0555) -> pre-flight `_probe_writable_directories`
+                #    must deny the `.xreview-write-probe.` write before any live file is swapped!
+                #    Resolve canonical `xreview` dir so symlinked TMPDIR + root CAP_DAC_OVERRIDE both hit the check.
                 orig_write_bytes = Path.write_bytes
+                canonical_xreview_dir = (site_dir / "xreview").resolve()
+                probe_denied_paths: list[str] = []
 
                 def _dac_aware_write_bytes(self_p: Path, data: bytes) -> int:
-                    parent = self_p.parent
-                    if parent == (site_dir / "xreview") and (parent.stat().st_mode & 0o222) == 0:
+                    parent_resolved = self_p.parent.resolve()
+                    if parent_resolved == canonical_xreview_dir and (parent_resolved.stat().st_mode & 0o222) == 0:
+                        probe_denied_paths.append(self_p.name)
                         raise PermissionError(13, "Permission denied (read-only directory)", str(self_p))
-                    return orig_write_bytes(self_p, data)
+                    try:
+                        return orig_write_bytes(self_p, data)
+                    except PermissionError:
+                        if parent_resolved == canonical_xreview_dir:
+                            probe_denied_paths.append(self_p.name)
+                        raise
 
                 (site_dir / "xreview").chmod(0o555)
                 try:
@@ -1138,7 +1153,14 @@ class SkillAndConfigTest(unittest.TestCase):
                         patch("sys.stdout", buf_fail),
                     ):
                         rb_mod.main(["--force", "--server", "http://127.0.0.1:8765"])
-                    self.assertEqual(json.loads(buf_fail.getvalue())["status"], "skipped")
+                    fail_out = json.loads(buf_fail.getvalue())
+                    self.assertEqual(fail_out["status"], "skipped")
+                    self.assertEqual(
+                        fail_out["reason"],
+                        "installation unavailable, read-only, or busy; continue with the installed skill",
+                    )
+                    self.assertEqual(len(probe_denied_paths), 1)
+                    self.assertIn(".xreview-write-probe.", probe_denied_paths[0])
                     self.assertEqual((site_dir / "SKILL.md").read_text(encoding="utf-8"), v1_skill_md)
                 finally:
                     (site_dir / "xreview").chmod(0o755)
