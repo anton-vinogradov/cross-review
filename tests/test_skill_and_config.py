@@ -1703,6 +1703,63 @@ class SkillAndConfigTest(unittest.TestCase):
             finally:
                 harness.close()
 
+    def test_skill_docs_cover_autonomy_goal_spec_artifacts_pause_site_sync_and_fresh_request_retry_rule(
+        self,
+    ) -> None:
+        en_text = (REPO_ROOT / "SKILL.md").read_text(encoding="utf-8")
+        ru_text = (REPO_ROOT / "SKILL.ru.md").read_text(encoding="utf-8")
+
+        for doc_name, text in (("SKILL.md", en_text), ("SKILL.ru.md", ru_text)):
+            for token in (
+                "goal_spec",
+                "artifacts",
+                "verified_artifact_keys",
+                "--empty-artifacts",
+                "sync-skill --bootstrap",
+                "--bootstrap-from-server",
+                "/api/skill?include_files=1",
+                "/SKILL.md",
+                "/SKILL.ru.md",
+                "X-XReview-Skill-Hash",
+                "operator_paused",
+                '"paused"',
+                "bin/xreview pause",
+                "bin/xreview resume",
+                "status --server",
+                "--fresh-request",
+                '"fresh_request": true',
+                "complete_project",
+            ):
+                self.assertIn(token, text, f"{doc_name} missing required Stage 3 documentation token: {token!r}")
+
+        # Author autonomy + one-shot --fresh-request retry warning present in both languages:
+        self.assertIn("autonomously", en_text.lower())
+        self.assertIn("without `--fresh-request`", en_text.lower())
+        self.assertIn("автономно", ru_text)
+        self.assertIn("без `--fresh-request`", ru_text.lower())
+
+        # Verify every CLI subcommand documented in SKILL*.md exists and accepts its documented flags:
+        expected_flags_by_subcmd = {
+            "start": ("--payload-file", "--goal-spec", "--artifacts-file", "--empty-artifacts", "--fresh-request"),
+            "progress": ("--payload-file", "--goal-spec", "--artifacts-file", "--empty-artifacts", "--expected-state-version"),
+            "send": ("--payload-file", "--verify-artifact", "--fresh-request", "--expected-state-version"),
+            "status": ("--server", "--payload-file"),
+            "pause": ("--reason", "--payload-file"),
+            "resume": ("--payload-file",),
+            "sync-skill": ("--bootstrap", "--payload-file"),
+            "listen": ("--room", "--room-id", "--role", "--no-claim", "--after-timeout-id"),
+            "join": ("--client", "--role", "--no-claim", "--listen"),
+        }
+        for subcmd, req_flags in expected_flags_by_subcmd.items():
+            help_buf = io.StringIO()
+            with patch("sys.stdout", help_buf):
+                with self.assertRaises(SystemExit) as ex:
+                    cli.main([subcmd, "--help"])
+            self.assertEqual(ex.exception.code, 0, subcmd)
+            help_out = help_buf.getvalue()
+            for fl in req_flags:
+                self.assertIn(fl, help_out, f"CLI '{subcmd} --help' missing documented flag {fl!r}")
+
 
 if __name__ == "__main__":
     unittest.main()

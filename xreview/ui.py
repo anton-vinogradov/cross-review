@@ -373,6 +373,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     .tone-done .ball-chip-dot { background: #3fb950; }
     .tone-done .ball-chip-who { color: #aff5b4; }
 
+    .tone-paused { background: #221c12; border-color: #8b6a1e; color: #f6dc9f; }
+    .tone-paused .ball-chip-dot { background: #e3b341; }
+    .tone-paused .ball-chip-who { color: #f6dc9f; }
+
     .page {
       width: 100%;
       padding: 20px clamp(16px, 2.4vw, 36px) 52px;
@@ -1169,16 +1173,178 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       padding: 14px 16px;
       margin-top: 14px;
     }
+    .project-header-actions {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-top: 10px;
+      padding-top: 10px;
+      border-top: 1px solid #1e293b;
+    }
+    .project-pause-controls {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      min-width: 0;
+    }
+    .pause-reason-input {
+      background: #0b0f17;
+      border: 1px solid #273549;
+      border-radius: 8px;
+      padding: 5px 10px;
+      color: #e6edf3;
+      font-family: inherit;
+      font-size: 12.5px;
+      width: 240px;
+      max-width: 100%;
+    }
+    .pause-reason-input:focus {
+      outline: none;
+      border-color: #e3b341;
+    }
+    .project-goal-box {
+      background: #0d131f;
+      border: 1px solid #1f2d42;
+      border-radius: 11px;
+      padding: 11px 14px;
+      margin-bottom: 12px;
+    }
+    .project-goal-head {
+      font-size: 11.5px;
+      font-weight: 650;
+      color: #8b9bb0;
+      margin-bottom: 4px;
+    }
     .project-goal-line {
+      font-size: 13.8px;
+      color: #e6eef8;
+      margin: 0;
+      line-height: 1.48;
+      word-break: break-word;
+      font-weight: 550;
+    }
+    details.goal-spec-details {
+      margin-top: 9px;
+      background: #090e17;
+      border: 1px solid #1b273a;
+      border-radius: 9px;
+      padding: 8px 12px;
+    }
+    details.goal-spec-details summary {
+      font-size: 12px;
+      color: #9fb0c7;
+      cursor: pointer;
+      user-select: none;
+      font-weight: 600;
+    }
+    details.goal-spec-details[open] summary {
+      color: #dbe7f5;
+      margin-bottom: 8px;
+      padding-bottom: 6px;
+      border-bottom: 1px solid #192436;
+    }
+    .project-artifacts-card {
+      background: #121824;
+      border: 1px solid #232f42;
+      border-radius: 14px;
+      padding: 14px 16px;
+      margin-top: 14px;
+    }
+    .artifacts-head-right {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .artifact-list {
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      margin-top: 10px;
+    }
+    .artifact-item {
+      background: #0d121c;
+      border: 1px solid #1e2a3d;
+      border-radius: 11px;
+      padding: 11px 13px;
+    }
+    .artifact-item.is-art-verified {
+      border-left: 3px solid #3fb950;
+    }
+    .artifact-item.is-art-ready {
+      border-left: 3px solid #2dd4bf;
+    }
+    .artifact-item.is-art-in_progress {
+      border-left: 3px solid #58a6ff;
+    }
+    .artifact-item.is-art-planned {
+      border-left: 3px solid #64748b;
+    }
+    .artifact-item-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .artifact-title-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      min-width: 0;
+    }
+    .artifact-title {
       font-size: 13.5px;
-      color: #c9d4e4;
-      margin: 0 0 10px 0;
-      line-height: 1.45;
+      font-weight: 650;
+      color: #f0f6fc;
       word-break: break-word;
     }
-    .project-goal-label {
-      color: #8b9bb0;
-      font-weight: 600;
+    .artifact-key-pill {
+      font-size: 11.5px;
+      color: #9fb0c7;
+      background: #141d2c;
+      border: 1px solid #26354d;
+      border-radius: 6px;
+      padding: 1px 6px;
+    }
+    .artifact-loc-pill {
+      font-size: 11.5px;
+      color: #79c0ff;
+      background: #101d30;
+      border: 1px solid #1f3d66;
+      border-radius: 6px;
+      padding: 1px 7px;
+      word-break: break-all;
+    }
+    .artifact-meta-right {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .artifact-summary {
+      font-size: 13px;
+      color: #c9d4e4;
+      line-height: 1.46;
+      margin-top: 6px;
+      word-break: break-word;
+    }
+    .artifact-details-bar {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 8px;
+      margin-bottom: 6px;
+    }
+    .room-foot-right {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
     }
     .map-head {
       display: flex;
@@ -1829,6 +1995,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     let mentionMenuIndex = 0;
     let activeMentionRefreshFn = null;
     const openDetailsKeys = new Set();
+    const openArtifactKeys = new Set();
+    const closedGoalSpecProjects = new Set();
+    const togglingPauseProjectIds = new Set();
+    const pauseErrorByProject = new Map();
+    const pauseReasonDraftByProject = new Map();
+    const loadingProjectDetailIds = new Set();
+    const catchUpRetrySeqByProject = new Map();
     const expandedComposerRooms = new Set();
     const draftMessages = new Map();
     const sendingMessageRooms = new Set();
@@ -1841,7 +2014,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     let createFormOpen = false;
     let createFormMode = "project";
     const createDrafts = {
-      project: { title: "", goal: "", stages: "", initialMessage: "" },
+      project: { title: "", goal: "", goalSpec: "", stages: "", initialMessage: "" },
       room: { title: "", subtask: "", initialMessage: "" }
     };
     const pendingCreateAttemptByMode = { project: null, room: null };
@@ -1850,8 +2023,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     const PRESERVED_FOCUS_IDS = new Set([
       "authTokenInput",
       "operatorMsgInput",
+      "projectPauseReasonInput",
       "createProjTitleInput",
       "createProjGoalInput",
+      "createProjGoalSpecInput",
       "createProjStagesInput",
       "createProjMsgInput",
       "createRoomTitleInput",
@@ -2531,6 +2706,19 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         const base = describeBall(ar);
         const rNum = Number(ar.review_number || revCount || 1);
         const revPrefix = "Ревью № " + rNum + (ar.is_final_review ? " (финальное)" : "") + " · ";
+        if (proj.operator_paused) {
+          const reasonNote = proj.pause_reason ? (" («" + proj.pause_reason + "»)") : "";
+          const pauseHint = "Пауза запрошена" + reasonNote
+            + ": открытое ревью дойдёт до контрольной точки (done), после чего проект встанет на паузу.";
+          return {
+            tone: base.tone,
+            hollowDot: base.hollowDot,
+            since: base.since,
+            badge: revPrefix + base.badge + " · пауза после ревью",
+            bannerTitle: revPrefix + (base.bannerTitle || base.badge) + " · пауза у контрольной точки",
+            hint: base.hint ? (base.hint + " " + pauseHint) : pauseHint
+          };
+        }
         return {
           tone: base.tone,
           hollowDot: base.hollowDot,
@@ -2538,6 +2726,19 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           badge: revPrefix + base.badge,
           bannerTitle: revPrefix + (base.bannerTitle || base.badge),
           hint: base.hint
+        };
+      }
+
+      if (proj.phase === "paused" || proj.operator_paused) {
+        const afterPauseLbl = revCount > 0 ? (" · после ревью № " + revCount) : "";
+        const reasonPart = proj.pause_reason ? ("Причина: «" + proj.pause_reason + "». ") : "";
+        return {
+          tone: "tone-paused",
+          hollowDot: true,
+          since: proj.paused_at || proj.updated_at,
+          badge: "На паузе у контрольной точки" + afterPauseLbl,
+          bannerTitle: "Проект на паузе у контрольной точки" + afterPauseLbl,
+          hint: reasonPart + "Открытие следующего ревью и закрытие проекта приостановлены — нажми «Продолжить проект», чтобы модели двинулись дальше."
         };
       }
 
@@ -2551,7 +2752,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           since: proj.updated_at,
           badge: "Ждёт подключения автора",
           bannerTitle: "Проект создан · ждёт подключения автора",
-          hint: "Скопируй запросы ниже в чаты автора и ревьюера — автор подключится по ссылке /p/" + proj.project_id + ", составит план и поведёт проект по этапам."
+          hint: "Скопируй запросы ниже в чаты автора и ревьюера — автор подключится по ссылке /p/" + proj.project_id + " и сразу откроет Сессию № 1 для согласования цели, артефактов и этапов."
         };
       }
       if (hasEmptyPlan) {
@@ -2562,8 +2763,20 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           badge: "План ещё не составлен · " + dev,
           bannerTitle: "План ещё не составлен · " + dev,
           hint: rev
-            ? ("Автор (" + dev + ") подключился и составляет карту этапов проекта.")
-            : ("Передай постоянную ссылку /p/" + proj.project_id + " ревьюеру — автор (" + dev + ") сейчас составляет план этапов.")
+            ? ("Автор (" + dev + ") подключился и готовит Сессию № 1 для согласования цели, артефактов и этапов.")
+            : ("Передай постоянную ссылку /p/" + proj.project_id + " ревьюеру — автор (" + dev + ") готовит Сессию № 1 с планом этапов.")
+        };
+      }
+      if (revCount === 0) {
+        return {
+          tone: "tone-wait",
+          hollowDot: true,
+          since: proj.updated_at,
+          badge: "Подготовка Сессии № 1 · " + dev,
+          bannerTitle: "Подготовка Сессии № 1 · " + dev,
+          hint: rev
+            ? ("Автор (" + dev + ") подключился и открывает Сессию № 1 для согласования формальной цели, артефактов и точек ревью с " + rev + ".")
+            : ("Передай постоянную ссылку /p/" + proj.project_id + " во второй чат — автор (" + dev + ") сразу откроет Сессию № 1 для согласования цели, артефактов и этапов.")
         };
       }
 
@@ -2572,7 +2785,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       if (!rev) {
         devHint = "Передай постоянную ссылку /p/" + proj.project_id + " во второй чат — она действует на все ревью проекта.";
       } else if (proj.cli_reviewer_connected) {
-        devHint = "Открыто SSE-соединение CLI (" + rev + "). После старта нового ревью сервер проверит подтверждение начала работы через progress.";
+        devHint = "Открыто SSE-соединение CLI (" + rev + "). На следующей контрольной точке автор сам откроет связанное ревью.";
       } else {
         devHint = "Пауза на разработку без тайм-аута. Когда автор откроет следующее ревью, " + rev + " продолжит по этой же ссылке.";
       }
@@ -2702,6 +2915,47 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       });
     }
 
+    function mergeArtifactLists(fresherArts, olderArts) {
+      if (!Array.isArray(fresherArts)) {
+        return Array.isArray(olderArts) ? olderArts.slice() : [];
+      }
+      const olderByKey = new Map();
+      (Array.isArray(olderArts) ? olderArts : []).forEach((oldItem) => {
+        if (oldItem && oldItem.key) {
+          olderByKey.set(String(oldItem.key), oldItem);
+        }
+      });
+      return fresherArts.map((item) => {
+        if (!item || !item.key) return item;
+        const copy = Object.assign({}, item);
+        if (!copy.has_content) {
+          copy.content = "";
+          return copy;
+        }
+        if (typeof copy.content === "string" && copy.content.length > 0) {
+          return copy;
+        }
+        const prev = olderByKey.get(String(copy.key));
+        if (prev && typeof prev.content === "string" && prev.content.length > 0) {
+          const freshHash = String(copy.content_sha256 || "");
+          const prevHash = String(prev.content_sha256 || "");
+          const hashMatches = Boolean(freshHash && prevHash && freshHash === prevHash);
+          const fallbackTsMatches = Boolean(
+            !freshHash
+            && !prevHash
+            && Number(copy.updated_at || 0) > 0
+            && Number(copy.updated_at) === Number(prev.updated_at)
+          );
+          if (hashMatches || fallbackTsMatches) {
+            copy.content = prev.content;
+            return copy;
+          }
+        }
+        delete copy.content;
+        return copy;
+      });
+    }
+
     function isDetailCaughtUpToProject(detProj, mergedProj) {
       if (!detProj || !mergedProj || detProj.project_id !== mergedProj.project_id) {
         return false;
@@ -2716,16 +2970,23 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           return false;
         }
       }
+      const mergedArts = Array.isArray(mergedProj.artifacts) ? mergedProj.artifacts : [];
+      if (mergedArts.some((a) => Boolean(a && a.has_content && typeof a.content !== "string"))) {
+        return false;
+      }
       const detSeq = Number(detProj.event_seq || 0);
       const curSeq = Number(mergedProj.event_seq || 0);
       if (detSeq < curSeq) {
         // Only cli_presence increments project.event_seq without altering state_version, review_count,
-        // status, active_room_id, participants, last_operator_msg_id, updated_at, or any room's event_seq.
+        // status, pause flags, goal_spec, active_room_id, participants, last_operator_msg_id, updated_at, or rooms.
         if (
           Number(mergedProj.state_version || 0) !== Number(detProj.state_version || 0)
           || Number(mergedProj.review_count || 0) !== Number(detProj.review_count || 0)
           || String(mergedProj.status || "") !== String(detProj.status || "")
           || String(mergedProj.phase || "") !== String(detProj.phase || "")
+          || Boolean(mergedProj.operator_paused) !== Boolean(detProj.operator_paused)
+          || String(mergedProj.pause_reason || "") !== String(detProj.pause_reason || "")
+          || String(mergedProj.goal_spec || "") !== String(detProj.goal_spec || "")
           || String(mergedProj.active_room_id || "") !== String(detProj.active_room_id || "")
           || String(mergedProj.developer_client || "") !== String(detProj.developer_client || "")
           || String(mergedProj.reviewer_client || "") !== String(detProj.reviewer_client || "")
@@ -2792,6 +3053,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             merged[k] = updated[k];
           }
         });
+        if (Array.isArray(updated.artifacts)) {
+          merged.artifacts = mergeArtifactLists(updated.artifacts, prev.artifacts);
+        }
         if (!Array.isArray(updated.reviews) && Array.isArray(prev.reviews)) {
           const accRevs = prev.reviews.slice();
           [updated.active_room, updated.latest_room].forEach((cand) => {
@@ -2832,7 +3096,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           (r) => combineRoomViews(mergeRoomForDetailView(r.room_id), r)
         );
         return applyIrreversibleProjectCompletion(
-          Object.assign({}, detProj, { reviews: hydratedOnlyDet }),
+          Object.assign({}, detProj, {
+            reviews: hydratedOnlyDet,
+            artifacts: mergeArtifactLists(detProj.artifacts || [], null)
+          }),
           detProj
         );
       }
@@ -2857,7 +3124,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           Object.assign({}, sumProj, {
             active_room: fbActiveRoom,
             reviews: fbRevs,
-            operator_messages: fbOps
+            operator_messages: fbOps,
+            artifacts: mergeArtifactLists(sumProj.artifacts || [], null)
           }),
           sumProj
         );
@@ -2865,6 +3133,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const sumSeq = Number(sumProj.event_seq || 0);
       const detSeq = Number(detProj.event_seq || 0);
       const fresher = sumSeq > detSeq ? sumProj : detProj;
+      const older = sumSeq > detSeq ? detProj : sumProj;
       const authBaseReviews = Array.isArray(fresher.reviews)
         ? fresher.reviews
         : (detProj.reviews || []);
@@ -2911,10 +3180,103 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           mergedProj[k] = fresher[k];
         }
       });
+      mergedProj.artifacts = mergeArtifactLists(
+        Array.isArray(fresher.artifacts) ? fresher.artifacts : (older.artifacts || []),
+        older.artifacts
+      );
       mergedProj.active_room = mergedActiveRoom;
       mergedProj.reviews = mergedReviews;
       mergedProj.operator_messages = baseOps;
       return applyIrreversibleProjectCompletion(mergedProj, detProj);
+    }
+
+    async function toggleProjectPause(projectId, wantPaused) {
+      if (!projectId || togglingPauseProjectIds.has(projectId)) return;
+      const reasonDraft = wantPaused
+        ? String(pauseReasonDraftByProject.get(projectId) || "").trim()
+        : "";
+      togglingPauseProjectIds.add(projectId);
+      pauseErrorByProject.delete(projectId);
+      render();
+
+      const endpoint = "/api/projects/" + encodeURIComponent(projectId) + (wantPaused ? "/pause" : "/resume");
+      const reqBody = wantPaused && reasonDraft
+        ? { paused: true, reason: reasonDraft }
+        : { paused: Boolean(wantPaused) };
+      try {
+        const resp = await fetch(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(reqBody)
+        });
+        togglingPauseProjectIds.delete(projectId);
+        if (resp.status === 401) {
+          needsLogin = true;
+          render();
+          return;
+        }
+        let data = null;
+        let bodyReadFailed = false;
+        try {
+          data = await resp.json();
+        } catch (e) {
+          bodyReadFailed = true;
+          data = {};
+        }
+        if (!resp.ok) {
+          const gotClosed = resp.status === 409 && Boolean(data && data.code === "project_closed");
+          if (gotClosed) {
+            knownCompletedProjectIds.add(projectId);
+            const pIdx = projects.findIndex((p) => p.project_id === projectId);
+            if (pIdx >= 0) {
+              projects[pIdx] = applyIrreversibleProjectCompletion(projects[pIdx], null);
+            }
+            if (activeProjectDetail && activeProjectDetail.project_id === projectId) {
+              activeProjectDetail = applyIrreversibleProjectCompletion(activeProjectDetail, null);
+            }
+            if (currentRouteProjectId() === projectId) {
+              loadProjectDetail(projectId);
+            }
+          }
+          pauseErrorByProject.set(
+            projectId,
+            gotClosed
+              ? "Проект уже завершён."
+              : ((data && data.error) || ("HTTP " + resp.status))
+          );
+          render();
+          return;
+        }
+        if (bodyReadFailed || !data || !data.project) {
+          pauseErrorByProject.set(projectId, "Ответ сервера оборвался — повтори действие.");
+          render();
+          return;
+        }
+        pauseErrorByProject.delete(projectId);
+        if (wantPaused && (pauseReasonDraftByProject.get(projectId) || "").trim() === reasonDraft) {
+          pauseReasonDraftByProject.delete(projectId);
+        }
+        const sanitized = applyIrreversibleProjectCompletion(data.project, activeProjectDetail);
+        upsertProjectSummary(sanitized);
+        if (currentRouteProjectId() === projectId) {
+          const curSeq = (activeProjectDetail && activeProjectDetail.project_id === projectId)
+            ? Number(activeProjectDetail.event_seq || 0)
+            : 0;
+          if (!activeProjectDetail || activeProjectDetail.project_id !== projectId || Number(sanitized.event_seq || 0) >= curSeq) {
+            const prevArts = activeProjectDetail && activeProjectDetail.project_id === projectId
+              ? activeProjectDetail.artifacts
+              : null;
+            activeProjectDetail = Object.assign({}, sanitized, {
+              artifacts: mergeArtifactLists(sanitized.artifacts || [], prevArts)
+            });
+          }
+        }
+        render();
+      } catch (e) {
+        togglingPauseProjectIds.delete(projectId);
+        pauseErrorByProject.set(projectId, "Ошибка сети — повтори действие.");
+        render();
+      }
     }
 
     async function submitProjectOperatorMessage(projectId) {
@@ -3540,6 +3902,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         const d = createDrafts.project;
         const title = String(d.title || "").trim();
         const goal = String(d.goal || "").trim();
+        const goalSpec = String(d.goalSpec || "").trim();
         const stages = parseProjectStagesLines(d.stages);
         const initMsg = String(d.initialMessage || "").trim();
         const payload = {
@@ -3548,11 +3911,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           goal: goal,
           remaining_items: stages
         };
+        if (goalSpec) payload.goal_spec = goalSpec;
         if (initMsg) payload.initial_message = initMsg;
         const sig = JSON.stringify({
           mode: "project",
           title: title,
           goal: goal,
+          goalSpec: goalSpec,
           stages: stages,
           initMsg: initMsg
         });
@@ -3674,7 +4039,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         const draftStillMatches = buildCreatePayloadAndSig(targetMode).sig === sentSig;
         if (attemptStillMatches && draftStillMatches) {
           if (targetMode === "project") {
-            createDrafts.project = { title: "", goal: "", stages: "", initialMessage: "" };
+            createDrafts.project = { title: "", goal: "", goalSpec: "", stages: "", initialMessage: "" };
           } else {
             createDrafts.room = { title: "", subtask: "", initialMessage: "" };
           }
@@ -3823,6 +4188,25 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         attachSubmitShortcut(iGoal);
         fGoal.append(lGoal, iGoal);
 
+        const fGoalSpec = document.createElement("div");
+        fGoalSpec.className = "create-field is-full";
+        const lGoalSpec = document.createElement("label");
+        lGoalSpec.className = "create-label";
+        lGoalSpec.textContent = "Формальное описание цели и критерии завершения (Markdown, необязательно)";
+        const iGoalSpec = document.createElement("textarea");
+        iGoalSpec.id = "createProjGoalSpecInput";
+        iGoalSpec.className = "create-textarea";
+        iGoalSpec.placeholder = "Что именно должно появиться в итоге, критерии завершения и целевые артефакты (можно оставить пустым — автор предложит их в Сессии № 1)";
+        iGoalSpec.value = d.goalSpec || "";
+        iGoalSpec.disabled = isSending;
+        iGoalSpec.addEventListener("input", () => {
+          if (iGoalSpec.disabled) return;
+          createDrafts.project.goalSpec = iGoalSpec.value;
+          syncCreateSubmitState();
+        });
+        attachSubmitShortcut(iGoalSpec);
+        fGoalSpec.append(lGoalSpec, iGoalSpec);
+
         const fStages = document.createElement("div");
         fStages.className = "create-field";
         const lStages = document.createElement("label");
@@ -3831,7 +4215,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         const iStages = document.createElement("textarea");
         iStages.id = "createProjStagesInput";
         iStages.className = "create-textarea";
-        iStages.placeholder = "Можно оставить пустым — модель-автор сама составит карту «Сделано / Осталось» при подключении";
+        iStages.placeholder = "Можно оставить пустым — модель-автор согласует карту «Сделано / Осталось» в Сессии № 1";
         iStages.value = d.stages;
         iStages.disabled = isSending;
         iStages.addEventListener("input", () => {
@@ -3861,7 +4245,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         attachSubmitShortcut(iMsg);
         fMsg.append(lMsg, iMsg);
 
-        grid.append(fTitle, fGoal, fStages, fMsg);
+        grid.append(fTitle, fGoal, fGoalSpec, fStages, fMsg);
       } else {
         const rd = createDrafts.room;
 
@@ -4012,20 +4396,21 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const title = document.createElement("h2");
       title.className = "onboarding-title";
       title.textContent = "Подключение чатов моделей";
+      const skillUrl = window.location.origin + "/SKILL.md";
       const sub = document.createElement("span");
       sub.className = "onboarding-sub";
-      sub.textContent = "Передай готовый запрос в нужный чат — блок скроется, когда оба участника подключатся";
+      sub.textContent = "Передай готовый запрос в нужный чат (свежий навык: " + skillUrl + ") — блок скроется, когда оба участника подключатся";
       head.append(title, sub);
 
       const grid = document.createElement("div");
       grid.className = "onboarding-grid";
 
       const authorPrompt = isProject
-        ? ("Подключись к проекту кросс-ревью как автор (join " + fullUrl + " --role author): веди карту этапов и по ходу реализации сам открывай связанные сессии ревью по постоянной ссылке " + fullUrl)
-        : ("Подключись к сессии кросс-ревью как автор (join " + fullUrl + " --role author) и отправь решение на проверку по ссылке " + fullUrl);
+        ? ("Подключись к проекту кросс-ревью как автор (join " + fullUrl + " --role author; актуальный навык: " + skillUrl + "): сразу открой Сессию № 1 для согласования формальной цели (goal_spec), артефактов и этапов, затем автономно веди проект по контрольным точкам ревью по ссылке " + fullUrl)
+        : ("Подключись к сессии кросс-ревью как автор (join " + fullUrl + " --role author; актуальный навык: " + skillUrl + ") и отправь решение на проверку по ссылке " + fullUrl);
       const reviewerPrompt = isProject
-        ? ("Подключись к проекту кросс-ревью как ревьюер (join " + fullUrl + " --role reviewer) и слушай связанные сессии ревью по постоянной ссылке " + fullUrl)
-        : ("Подключись к сессии кросс-ревью как ревьюер (join " + fullUrl + " --role reviewer) и слушай переходы по ссылке " + fullUrl);
+        ? ("Подключись к проекту кросс-ревью как ревьюер (join " + fullUrl + " --role reviewer; актуальный навык: " + skillUrl + ") и проверяй постановку цели, артефакты и связанные сессии ревью по постоянной ссылке " + fullUrl)
+        : ("Подключись к сессии кросс-ревью как ревьюер (join " + fullUrl + " --role reviewer; актуальный навык: " + skillUrl + ") и слушай переходы по ссылке " + fullUrl);
 
       const aSlot = document.createElement("div");
       aSlot.className = "onboarding-slot" + (devClient ? " is-connected" : "");
@@ -4116,26 +4501,35 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         const ar = p.active_room;
         return Boolean(ar && (ar.ball === "operator_dev" || ar.ball === "operator_rev"));
       }).length;
+      const checkpointPausedProjs = activeProjects.filter((p) => Boolean(
+        (p.phase === "paused" || p.operator_paused) && (!p.active_room || p.active_room.ball === "done")
+      )).length;
 
       const inProgressRooms = activeRooms.filter((r) => resolveWorkState(r) === "in_progress").length;
       const inProgressProjs = activeProjects.filter((p) => {
-        if (p.active_room) {
+        if (p.active_room && p.active_room.ball !== "done") {
           return resolveWorkState(p.active_room) === "in_progress";
+        }
+        if (p.phase === "paused" || p.operator_paused) {
+          return false;
         }
         const hasPlan = (p.done_items || []).length > 0
           || (p.remaining_items || []).length > 0
           || (p.deferred_items || []).length > 0;
-        return Boolean(p.developer_client) && hasPlan;
+        return Boolean(p.developer_client) && hasPlan && Number(p.review_count || 0) > 0;
       }).length;
       const waitingPickupRooms = activeRooms.filter((r) => resolveWorkState(r) === "handed_off").length;
       const waitingPickupProjs = activeProjects.filter((p) => {
-        if (p.active_room) {
+        if (p.active_room && p.active_room.ball !== "done") {
           return resolveWorkState(p.active_room) === "handed_off";
+        }
+        if (p.phase === "paused" || p.operator_paused) {
+          return false;
         }
         const hasPlan = (p.done_items || []).length > 0
           || (p.remaining_items || []).length > 0
           || (p.deferred_items || []).length > 0;
-        return !p.developer_client || !hasPlan;
+        return !p.developer_client || !hasPlan || Number(p.review_count || 0) === 0;
       }).length;
 
       const screenBar = document.createElement("div");
@@ -4202,6 +4596,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           pAlert.className = "stat-pill is-alert";
           pAlert.textContent = "Нужен ответ человека: " + screenPausedCount;
           stats.appendChild(pAlert);
+        }
+        if (isProjectsScreen && checkpointPausedProjs > 0) {
+          const pHold = document.createElement("span");
+          pHold.className = "stat-pill";
+          pHold.textContent = "На паузе: " + checkpointPausedProjs;
+          stats.appendChild(pHold);
         }
         const pWork = document.createElement("span");
         pWork.className = "stat-pill";
@@ -4419,7 +4819,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
               linkedEmpty.className = "linked-sessions-empty";
               linkedEmpty.textContent = proj.status === "completed"
                 ? "Проект завершён без открытия сессий ревью."
-                : "Сессий пока нет — модель-автор сама откроет Сессию № 1, когда этап будет готов к ревью.";
+                : "Сессий пока нет — при подключении автор сразу откроет Сессию № 1 для согласования цели, артефактов и плана этапов.";
               linkedBox.appendChild(linkedEmpty);
             } else {
               const chipsRow = document.createElement("div");
@@ -4462,11 +4862,37 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             const foot = document.createElement("div");
             foot.className = "room-foot";
             const fLeft = document.createElement("span");
-            fLeft.textContent = "Обновлено в " + formatClock(proj.updated_at) + " · связанных сессий: " + proj.review_count;
+            const artsList = Array.isArray(proj.artifacts) ? proj.artifacts : [];
+            const artsReadyCnt = artsList.filter((a) => a && (a.status === "ready" || a.status === "verified")).length;
+            const artsVerCnt = artsList.filter((a) => a && a.status === "verified").length;
+            const artsMeta = artsList.length > 0
+              ? (" · артефакты: " + artsReadyCnt + "/" + artsList.length + " готово" + (artsVerCnt > 0 ? (" (" + artsVerCnt + " пров.)") : ""))
+              : "";
+            fLeft.textContent = "Обновлено в " + formatClock(proj.updated_at) + " · связанных сессий: " + proj.review_count + artsMeta;
+
+            const fRightWrap = document.createElement("div");
+            fRightWrap.className = "room-foot-right";
+            if (proj.status !== "completed" && proj.phase !== "completed") {
+              const pBtn = document.createElement("button");
+              pBtn.type = "button";
+              pBtn.id = "overviewPauseBtn_" + proj.project_id;
+              pBtn.className = "copy-btn";
+              const isBusyP = togglingPauseProjectIds.has(proj.project_id);
+              pBtn.disabled = isBusyP;
+              pBtn.textContent = isBusyP
+                ? "Обновление..."
+                : (proj.operator_paused ? "▶ Продолжить" : "⏸ Пауза");
+              pBtn.addEventListener("click", (ev) => {
+                if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+                toggleProjectPause(proj.project_id, !proj.operator_paused);
+              });
+              fRightWrap.appendChild(pBtn);
+            }
             const fRight = document.createElement("span");
             fRight.className = "drill-link";
             fRight.textContent = "Открыть проект →";
-            foot.append(fLeft, fRight);
+            fRightWrap.appendChild(fRight);
+            foot.append(fLeft, fRightWrap);
 
             card.appendChild(foot);
             projList.appendChild(card);
@@ -5336,16 +5762,47 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const card = document.createElement("div");
       card.className = "project-map-card";
 
-      if (proj.goal) {
-        const goalP = document.createElement("div");
-        goalP.className = "project-goal-line";
-        const gLab = document.createElement("span");
-        gLab.className = "project-goal-label";
-        gLab.textContent = "Цель проекта: ";
-        const gTxt = document.createElement("span");
-        gTxt.textContent = proj.goal;
-        goalP.append(gLab, gTxt);
-        card.appendChild(goalP);
+      const goalText = String(proj.goal || "").trim();
+      const goalSpecText = String(proj.goal_spec || "").trim();
+      if (goalText || goalSpecText) {
+        const goalBox = document.createElement("div");
+        goalBox.id = "projectGoalBox";
+        goalBox.className = "project-goal-box";
+
+        const goalHead = document.createElement("div");
+        goalHead.className = "project-goal-head";
+        goalHead.textContent = "Цель проекта и ожидаемый результат";
+        goalBox.appendChild(goalHead);
+
+        if (goalText) {
+          const goalP = document.createElement("div");
+          goalP.id = "projectGoalHeadline";
+          goalP.className = "project-goal-line";
+          goalP.textContent = goalText;
+          goalBox.appendChild(goalP);
+        }
+
+        if (goalSpecText) {
+          const specDet = document.createElement("details");
+          specDet.id = "projectGoalSpecDetails";
+          specDet.className = "goal-spec-details";
+          if (!closedGoalSpecProjects.has(proj.project_id)) {
+            specDet.open = true;
+          }
+          specDet.addEventListener("toggle", () => {
+            if (specDet.open) closedGoalSpecProjects.delete(proj.project_id);
+            else closedGoalSpecProjects.add(proj.project_id);
+          });
+          const specSum = document.createElement("summary");
+          specSum.textContent = "Формальное описание цели и критерии завершения";
+          const specBody = document.createElement("div");
+          specBody.id = "projectGoalSpecBody";
+          specBody.className = "raw-body";
+          renderStructuredDetails(specBody, goalSpecText);
+          specDet.append(specSum, specBody);
+          goalBox.appendChild(specDet);
+        }
+        card.appendChild(goalBox);
       }
 
       const head = document.createElement("div");
@@ -5391,10 +5848,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             : "Выполненных пунктов нет.";
         } else if (!proj.developer_client) {
           emptyD.textContent = "Автор ещё не подключился к проекту.";
-        } else if (hasEmptyPlan) {
-          emptyD.textContent = "Завершённых этапов пока нет.";
+        } else if (hasEmptyPlan || Number(proj.review_count || 0) === 0) {
+          emptyD.textContent = "Завершённых этапов пока нет — проект ждёт открытия и согласования Сессии № 1.";
         } else {
-          emptyD.textContent = "Пока нет завершённых этапов — автор ведёт разработку первого пункта.";
+          emptyD.textContent = "Пока нет завершённых этапов — автор ведёт разработку первого согласованного этапа.";
         }
         doneList.appendChild(emptyD);
       } else {
@@ -5471,6 +5928,219 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         card.appendChild(defBox);
       }
 
+      return card;
+    }
+
+    function describeArtifactStatusMeta(status) {
+      if (status === "verified") {
+        return { pillCls: "role-pill role-done", label: "Проверено ревьюером ✓", itemCls: "is-art-verified" };
+      }
+      if (status === "ready") {
+        return { pillCls: "role-pill role-user-msg", label: "Готово к проверке", itemCls: "is-art-ready" };
+      }
+      if (status === "in_progress") {
+        return { pillCls: "role-pill role-dev", label: "В работе", itemCls: "is-art-in_progress" };
+      }
+      return { pillCls: "role-pill", label: "Запланировано", itemCls: "is-art-planned" };
+    }
+
+    function makeProjectArtifactsCard(proj) {
+      const artifacts = Array.isArray(proj.artifacts) ? proj.artifacts : [];
+      if (artifacts.length === 0) return null;
+
+      const verifiedCount = artifacts.filter((a) => a && a.status === "verified").length;
+      const readyCount = artifacts.filter((a) => a && a.status === "ready").length;
+      const inProgCount = artifacts.filter((a) => a && a.status === "in_progress").length;
+      const plannedCount = artifacts.filter((a) => a && a.status === "planned").length;
+      const deliveredCount = verifiedCount + readyCount;
+      const remainingArtCount = inProgCount + plannedCount;
+      const expandableArts = artifacts.filter((a) => Boolean(a && a.key && a.has_content));
+
+      const card = document.createElement("div");
+      card.id = "projectArtifactsCard";
+      card.className = "project-artifacts-card";
+
+      const head = document.createElement("div");
+      head.className = "map-head";
+      const h2 = document.createElement("h2");
+      h2.className = "map-title";
+      h2.textContent = "Актуальные артефакты проекта (" + artifacts.length + ")";
+
+      const headRight = document.createElement("div");
+      headRight.className = "artifacts-head-right";
+
+      const summaryPill = document.createElement("span");
+      summaryPill.id = "projectArtifactsSummaryPill";
+      summaryPill.className = "stat-pill";
+      summaryPill.textContent = "Готово: " + deliveredCount + " из " + artifacts.length
+        + (verifiedCount > 0 ? (" (проверено: " + verifiedCount + ")") : "")
+        + (remainingArtCount > 0 ? (" · осталось: " + remainingArtCount) : " · все готовы ✓");
+      headRight.appendChild(summaryPill);
+
+      function areAllArtifactsOpen() {
+        return expandableArts.length > 0 && expandableArts.every(
+          (a) => openArtifactKeys.has(proj.project_id + ":" + a.key)
+        );
+      }
+
+      let toggleAllArtsBtn = null;
+      function syncToggleAllArtifactsLabel() {
+        if (toggleAllArtsBtn) {
+          toggleAllArtsBtn.textContent = areAllArtifactsOpen()
+            ? "Свернуть все артефакты"
+            : "Развернуть все артефакты";
+        }
+      }
+      if (expandableArts.length > 0) {
+        toggleAllArtsBtn = document.createElement("button");
+        toggleAllArtsBtn.type = "button";
+        toggleAllArtsBtn.id = "toggleAllArtifactsBtn";
+        toggleAllArtsBtn.className = "copy-btn";
+        syncToggleAllArtifactsLabel();
+        toggleAllArtsBtn.addEventListener("click", () => {
+          const collapseNow = areAllArtifactsOpen();
+          let needsDetailFetch = false;
+          expandableArts.forEach((a) => {
+            const k = proj.project_id + ":" + a.key;
+            if (collapseNow) {
+              openArtifactKeys.delete(k);
+            } else {
+              openArtifactKeys.add(k);
+              if (typeof a.content !== "string") needsDetailFetch = true;
+            }
+          });
+          render();
+          if (needsDetailFetch && !loadingProjectDetailIds.has(proj.project_id)) {
+            loadProjectDetail(proj.project_id);
+          }
+        });
+        headRight.appendChild(toggleAllArtsBtn);
+      }
+
+      head.append(h2, headRight);
+      card.appendChild(head);
+
+      const list = document.createElement("div");
+      list.className = "artifact-list";
+
+      artifacts.forEach((art) => {
+        if (!art || !art.key) return;
+        const stMeta = describeArtifactStatusMeta(art.status);
+        const item = document.createElement("div");
+        item.id = "projectArtifact_" + art.key;
+        item.className = "artifact-item " + stMeta.itemCls;
+
+        const itemHead = document.createElement("div");
+        itemHead.className = "artifact-item-head";
+
+        const titleRow = document.createElement("div");
+        titleRow.className = "artifact-title-row";
+        const titleEl = document.createElement("span");
+        titleEl.className = "artifact-title";
+        titleEl.textContent = art.title || art.key;
+        const keyEl = document.createElement("span");
+        keyEl.className = "artifact-key-pill mono";
+        keyEl.textContent = art.key;
+        titleRow.append(titleEl, keyEl);
+
+        if (art.location) {
+          const locEl = document.createElement("span");
+          locEl.className = "artifact-loc-pill mono";
+          locEl.textContent = art.location;
+          titleRow.appendChild(locEl);
+        }
+
+        const metaRight = document.createElement("div");
+        metaRight.className = "artifact-meta-right";
+        const stPill = document.createElement("span");
+        stPill.className = stMeta.pillCls;
+        stPill.textContent = stMeta.label;
+        metaRight.appendChild(stPill);
+        if (art.updated_at) {
+          const tEl = document.createElement("span");
+          tEl.className = "turn-time mono";
+          tEl.textContent = formatClock(art.updated_at);
+          metaRight.appendChild(tEl);
+        }
+        itemHead.append(titleRow, metaRight);
+        item.appendChild(itemHead);
+
+        if (art.summary) {
+          const sumEl = document.createElement("div");
+          sumEl.className = "artifact-summary";
+          sumEl.textContent = art.summary;
+          item.appendChild(sumEl);
+        }
+
+        if (art.has_content) {
+          const artDetKey = proj.project_id + ":" + art.key;
+          const det = document.createElement("details");
+          det.id = "artifactDetails_" + art.key;
+          det.className = "raw-msg artifact-details";
+          if (openArtifactKeys.has(artDetKey)) {
+            det.open = true;
+          }
+          det.addEventListener("toggle", () => {
+            if (det.open) {
+              openArtifactKeys.add(artDetKey);
+              if (typeof art.content !== "string" && !loadingProjectDetailIds.has(proj.project_id)) {
+                loadProjectDetail(proj.project_id);
+              }
+            } else {
+              openArtifactKeys.delete(artDetKey);
+            }
+            syncToggleAllArtifactsLabel();
+          });
+
+          const detSum = document.createElement("summary");
+          detSum.textContent = "Читать актуальный артефакт";
+          const detBody = document.createElement("div");
+          detBody.id = "artifactContentBody_" + art.key;
+          detBody.className = "raw-body";
+
+          if (typeof art.content === "string" && art.content.length > 0) {
+            const bar = document.createElement("div");
+            bar.className = "artifact-details-bar";
+            const copyArtBtn = document.createElement("button");
+            copyArtBtn.type = "button";
+            copyArtBtn.id = "copyArtifactBtn_" + art.key;
+            copyArtBtn.className = "copy-btn";
+            copyArtBtn.textContent = "Копировать артефакт";
+            copyArtBtn.addEventListener("click", () => {
+              copyTextToClipboard(art.content, () => {
+                copyArtBtn.textContent = "Скопировано ✓";
+                setTimeout(() => { copyArtBtn.textContent = "Копировать артефакт"; }, 1400);
+              });
+            });
+            bar.appendChild(copyArtBtn);
+            detBody.appendChild(bar);
+            renderStructuredDetails(detBody, art.content);
+          } else if (projectLoadError) {
+            const errRow = document.createElement("div");
+            errRow.className = "section-sub";
+            errRow.textContent = "Не удалось догрузить актуальный текст артефакта (" + projectLoadError + "). ";
+            const retryBtn = document.createElement("button");
+            retryBtn.type = "button";
+            retryBtn.id = "retryArtifactLoadBtn_" + art.key;
+            retryBtn.className = "copy-btn";
+            retryBtn.textContent = "Повторить загрузку";
+            retryBtn.addEventListener("click", () => loadProjectDetail(proj.project_id));
+            detBody.append(errRow, retryBtn);
+          } else {
+            const pendingRow = document.createElement("div");
+            pendingRow.className = "section-sub";
+            pendingRow.textContent = "Догрузка актуального содержимого артефакта...";
+            detBody.appendChild(pendingRow);
+          }
+
+          det.append(detSum, detBody);
+          item.appendChild(det);
+        }
+
+        list.appendChild(item);
+      });
+
+      card.appendChild(list);
       return card;
     }
 
@@ -5644,6 +6314,59 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
       banner.append(bLeft, bRight);
       headerCard.append(h1, banner);
+
+      if (!isCompleted) {
+        const actionsRow = document.createElement("div");
+        actionsRow.id = "projectHeaderActions";
+        actionsRow.className = "project-header-actions";
+
+        const pauseControls = document.createElement("div");
+        pauseControls.className = "project-pause-controls";
+        const isPauseBusy = togglingPauseProjectIds.has(proj.project_id);
+
+        if (!proj.operator_paused) {
+          const reasonInput = document.createElement("input");
+          reasonInput.type = "text";
+          reasonInput.id = "projectPauseReasonInput";
+          reasonInput.className = "pause-reason-input";
+          reasonInput.placeholder = "Причина паузы (необязательно)";
+          reasonInput.value = pauseReasonDraftByProject.get(proj.project_id) || "";
+          reasonInput.disabled = isPauseBusy;
+          reasonInput.addEventListener("input", () => {
+            if (reasonInput.disabled) return;
+            pauseReasonDraftByProject.set(proj.project_id, reasonInput.value);
+          });
+          reasonInput.addEventListener("keydown", (ev) => {
+            if (ev.key === "Enter") {
+              ev.preventDefault();
+              toggleProjectPause(proj.project_id, true);
+            }
+          });
+          pauseControls.appendChild(reasonInput);
+        }
+
+        const pauseBtn = document.createElement("button");
+        pauseBtn.type = "button";
+        pauseBtn.id = "projectPauseToggleBtn";
+        pauseBtn.className = proj.operator_paused ? "create-btn-primary" : "create-btn-secondary";
+        pauseBtn.disabled = isPauseBusy;
+        pauseBtn.textContent = isPauseBusy
+          ? "Обновление паузы..."
+          : (proj.operator_paused ? "▶ Продолжить проект" : "⏸ Пауза у контрольной точки");
+        pauseBtn.addEventListener("click", () => {
+          toggleProjectPause(proj.project_id, !proj.operator_paused);
+        });
+        pauseControls.appendChild(pauseBtn);
+
+        const pauseErrEl = document.createElement("span");
+        pauseErrEl.id = "projectPauseError";
+        pauseErrEl.className = "composer-err";
+        pauseErrEl.textContent = pauseErrorByProject.get(proj.project_id) || "";
+
+        actionsRow.append(pauseControls, pauseErrEl);
+        headerCard.appendChild(actionsRow);
+      }
+
       headerArea.appendChild(headerCard);
       if (!isCompleted && (!proj.developer_client || !proj.reviewer_client)) {
         headerArea.appendChild(makeOnboardingInvitesCard({
@@ -5654,6 +6377,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         }));
       }
       headerArea.appendChild(makeProjectMapCard(proj));
+      const artifactsCard = makeProjectArtifactsCard(proj);
+      if (artifactsCard) {
+        headerArea.appendChild(artifactsCard);
+      }
 
       if (projectLoadError) {
         const warn = document.createElement("div");
@@ -6660,9 +7387,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           if (!proj.developer_client) {
             waitCard.textContent = "Связанные сессии ревью пока не открывались — подключи чаты автора и ревьюера по постоянной ссылке /p/" + proj.project_id + ".";
           } else if (!projHasPlan) {
-            waitCard.textContent = "Связанные сессии ревью пока не открывались — " + proj.developer_client + " составляет план этапов проекта.";
+            waitCard.textContent = "Сессия № 1 ещё не открыта — " + proj.developer_client + " готовит план этапов, формальную цель и целевые артефакты.";
           } else {
-            waitCard.textContent = "Ревью в проекте пока не открывались — автор ведёт разработку по карте проекта выше. Ссылка /p/" + proj.project_id + " уже готова для передачи ревьюеру.";
+            waitCard.textContent = "Сессия № 1 ещё не открыта — автор (" + proj.developer_client + ") готовит согласование формальной цели, артефактов и точек ревью по ссылке /p/" + proj.project_id + ".";
           }
           feedArea.appendChild(waitCard);
         }
@@ -6880,6 +7607,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     async function loadProjectDetail(projectId) {
       const reqId = (projectReqCounterById.get(projectId) || 0) + 1;
       projectReqCounterById.set(projectId, reqId);
+      loadingProjectDetailIds.add(projectId);
       try {
         const resp = await fetch("/api/projects/" + encodeURIComponent(projectId));
         if (currentRouteProjectId() !== projectId || reqId !== projectReqCounterById.get(projectId)) {
@@ -6923,15 +7651,22 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             activeProjectDetail = sanitizedProj;
           }
           const latestKnown = projects.find((p) => p.project_id === projectId);
+          const latestSeq = latestKnown ? Number(latestKnown.event_seq || 0) : 0;
           const caughtUpNow = isDetailCaughtUpToProject(activeProjectDetail, mergeProjectForDetailView(projectId));
           if (
-            (!latestKnown || gotSeq >= Number(latestKnown.event_seq || 0) || caughtUpNow)
+            (!latestKnown || gotSeq >= latestSeq || caughtUpNow)
             && (!knownCompletedProjectIds.has(projectId) || incomingCompleted)
           ) {
             projectLoadError = "";
+            catchUpRetrySeqByProject.delete(projectId);
           }
           activeProjectMissing = false;
           render();
+          // If SSE already advanced `projects` ahead of a delayed GET response, trigger one catch-up GET for that seq:
+          if (latestKnown && latestSeq > gotSeq && !caughtUpNow && catchUpRetrySeqByProject.get(projectId) !== latestSeq) {
+            catchUpRetrySeqByProject.set(projectId, latestSeq);
+            loadProjectDetail(projectId);
+          }
         }
       } catch (e) {
         if (currentRouteProjectId() !== projectId || reqId !== projectReqCounterById.get(projectId)) {
@@ -6939,6 +7674,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         }
         projectLoadError = "ошибка сети";
         render();
+      } finally {
+        if (reqId === projectReqCounterById.get(projectId)) {
+          loadingProjectDetailIds.delete(projectId);
+        }
       }
     }
 

@@ -514,6 +514,11 @@ def _ensure_no_unfinished_artifacts(
 
 def _format_artifact_view(art: dict[str, Any], include_content: bool) -> dict[str, Any]:
     content_str = str(art.get("content") or "")
+    content_sha256 = (
+        hashlib.sha256(content_str.encode("utf-8")).hexdigest()[:16]
+        if content_str
+        else ""
+    )
     item: dict[str, Any] = {
         "key": str(art["key"]),
         "title": str(art.get("title") or ""),
@@ -521,6 +526,7 @@ def _format_artifact_view(art: dict[str, Any], include_content: bool) -> dict[st
         "summary": str(art.get("summary") or ""),
         "location": str(art.get("location") or ""),
         "has_content": bool(content_str),
+        "content_sha256": content_sha256,
         "updated_at": float(art.get("updated_at") or 0.0),
     }
     if include_content:

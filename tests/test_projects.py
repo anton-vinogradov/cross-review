@@ -9609,6 +9609,401 @@ vm.runInNewContext(uiCode, {
             finally:
                 harness.close()
 
+    def test_ui_renders_formal_goal_spec_and_live_artifacts_without_stale_content_on_delayed_or_failed_get(
+        self,
+    ) -> None:
+        self._run_dashboard_node_harness(
+            r"""
+const { doc, byId } = makeDom();
+let activeES = null;
+function FakeES() { this.listeners = {}; activeES = this; }
+FakeES.prototype.addEventListener = function(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); };
+FakeES.prototype.close = function() {};
+FakeES.prototype.emit = function(ev, obj) { (this.listeners[ev] || []).forEach(fn => fn({ data: JSON.stringify(obj) })); };
+
+const winListeners = {};
+const win = {
+  location: { pathname: "/", origin: "http://example.test:8765" },
+  history: {
+    replaceState(_s, _t, u) { if (u) win.location.pathname = u; },
+    pushState(_s, _t, u) { if (u) win.location.pathname = u; }
+  },
+  addEventListener(ev, fn) { (winListeners[ev] = winListeners[ev] || []).push(fn); }
+};
+
+function makeProj(opts) {
+  return Object.assign({
+    project_id: "p-art",
+    title: "Artifacts & Goal Spec",
+    goal: "GOAL_HEADLINE_V1",
+    goal_spec: "## Result\nFORMAL_GOAL_SPEC_V1",
+    current_stage: "Stage 2",
+    developer_client: "Antigravity",
+    reviewer_client: "Codex",
+    status: "active",
+    phase: "developing",
+    operator_paused: false,
+    pause_reason: "",
+    paused_at: null,
+    done_items: ["Stage 1"],
+    remaining_items: ["Stage 2"],
+    deferred_items: [],
+    review_count: 1,
+    active_room_id: null,
+    active_room: null,
+    reviews: [],
+    operator_messages: [],
+    state_version: 2,
+    event_seq: 10,
+    updated_at: 1000
+  }, opts || {});
+}
+
+const baseArtsFull = [
+  { key: "plan", title: "Stage Plan", status: "verified", summary: "Verified plan", location: "docs/plan.md", has_content: true, content_sha256: "aaaa1111aaaa1111", content: "V1_PLAN_CONTENT", updated_at: 900 },
+  { key: "spec", title: "API Spec", status: "ready", summary: "Ready spec", location: "docs/spec.md", has_content: true, content_sha256: "bbbb2222bbbb2222", content: "V1_SPEC_CONTENT", updated_at: 950 },
+  { key: "ui", title: "Web UI", status: "in_progress", summary: "Building UI", location: "xreview/ui.py", has_content: false, content_sha256: "", content: "", updated_at: 960 },
+  { key: "docs", title: "README", status: "planned", summary: "Showroom docs", location: "README.md", has_content: false, content_sha256: "", content: "", updated_at: 960 }
+];
+function stripContent(list) {
+  return list.map(a => {
+    const c = Object.assign({}, a);
+    delete c.content;
+    return c;
+  });
+}
+
+let getMode = "v1";
+let createdBodies = [];
+let getCount = 0;
+
+async function fetchMock(url, opts) {
+  if (url === "/api/auth") return { ok: true, status: 200, async json() { return { require_read_auth: false, authenticated: true }; } };
+  if (url === "/api/projects" && opts && opts.method === "POST") {
+    const parsed = JSON.parse(opts.body);
+    createdBodies.push(parsed);
+    const pCreated = makeProj({
+      project_id: "p-art",
+      title: parsed.title,
+      goal: parsed.goal,
+      goal_spec: parsed.goal_spec || "",
+      artifacts: baseArtsFull
+    });
+    return { ok: true, status: 201, async json() { return { project: pCreated }; } };
+  }
+  if (url === "/api/projects/p-art") {
+    getCount += 1;
+    if (getMode === "503") {
+      return { ok: false, status: 503, async json() { return { error: "temporary outage" }; } };
+    }
+    if (getMode === "stale_then_v3") {
+      // First GET returns stale seq=11 (old goal_spec + V1_SPEC_CONTENT) even though SSE already reached seq=14!
+      getMode = "v3";
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            project: makeProj({
+              event_seq: 11,
+              state_version: 3,
+              goal_spec: "STALE_GOAL_SPEC_MUST_NOT_WIN",
+              artifacts: baseArtsFull
+            })
+          };
+        }
+      };
+    }
+    if (getMode === "v3") {
+      const v3Arts = baseArtsFull.map(a => a.key === "spec"
+        ? Object.assign({}, a, { content_sha256: "dddd4444dddd4444", content: "V3_SPEC_FRESH_CONTENT", updated_at: 1200 })
+        : a
+      );
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            project: makeProj({
+              event_seq: 14,
+              state_version: 5,
+              goal_spec: "## Result\nFORMAL_GOAL_SPEC_V3_LATEST",
+              artifacts: v3Arts
+            })
+          };
+        }
+      };
+    }
+    return { ok: true, status: 200, async json() { return { project: makeProj({ artifacts: baseArtsFull }) }; } };
+  }
+  throw new Error("unexpected fetch: " + url);
+}
+
+vm.runInNewContext(uiCode, {
+  window: win, document: doc, navigator: {}, EventSource: FakeES, fetch: fetchMock,
+  setInterval: () => 1, setTimeout: () => 1,
+  Date, Number, String, Boolean, Object, Array, Set, Map, Math, JSON, encodeURIComponent
+});
+
+(async () => {
+  await new Promise(r => setTimeout(r, 15));
+  activeES.emit("snapshot", { event_seq: 10, rooms: [], projects: [] });
+
+  // 1. Create project via form with `goal_spec`:
+  doc.getElementById("openCreateProjectBtn").click();
+  const tInp = doc.getElementById("createProjTitleInput");
+  tInp.value = "Artifacts & Goal Spec"; tInp.trigger("input");
+  const gInp = doc.getElementById("createProjGoalInput");
+  gInp.value = "GOAL_HEADLINE_V1"; gInp.trigger("input");
+  const gsInp = doc.getElementById("createProjGoalSpecInput");
+  gsInp.value = "## Result\nFORMAL_GOAL_SPEC_V1"; gsInp.trigger("input");
+  doc.getElementById("overviewCreatePanel").submit();
+  await new Promise(r => setTimeout(r, 15));
+
+  assert.strictEqual(createdBodies.length, 1);
+  assert.strictEqual(createdBodies[0].goal_spec, "## Result\nFORMAL_GOAL_SPEC_V1");
+  assert.strictEqual(win.location.pathname, "/p/p-art");
+
+  // 2. Formal goal_spec & artifact status summary rendered on `/p/p-art`:
+  assert(doc.getElementById("projectGoalBox").textContent.includes("GOAL_HEADLINE_V1"));
+  assert(doc.getElementById("projectGoalSpecBody").textContent.includes("FORMAL_GOAL_SPEC_V1"));
+  assert.strictEqual(doc.getElementById("projectGoalSpecDetails").open, true);
+  assert(doc.getElementById("projectArtifactsSummaryPill").textContent.includes("Готово: 2 из 4 (проверено: 1) · осталось: 2"));
+
+  // Collapse goal_spec and open both `plan` and `spec` artifact details -> open states persist across SSE:
+  const gsDet = doc.getElementById("projectGoalSpecDetails");
+  gsDet.open = false; gsDet.trigger("toggle");
+  const planDet = doc.getElementById("artifactDetails_plan");
+  planDet.open = true; planDet.trigger("toggle");
+  const specDet = doc.getElementById("artifactDetails_spec");
+  specDet.open = true; specDet.trigger("toggle");
+
+  // SSE verifies `spec` (`ready` -> `verified`, updated_at bumped, same `content_sha256`):
+  // `V1_SPEC_CONTENT` stays preserved without losing open state!
+  const verifiedSseArts = stripContent(baseArtsFull).map(a =>
+    a.key === "spec" ? Object.assign({}, a, { status: "verified", updated_at: 1050 }) : a
+  );
+  getMode = "503";
+  activeES.emit("room_update", {
+    event_type: "turn_added",
+    project: makeProj({ event_seq: 11, state_version: 3, artifacts: verifiedSseArts })
+  });
+  await new Promise(r => setTimeout(r, 15));
+  assert.strictEqual(doc.getElementById("projectGoalSpecDetails").open, false, "collapsed goal_spec preserved across SSE");
+  assert.strictEqual(doc.getElementById("artifactDetails_spec").open, true, "expanded artifact preserved across SSE");
+  assert(doc.getElementById("artifactContentBody_spec").textContent.includes("V1_SPEC_CONTENT"), "matching content_sha256 keeps cached content even when GET 503");
+
+  // 3. Author edits `spec` content on SSE (`content_sha256` changes to V2) while GET still fails with 503 ->
+  //    MUST NEVER show stale `V1_SPEC_CONTENT`, while unchanged `plan` STILL shows `V1_PLAN_CONTENT`!
+  const editedSseArts = verifiedSseArts.map(a =>
+    a.key === "spec" ? Object.assign({}, a, { status: "ready", content_sha256: "cccc3333cccc3333", updated_at: 1100 }) : a
+  );
+  activeES.emit("room_update", {
+    event_type: "project_progress_updated",
+    project: makeProj({ event_seq: 12, state_version: 4, artifacts: editedSseArts })
+  });
+  await new Promise(r => setTimeout(r, 15));
+  assert(!doc.getElementById("artifactContentBody_spec").textContent.includes("V1_SPEC_CONTENT"), "NEVER show stale V1 content after content_sha256 changed");
+  assert(doc.getElementById("artifactContentBody_spec").textContent.includes("HTTP 503"), "shows load error + retry button for updated artifact");
+  assert(doc.getElementById("artifactContentBody_plan").textContent.includes("V1_PLAN_CONTENT"), "unchanged sibling artifact keeps its verified content");
+
+  // 4. Delayed stale GET (`seq=11` with `STALE_GOAL_SPEC_MUST_NOT_WIN` and `V1_SPEC_CONTENT`) resolves AFTER SSE advanced to `seq=14` ->
+  //    UI keeps `FORMAL_GOAL_SPEC_V3_LATEST`, never flashes `V1_SPEC_CONTENT`, and auto-triggers catch-up GET to load `V3_SPEC_FRESH_CONTENT`!
+  getMode = "stale_then_v3";
+  const v3SseArts = editedSseArts.map(a =>
+    a.key === "spec" ? Object.assign({}, a, { content_sha256: "dddd4444dddd4444", updated_at: 1200 }) : a
+  );
+  const getsBefore = getCount;
+  activeES.emit("room_update", {
+    event_type: "project_progress_updated",
+    project: makeProj({
+      event_seq: 14,
+      state_version: 5,
+      goal_spec: "## Result\nFORMAL_GOAL_SPEC_V3_LATEST",
+      artifacts: v3SseArts
+    })
+  });
+  await new Promise(r => setTimeout(r, 25));
+  assert(getCount >= getsBefore + 2, "stale GET automatically triggered catch-up GET");
+  assert(doc.getElementById("projectGoalSpecBody").textContent.includes("FORMAL_GOAL_SPEC_V3_LATEST"));
+  assert(!doc.getElementById("projectGoalSpecBody").textContent.includes("STALE_GOAL_SPEC_MUST_NOT_WIN"));
+  assert(doc.getElementById("artifactContentBody_spec").textContent.includes("V3_SPEC_FRESH_CONTENT"));
+
+  // 5. Clearing `spec` content (`has_content: false`) immediately removes `#artifactDetails_spec`:
+  const clearedSseArts = v3SseArts.map(a =>
+    a.key === "spec" ? Object.assign({}, a, { has_content: false, content_sha256: "", updated_at: 1300 }) : a
+  );
+  activeES.emit("room_update", {
+    event_type: "project_progress_updated",
+    project: makeProj({ event_seq: 15, state_version: 6, goal_spec: "## Result\nFORMAL_GOAL_SPEC_V3_LATEST", artifacts: clearedSseArts })
+  });
+  await new Promise(r => setTimeout(r, 15));
+  assert.strictEqual(doc.getElementById("artifactDetails_spec"), null, "cleared artifact content removes <details>");
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+        )
+
+    def test_ui_checkpoint_pause_and_resume_controls_and_zero_review_onboarding_flow(
+        self,
+    ) -> None:
+        self._run_dashboard_node_harness(
+            r"""
+const { doc, byId } = makeDom();
+let activeES = null;
+function FakeES() { this.listeners = {}; activeES = this; }
+FakeES.prototype.addEventListener = function(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); };
+FakeES.prototype.close = function() {};
+FakeES.prototype.emit = function(ev, obj) { (this.listeners[ev] || []).forEach(fn => fn({ data: JSON.stringify(obj) })); };
+
+const winListeners = {};
+const win = {
+  location: { pathname: "/p/p-pui", origin: "http://example.test:8765" },
+  history: {
+    replaceState(_s, _t, u) { if (u) win.location.pathname = u; },
+    pushState(_s, _t, u) { if (u) win.location.pathname = u; }
+  },
+  addEventListener(ev, fn) { (winListeners[ev] = winListeners[ev] || []).push(fn); }
+};
+
+let copiedText = "";
+const nav = { clipboard: { async writeText(t) { copiedText = t; } } };
+
+let curProj = {
+  project_id: "p-pui",
+  title: "Pause UI Project",
+  goal: "Test pause and zero-review onboarding",
+  goal_spec: "Spec",
+  current_stage: "Setup",
+  developer_client: "Antigravity",
+  reviewer_client: "",
+  status: "active",
+  phase: "developing",
+  operator_paused: false,
+  pause_reason: "",
+  paused_at: null,
+  done_items: [],
+  remaining_items: ["Stage 1"],
+  deferred_items: [],
+  artifacts: [
+    { key: "a1", title: "A1", status: "verified", summary: "S1", location: "", has_content: false, content_sha256: "", updated_at: 100 },
+    { key: "a2", title: "A2", status: "ready", summary: "S2", location: "", has_content: false, content_sha256: "", updated_at: 100 }
+  ],
+  review_count: 0,
+  active_room_id: null,
+  active_room: null,
+  reviews: [],
+  operator_messages: [],
+  state_version: 1,
+  event_seq: 5,
+  updated_at: 100
+};
+
+let pauseCalls = [];
+let pauseAuth401 = false;
+
+async function fetchMock(url, opts) {
+  if (url === "/api/auth") return { ok: true, status: 200, async json() { return { require_read_auth: false, authenticated: true }; } };
+  if (url === "/api/projects/p-pui") return { ok: true, status: 200, async json() { return { project: curProj }; } };
+  if (url === "/api/projects/p-pui/pause" && opts && opts.method === "POST") {
+    if (pauseAuth401) return { ok: false, status: 401, async json() { return { error: "unauthorized" }; } };
+    const body = JSON.parse(opts.body);
+    pauseCalls.push({ action: "pause", body });
+    curProj = Object.assign({}, curProj, {
+      operator_paused: true,
+      pause_reason: body.reason || "",
+      paused_at: 200,
+      phase: curProj.active_room ? "in_review" : "paused",
+      event_seq: curProj.event_seq + 1
+    });
+    return { ok: true, status: 200, async json() { return { project: curProj, changed: true }; } };
+  }
+  if (url === "/api/projects/p-pui/resume" && opts && opts.method === "POST") {
+    pauseCalls.push({ action: "resume", body: JSON.parse(opts.body) });
+    curProj = Object.assign({}, curProj, {
+      operator_paused: false,
+      pause_reason: "",
+      paused_at: null,
+      phase: curProj.active_room ? "in_review" : "developing",
+      event_seq: curProj.event_seq + 1
+    });
+    return { ok: true, status: 200, async json() { return { project: curProj, changed: true }; } };
+  }
+  throw new Error("unexpected fetch: " + url);
+}
+
+vm.runInNewContext(uiCode, {
+  window: win, document: doc, navigator: nav, EventSource: FakeES, fetch: fetchMock,
+  setInterval: () => 1, setTimeout: () => 1,
+  Date, Number, String, Boolean, Object, Array, Set, Map, Math, JSON, encodeURIComponent
+});
+
+(async () => {
+  await new Promise(r => setTimeout(r, 15));
+  activeES.emit("snapshot", { event_seq: 5, rooms: [], projects: [curProj] });
+  await new Promise(r => setTimeout(r, 10));
+
+  // 1. Zero-review project (`review_count == 0`): shows `Подготовка Сессии № 1` and `/SKILL.md` invite prompt!
+  assert(byId.appRoot.textContent.includes("Подготовка Сессии № 1"), "zero-review banner invites immediate Session #1");
+  assert(byId.appRoot.textContent.includes("Сессия № 1 ещё не открыта"));
+  doc.getElementById("copyReviewerInviteBtn").click();
+  await new Promise(r => setTimeout(r, 5));
+  assert(copiedText.includes("http://example.test:8765/SKILL.md"), "invite prompt includes live /SKILL.md URL");
+
+  // 2. Open Review #1 (`phase: "in_review"`), then click Pause with reason -> banner shows `пауза у контрольной точки`:
+  const r1 = {
+    room_id: "r-pui-1", project_id: "p-pui", review_number: 1, is_final_review: false,
+    title: "R1", subtask: "Check plan", developer_client: "Antigravity", reviewer_client: "Codex",
+    ball: "reviewer", work_state: "in_progress", turn_count: 1, event_seq: 6, updated_at: 150, ball_claimed_at: 150,
+    turns: []
+  };
+  curProj = Object.assign({}, curProj, { reviewer_client: "Codex", review_count: 1, phase: "in_review", active_room_id: "r-pui-1", active_room: r1, reviews: [r1], event_seq: 6 });
+  activeES.emit("room_update", { event_type: "review_started", project: curProj, room: r1 });
+  await new Promise(r => setTimeout(r, 15));
+
+  const reasonInp = doc.getElementById("projectPauseReasonInput");
+  reasonInp.value = "Ждём согласования API";
+  reasonInp.trigger("input");
+  doc.getElementById("projectPauseToggleBtn").click();
+  await new Promise(r => setTimeout(r, 15));
+
+  assert.strictEqual(pauseCalls.length, 1);
+  assert.strictEqual(pauseCalls[0].body.reason, "Ждём согласования API");
+  assert(byId.appRoot.textContent.includes("пауза у контрольной точки"), "in_review pause shows checkpoint pending banner");
+  assert.strictEqual(doc.getElementById("projectPauseToggleBtn").textContent, "▶ Продолжить проект");
+
+  // 3. Review #1 finishes (`done` -> `phase: "paused"`):
+  const r1Closed = Object.assign({}, r1, { ball: "done", work_state: "done", turn_count: 2, event_seq: 8 });
+  curProj = Object.assign({}, curProj, { phase: "paused", active_room_id: null, active_room: null, latest_room: r1Closed, reviews: [r1Closed], event_seq: 8 });
+  activeES.emit("room_update", { event_type: "turn_added", project: curProj, room: r1Closed });
+  await new Promise(r => setTimeout(r, 15));
+  assert(byId.appRoot.textContent.includes("Проект на паузе у контрольной точки"));
+  assert(byId.appRoot.textContent.includes("Ждём согласования API"));
+
+  // 4. Switch to `/` Overview -> shows `На паузе: 1`, `артефакты: 2/2 готово (1 пров.)`, and `▶ Продолжить` card button!
+  findBtnByText(byId.appRoot, "← К проектам").click();
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(win.location.pathname, "/");
+  assert(byId.appRoot.textContent.includes("На паузе: 1"));
+  assert(byId.appRoot.textContent.includes("артефакты: 2/2 готово (1 пров.)"));
+
+  const cardResumeBtn = doc.getElementById("overviewPauseBtn_p-pui");
+  assert.strictEqual(cardResumeBtn.textContent, "▶ Продолжить");
+  cardResumeBtn.click();
+  await new Promise(r => setTimeout(r, 15));
+  assert.strictEqual(win.location.pathname, "/", "clicking overview pause/resume does not navigate away");
+  assert.strictEqual(pauseCalls.length, 2);
+  assert.strictEqual(pauseCalls[1].action, "resume");
+  assert(!byId.appRoot.textContent.includes("На паузе: 1"));
+
+  // 5. 401 on pause prompts `#authLoginCard`:
+  pauseAuth401 = true;
+  doc.getElementById("overviewPauseBtn_p-pui").click();
+  await new Promise(r => setTimeout(r, 15));
+  assert(doc.getElementById("authLoginCard"), "401 on pause opens login screen");
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
