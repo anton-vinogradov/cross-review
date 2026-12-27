@@ -1750,11 +1750,13 @@ class SkillAndConfigTest(unittest.TestCase):
         self.assertIn("non-empty `summary`", en_text)
         self.assertIn("completed, tested change", en_text)
         self.assertIn("option a vs option b", en_text.lower())
+        self.assertIn("--not-final-review", en_text)
 
         self.assertIn('"status": "skipped"', ru_text)
         self.assertIn("непустой `summary`", ru_text)
         self.assertIn("готовое и проверенное изменение", ru_text)
         self.assertIn("вариант а или вариант б", ru_text.lower())
+        self.assertIn("--not-final-review", ru_text)
 
         # Mechanically execute the Project Mode `start` -> intermediate `done` (no verified_artifact_keys) -> `progress`
         # JSON examples directly from BOTH SKILL.md and SKILL.ru.md against a live server!
@@ -1844,6 +1846,100 @@ class SkillAndConfigTest(unittest.TestCase):
                     self.assertEqual(arts_by_key["goal-and-plan"]["status"], "ready", doc_name)
                     self.assertTrue(arts_by_key["goal-and-plan"]["has_content"], doc_name)
                     self.assertEqual(arts_by_key["sqlite-store"]["status"], "ready", doc_name)
+
+                    # Also verify the documented `final_review: true -> return -> progress(final_review: false) -> intermediate done -> developing` transition:
+                    env_patch = patch.dict(
+                        os.environ,
+                        {
+                            "XREVIEW_SERVER": "http://127.0.0.1:8765",
+                            "XREVIEW_CONFIG_DIR": str(ex_tmp / "cfg"),
+                            "XREVIEW_STATE_DIR": str(ex_tmp / "state"),
+                        },
+                        clear=False,
+                    )
+                    r2_pf = ex_tmp / "start-final.json"
+                    r2_pf.write_text(
+                        json.dumps(
+                            {
+                                "project": f"http://127.0.0.1:8765/p/{pid}",
+                                "expected_state_version": 3,
+                                "done_items": ["Stage 1", "Stage 2"],
+                                "remaining_items": [],
+                                "final_review": True,
+                                "fresh_request": True,
+                                "summary": "Ready for final check.",
+                                "next": "Approve project.",
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    r2_out = io.StringIO()
+                    with env_patch, patch("xreview.cli.ReviewClient", side_effect=lambda *a, **kw: ex_h.client()), patch("sys.stdout", r2_out):
+                        self.assertEqual(cli.main(["start", "--payload-file", str(r2_pf)]), 0)
+                    r2_id = json.loads(r2_out.getvalue())["active_room"]["room_id"]
+                    c.send_project_operator_message(pid, text="Добавьте реальную правку PR и автотест", request_id=f"op-{idx}")
+                    c.send_turn(
+                        room_id=r2_id,
+                        actor="reviewer",
+                        client_name="Codex",
+                        action="return",
+                        expected_turn_seq=1,
+                        seen_operator_msg_id=1,
+                        summary_primary="User expanded goal to PR implementation.",
+                        summary_next="Rebuild roadmap with final_review=false.",
+                        request_id=f"ret-{idx}",
+                    )
+                    replan_pf = ex_tmp / "replan.json"
+                    replan_pf.write_text(
+                        json.dumps(
+                            {
+                                "room": f"http://127.0.0.1:8765/r/{r2_id}",
+                                "role": "author",
+                                "expected_seq": 2,
+                                "expected_state_version": 4,
+                                "subtask": "Rebuilding plan for PR implementation",
+                                "goal": "Implement and verify PR simplification.",
+                                "remaining_items": ["Implement PR fix and tests"],
+                                "final_review": False,
+                                "artifacts": [
+                                    *prog_art_ex["artifacts"],
+                                    {
+                                        "key": "pr-fix",
+                                        "title": "PR Implementation",
+                                        "status": "planned",
+                                        "summary": "Code change and unit tests.",
+                                    },
+                                ],
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    with env_patch, patch("xreview.cli.ReviewClient", side_effect=lambda *a, **kw: ex_h.client()), patch("sys.stdout", io.StringIO()):
+                        self.assertEqual(cli.main(["progress", "--payload-file", str(replan_pf)]), 0)
+                    c.send_turn(
+                        room_id=r2_id,
+                        actor="developer",
+                        client_name="Antigravity",
+                        action="review",
+                        expected_turn_seq=2,
+                        seen_operator_msg_id=1,
+                        summary_primary="Updated goal, roadmap, and artifacts with final_review=false.",
+                        summary_next="Confirm revised plan.",
+                        request_id=f"rev-{idx}",
+                    )
+                    done_inter = c.send_turn(
+                        room_id=r2_id,
+                        actor="reviewer",
+                        client_name="Codex",
+                        action="done",
+                        expected_turn_seq=3,
+                        seen_operator_msg_id=1,
+                        summary_primary="Aligned revised plan.",
+                        summary_next="Implement PR fix.",
+                        request_id=f"done2-{idx}",
+                    )
+                    self.assertEqual(done_inter["project"]["phase"], "developing")
+                    self.assertEqual(done_inter["project"]["remaining_items"], ["Implement PR fix and tests"])
                 finally:
                     ex_h.close()
 
@@ -1905,8 +2001,8 @@ class SkillAndConfigTest(unittest.TestCase):
         # Verify every CLI subcommand documented in SKILL*.md exists and accepts its documented flags:
         expected_flags_by_subcmd = {
             "start": ("--payload-file", "--goal-spec", "--artifacts-file", "--empty-artifacts", "--fresh-request"),
-            "progress": ("--payload-file", "--goal-spec", "--artifacts-file", "--empty-artifacts", "--expected-state-version"),
-            "send": ("--payload-file", "--verify-artifact", "--fresh-request", "--expected-state-version"),
+            "progress": ("--payload-file", "--goal-spec", "--artifacts-file", "--empty-artifacts", "--expected-state-version", "--not-final-review"),
+            "send": ("--payload-file", "--verify-artifact", "--fresh-request", "--expected-state-version", "--not-final-review"),
             "status": ("--server", "--payload-file"),
             "pause": ("--reason", "--payload-file"),
             "resume": ("--payload-file",),
