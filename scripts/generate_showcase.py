@@ -290,7 +290,7 @@ def build_mockup_1_projects_overview() -> str:
         f'  <line x1="560" y1="208" x2="560" y2="268" stroke="{COLORS["border_soft"]}" stroke-width="1"/>'
     )
     lines.append(
-        f'  <text x="64" y="220" class="sans" font-size="11" font-weight="600" fill="{COLORS["muted"]}">Текущий этап и что сделано (Antigravity)</text>'
+        f'  <text x="64" y="220" class="sans" font-size="11" font-weight="600" fill="{COLORS["muted"]}">Сделано по проекту (2 из 3)</text>'
     )
     lines.append(
         f'  <text x="64" y="241" class="sans" font-size="12.5" fill="{COLORS["text"]}">Готова схема ключей и обработчик идемпотентных списаний.</text>'
@@ -299,7 +299,7 @@ def build_mockup_1_projects_overview() -> str:
         f'  <text x="64" y="261" class="sans" font-size="12" fill="{COLORS["sub"]}">Выполнено этапов: 2 из 3 (67%) · открыто Ревью № 2</text>'
     )
     lines.append(
-        f'  <text x="578" y="220" class="sans" font-size="11" font-weight="600" fill="{COLORS["muted"]}">Что осталось до цели</text>'
+        f'  <text x="578" y="220" class="sans" font-size="11" font-weight="600" fill="{COLORS["muted"]}">Осталось сделать (1)</text>'
     )
     lines.append(
         f'  <text x="578" y="241" class="sans" font-size="12.5" fill="{COLORS["text"]}">Проверить блокировки SQLite и дописать стресс-тест гонок.</text>'
@@ -423,22 +423,22 @@ def build_mockup_1_projects_overview() -> str:
         f'  <line x1="560" y1="488" x2="560" y2="548" stroke="{COLORS["border_soft"]}" stroke-width="1"/>'
     )
     lines.append(
-        f'  <text x="64" y="500" class="sans" font-size="11" font-weight="600" fill="{COLORS["muted"]}">Контрольная точка паузы</text>'
+        f'  <text x="64" y="500" class="sans" font-size="11" font-weight="600" fill="{COLORS["muted"]}">Сделано по проекту (1 из 2)</text>'
     )
     lines.append(
-        f'  <text x="64" y="521" class="sans" font-size="12.5" fill="{COLORS["text"]}">Причина: «Ждём окно миграции БД».</text>'
+        f'  <text x="64" y="521" class="sans" font-size="12.5" fill="{COLORS["text"]}">✓ Сессия № 1: согласована схема FTS5 и 2 артефакта.</text>'
     )
     lines.append(
         f'  <text x="64" y="541" class="sans" font-size="12" fill="{COLORS["sub"]}">Сессия № 1 закрыта, обе модели ждут возобновления на SSE.</text>'
     )
     lines.append(
-        f'  <text x="578" y="500" class="sans" font-size="11" font-weight="600" fill="{COLORS["muted"]}">Что осталось после снятия паузы</text>'
+        f'  <text x="578" y="500" class="sans" font-size="11" font-weight="600" fill="{COLORS["muted"]}">Осталось сделать (1)</text>'
     )
     lines.append(
-        f'  <text x="578" y="521" class="sans" font-size="12.5" fill="{COLORS["text"]}">Выкатить фоновый пересчёт поискового индекса.</text>'
+        f'  <text x="578" y="521" class="sans" font-size="12.5" fill="{COLORS["text"]}">→ Этап 2: выкатить фоновый пересчёт поискового индекса.</text>'
     )
     lines.append(
-        f'  <text x="578" y="541" class="sans" font-size="12" fill="{COLORS["sub"]}">Пройти финальное Ревью № 2 и подтвердить 2 артефакта.</text>'
+        f'  <text x="578" y="541" class="sans" font-size="12" fill="{COLORS["sub"]}">Пройти финальное Ревью № 2 после снятия паузы.</text>'
     )
 
     lines.append(
@@ -635,7 +635,7 @@ def build_mockup_2_project_passport() -> str:
         524,
         192,
         25,
-        "Развернуть все артефакты",
+        "Свернуть все артефакты",
         bg="#162032",
         border=COLORS["border"],
         fg=COLORS["sub"],
@@ -721,10 +721,10 @@ def build_mockup_3_unified_review_feed() -> str:
         f'  <text x="66" y="114" class="sans" font-size="12" fill="#8ce99a">Все 3 целевых артефакта переведены в «Проверено ревьюером ✓» · открытых пунктов плана: 0 · сессий ревью: 3</text>'
     )
 
-    _pill(lines, 28, 142, 238, 28, "Всё общение (3 ревью · 8 зап.)", bg="#1c2940", border=COLORS["blue"], fg=COLORS["text_bright"], font_size=12)
-    _pill(lines, 274, 142, 166, 28, "Ревью № 3 (финал) ✓", bg=COLORS["subcard"], border=COLORS["border"], fg=COLORS["sub"], font_size=12)
-    _pill(lines, 448, 142, 118, 28, "Ревью № 2 ✓", bg=COLORS["subcard"], border=COLORS["border"], fg=COLORS["sub"], font_size=12)
-    _pill(lines, 574, 142, 118, 28, "Ревью № 1 ✓", bg=COLORS["subcard"], border=COLORS["border"], fg=COLORS["sub"], font_size=12)
+    _pill(lines, 28, 142, 162, 28, "Всё общение (9)", bg="#1c2940", border=COLORS["blue"], fg=COLORS["text_bright"], font_size=12)
+    _pill(lines, 198, 142, 166, 28, "Ревью № 3 (финал) ✓", bg=COLORS["subcard"], border=COLORS["border"], fg=COLORS["sub"], font_size=12)
+    _pill(lines, 372, 142, 118, 28, "Ревью № 2 ✓", bg=COLORS["subcard"], border=COLORS["border"], fg=COLORS["sub"], font_size=12)
+    _pill(lines, 498, 142, 118, 28, "Ревью № 1 ✓", bg=COLORS["subcard"], border=COLORS["border"], fg=COLORS["sub"], font_size=12)
     lines.append(
         f'  <text x="1092" y="160" text-anchor="end" class="sans" font-size="12" fill="{COLORS["muted"]}">Свежие записи сверху</text>'
     )

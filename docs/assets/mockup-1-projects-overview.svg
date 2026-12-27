@@ -48,10 +48,10 @@
   <text x="705" y="154" class="sans" font-size="12" font-weight="600" fill="#d2a8ff">Ревью № 2 · В работе у ревьюера: Codex (03:18)</text>
   <rect x="48" y="200" width="1024" height="76" rx="10" fill="#0d131f" stroke="#1e293b" stroke-width="1"/>
   <line x1="560" y1="208" x2="560" y2="268" stroke="#1e293b" stroke-width="1"/>
-  <text x="64" y="220" class="sans" font-size="11" font-weight="600" fill="#8b9bb0">Текущий этап и что сделано (Antigravity)</text>
+  <text x="64" y="220" class="sans" font-size="11" font-weight="600" fill="#8b9bb0">Сделано по проекту (2 из 3)</text>
   <text x="64" y="241" class="sans" font-size="12.5" fill="#e6edf3">Готова схема ключей и обработчик идемпотентных списаний.</text>
   <text x="64" y="261" class="sans" font-size="12" fill="#c9d4e4">Выполнено этапов: 2 из 3 (67%) · открыто Ревью № 2</text>
-  <text x="578" y="220" class="sans" font-size="11" font-weight="600" fill="#8b9bb0">Что осталось до цели</text>
+  <text x="578" y="220" class="sans" font-size="11" font-weight="600" fill="#8b9bb0">Осталось сделать (1)</text>
   <text x="578" y="241" class="sans" font-size="12.5" fill="#e6edf3">Проверить блокировки SQLite и дописать стресс-тест гонок.</text>
   <text x="578" y="261" class="sans" font-size="12" fill="#c9d4e4">После одобрения автор сам поведёт этап 3 без ручных отчётов.</text>
   <rect x="48" y="286" width="1024" height="54" rx="10" fill="#090e17" stroke="#1b273a" stroke-width="1"/>
@@ -79,12 +79,12 @@
   <text x="665" y="434" class="sans" font-size="12" font-weight="600" fill="#f6dc9f">На паузе у контрольной точки · после ревью № 1 (14:05)</text>
   <rect x="48" y="480" width="1024" height="76" rx="10" fill="#0d131f" stroke="#1e293b" stroke-width="1"/>
   <line x1="560" y1="488" x2="560" y2="548" stroke="#1e293b" stroke-width="1"/>
-  <text x="64" y="500" class="sans" font-size="11" font-weight="600" fill="#8b9bb0">Контрольная точка паузы</text>
-  <text x="64" y="521" class="sans" font-size="12.5" fill="#e6edf3">Причина: «Ждём окно миграции БД».</text>
+  <text x="64" y="500" class="sans" font-size="11" font-weight="600" fill="#8b9bb0">Сделано по проекту (1 из 2)</text>
+  <text x="64" y="521" class="sans" font-size="12.5" fill="#e6edf3">✓ Сессия № 1: согласована схема FTS5 и 2 артефакта.</text>
   <text x="64" y="541" class="sans" font-size="12" fill="#c9d4e4">Сессия № 1 закрыта, обе модели ждут возобновления на SSE.</text>
-  <text x="578" y="500" class="sans" font-size="11" font-weight="600" fill="#8b9bb0">Что осталось после снятия паузы</text>
-  <text x="578" y="521" class="sans" font-size="12.5" fill="#e6edf3">Выкатить фоновый пересчёт поискового индекса.</text>
-  <text x="578" y="541" class="sans" font-size="12" fill="#c9d4e4">Пройти финальное Ревью № 2 и подтвердить 2 артефакта.</text>
+  <text x="578" y="500" class="sans" font-size="11" font-weight="600" fill="#8b9bb0">Осталось сделать (1)</text>
+  <text x="578" y="521" class="sans" font-size="12.5" fill="#e6edf3">→ Этап 2: выкатить фоновый пересчёт поискового индекса.</text>
+  <text x="578" y="541" class="sans" font-size="12" fill="#c9d4e4">Пройти финальное Ревью № 2 после снятия паузы.</text>
   <text x="48" y="606" class="sans" font-size="12" fill="#8b9bb0">Обновлено в 18:50 · связанных сессий: 1 · артефакты: 1/2 готово (1 пров.)</text>
   <rect x="818" y="590" width="126" height="24" rx="12" fill="#221c12" stroke="#8b6a1e" stroke-width="1"/>
   <text x="881" y="606" text-anchor="middle" class="sans" font-size="11.5" font-weight="600" fill="#f6dc9f">▶ Продолжить</text>

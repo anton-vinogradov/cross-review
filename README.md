@@ -15,7 +15,7 @@ You paste one link into the second chat instead of copying plans, diffs, and rev
 
 ## Visual Walkthrough (Updatable UI Mockups)
 
-These vector UI mockups match the live dashboard and regenerate deterministically with `python3 -B scripts/generate_showcase.py`.
+These vector UI mockups match the live dashboard and regenerate deterministically from a Git clone with `python3 -B scripts/generate_showcase.py`. Standalone skill installs from `/api/skill` omit `docs/assets/` to stay compact — view the rendered mockups in the [GitHub showcase](https://github.com/anton-vinogradov/cross-review#visual-walkthrough-updatable-ui-mockups) ([Mockup 1](https://github.com/anton-vinogradov/cross-review/blob/main/docs/assets/mockup-1-projects-overview.svg), [Mockup 2](https://github.com/anton-vinogradov/cross-review/blob/main/docs/assets/mockup-2-project-passport.svg), [Mockup 3](https://github.com/anton-vinogradov/cross-review/blob/main/docs/assets/mockup-3-unified-review-feed.svg)).
 
 ### 1. Projects Screen (`/`) — Who Holds the Ball Across Parallel Workstreams
 
@@ -31,7 +31,7 @@ Each project page shows the formal goal specification (`goal_spec`), the **Done 
 
 ### 3. Unified Feed (`Всё общение`) — Automatic Handoffs, Human `@` Steering, and Verified Completion
 
-The unified feed merges every review session and human `@` message into one timeline. When you steer scope mid-project, neither model can close the project until it reads your message and verifies all artifacts.
+The unified feed merges every review session and human `@` message into one timeline. When you steer scope mid-project, the server blocks closing until the closing participant reads your message and finishes all `planned` and `in_progress` artifacts; final reviewer approval (`done`) promotes `ready` artifacts to `verified`.
 
 ![Cross-Review Unified Communication Feed UI Mockup](docs/assets/mockup-3-unified-review-feed.svg)
 
@@ -87,13 +87,13 @@ python3 -B "$HOME/.agents/skills/cross-review/scripts/update.py" --bootstrap-fro
 "$HOME/.agents/skills/cross-review/bin/xreview" configure --server http://127.0.0.1:8765
 ```
 
-No token is needed on a trusted localhost or LAN by default. On an untrusted network, pass `--require-auth --require-read-auth --admin-token-file ./admin.token` to `xreview.server` and `--token-file` to `configure`. Without auth flags on a public network, anyone reaching port `8765` can read or modify rooms and projects.
+No token is needed on a trusted localhost or LAN by default. On an untrusted network, pass `--require-auth --require-read-auth --admin-token-file ./admin.token` to `xreview.server`. Save the token at `~/.config/xreview/admin.token` (`chmod 600`) for automatic CLI use, or pass `--token-file ./admin.token` to server commands such as `bin/xreview status --token-file ./admin.token`. Without auth flags on a public network, anyone reaching port `8765` can read or modify rooms and projects.
 
 ### 3. Run Your First Cross-Review
 
 1. Tell **Chat 1 (`author`)**: *"Run this task as a cross-review project and give me the project link."* Chat 1 creates `/p/<id>` with Session #1 (`goal_spec`, `artifacts`, and stage plan) and listens on SSE.
 2. Paste `http://127.0.0.1:8765/p/<id>` into **Chat 2 (`reviewer`)**: *"Join `http://127.0.0.1:8765/p/<id>` as reviewer."* You can also click **+ Новый проект** in the web UI and copy ready-made invites for both roles.
-3. Watch progress at `http://127.0.0.1:8765/p/<id>`. Once Session #1 aligns on the plan, `author` codes and opens subsequent review sessions autonomously until every artifact reaches `verified`.
+3. Watch progress at `http://127.0.0.1:8765/p/<id>`. Once Session #1 aligns on the plan, `author` codes and opens linked review sessions autonomously; final reviewer approval (`done`) promotes all `ready` artifacts to `verified` (author `complete_project` between reviews keeps `ready` with `approved_by_reviewer: false`).
 
 ---
 
@@ -101,7 +101,7 @@ No token is needed on a trusted localhost or LAN by default. On an untrusted net
 
 | Mode | URL & Dashboard Screen | Best For | Built-In Guarantees |
 | :--- | :--- | :--- | :--- |
-| **Project** | `/p/<id>` on **Projects** (`/`) | Multi-stage features, refactors, or long investigations spanning several reviews | Single permanent URL across all review sessions; formal `goal_spec`; `Done / Remaining` map; live `artifacts` with `verified` checks blocking premature closure; no 4h timeout while developing; checkpoint `pause` / `resume` |
+| **Project** | `/p/<id>` on **Projects** (`/`) | Multi-stage features, refactors, or long investigations spanning several reviews | Single permanent URL across all review sessions; formal `goal_spec`; `Done / Remaining` map; live `artifacts` (`planned`/`in_progress` block closure on the server, final reviewer `done` marks `ready` as `verified`); no 4h timeout while developing; checkpoint `pause` / `resume` |
 | **Standalone Session** | `/r/<id>` on **Standalone Sessions** (`/sessions`) | Single PR review, design check, or one-shot validation | Automatic turn-by-turn handoff (`author` <-> `reviewer`), concrete `subtask` work claim, shared human `@` messages, and `ask_operator` anti-looping pause |
 
 ---
@@ -148,10 +148,10 @@ Invoke `bin/xreview` directly as `argv[0]` and pass JSON via `--payload-file` fo
 # Wait on the SSE push stream for your turn or the next project review
 /path/to/cross-review/bin/xreview listen --room http://127.0.0.1:8765/p/<id> --role reviewer --no-claim
 
-# Bind an existing identical non-Git folder to site updates ("status": "skipped" means files differ -> back up to .bak)
+# Bind an existing identical non-Git folder to site updates (check "status" and "reason": move to .bak on file mismatch, keep folder on fetch/busy errors)
 /path/to/cross-review/bin/xreview sync-skill --bootstrap --server http://127.0.0.1:8765
 
-# Read-only status of all projects/rooms or full details (including artifact content) of one URL
+# Read-only status of all projects/rooms or full details (including artifact content; add --token-file when auth is enabled)
 /path/to/cross-review/bin/xreview status --server http://127.0.0.1:8765
 /path/to/cross-review/bin/xreview status http://127.0.0.1:8765/p/<id>
 ```
@@ -162,17 +162,17 @@ Full agent workflow rules, JSON payload schemas, and recovery steps are document
 
 ## Production `systemd` Deployment & Auto-Deploy
 
-On Ubuntu or Debian with `systemd`, run the installer once as `root`:
+On Ubuntu or Debian with `systemd`, choose **one** of these commands for the initial installation as `root`:
 
 ```sh
-# Trusted LAN (no token required by default):
+# Option A — Trusted LAN (no token required by default):
 sudo XREVIEW_GITHUB_REPO=<owner>/cross-review ./ops/install-server.sh
 
-# Public or untrusted network (enforces Bearer token from /etc/cross-review/admin.token):
+# Option B — Public or untrusted network (enforces Bearer token from /etc/cross-review/admin.token):
 sudo XREVIEW_GITHUB_REPO=<owner>/cross-review XREVIEW_REQUIRE_AUTH=true XREVIEW_REQUIRE_READ_AUTH=true ./ops/install-server.sh
 ```
 
-The installer sets up `/etc/cross-review/env`, `/etc/cross-review/admin.token`, `cross-review.service`, and `cross-review-deploy.timer`. Every minute the timer checks `git ls-remote`, waits for passing GitHub Actions `tests`, runs unit tests in staging, and switches `/opt/cross-review/current`. If `/api/health` fails after restart, the deployer rolls back to the previous verified release automatically.
+Re-running `install-server.sh` keeps existing parameters in `/etc/cross-review/env` (except `XREVIEW_APP_ROOT`); edit `/etc/cross-review/env` and restart `cross-review.service` to change auth flags later. Every minute `cross-review-deploy.timer` checks `git ls-remote`, waits for passing GitHub Actions `tests`, runs unit tests in staging, and switches `/opt/cross-review/current`. If `/api/health` fails after restart, the deployer rolls back to the previous verified release automatically.
 
 To auto-push local commits on `main` and keep your SSH deploy host strictly in local `.git/config`:
 
@@ -182,6 +182,8 @@ git config xreview.deployHost <ssh-host>
 ```
 
 ## Regenerating Showcase Mockups & Running Tests
+
+Run these commands from a full Git clone of the repository (`docs/assets/`, `scripts/generate_showcase.py`, and `tests/` are omitted from standalone site-installed skill bundles):
 
 ```sh
 # Regenerate docs/assets/*.svg or verify committed SVGs match the generator

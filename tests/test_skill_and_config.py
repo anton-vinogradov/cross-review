@@ -2178,7 +2178,30 @@ class SkillAndConfigTest(unittest.TestCase):
             harness = SwappableServerHarness(tmp / "standalone_and_pause.db", version="1" * 40)
             try:
                 c = harness.client()
-                # 1. Standalone `/r/<id>` rejects project map/artifact fields on `progress` and `send` with HTTP 400:
+                # 1. Standalone `/r/<id>` rejects project map/artifact fields on `progress` (author turn)
+                #    and `send` (reviewer turn with expected_state_version) specifically with the standalone-room 400 error:
+                st_author = c.create_room(
+                    title="Standalone framing check",
+                    developer_client="Antigravity",
+                    subtask="Initial framing",
+                    request_id="st-create-dev",
+                )
+                with self.assertRaises(RemoteAPIError) as e_prog:
+                    c.update_progress(
+                        room_id=st_author["room_id"],
+                        actor="developer",
+                        client_name="Antigravity",
+                        expected_turn_seq=0,
+                        expected_state_version=1,
+                        subtask="Framing",
+                        goal_spec="Not allowed on standalone room",
+                    )
+                self.assertEqual(e_prog.exception.status, 400)
+                self.assertIn(
+                    "project map and artifact fields can only be updated on a project review room",
+                    str(e_prog.exception),
+                )
+
                 standalone = c.create_room(
                     title="Standalone PR check",
                     developer_client="Antigravity",
@@ -2190,17 +2213,6 @@ class SkillAndConfigTest(unittest.TestCase):
                     request_id="st-create",
                 )
                 st_id = standalone["room_id"]
-                with self.assertRaises(RemoteAPIError) as e_prog:
-                    c.update_progress(
-                        room_id=st_id,
-                        actor="reviewer",
-                        client_name="Codex",
-                        expected_turn_seq=1,
-                        subtask="Reviewing",
-                        goal_spec="Not allowed on standalone room",
-                    )
-                self.assertEqual(e_prog.exception.status, 400)
-
                 with self.assertRaises(RemoteAPIError) as e_send:
                     c.send_turn(
                         room_id=st_id,
@@ -2209,12 +2221,17 @@ class SkillAndConfigTest(unittest.TestCase):
                         action="done",
                         expected_turn_seq=1,
                         seen_operator_msg_id=0,
+                        expected_state_version=1,
                         verified_artifact_keys=["anything"],
                         summary_primary="Done.",
                         summary_next="None.",
                         request_id="st-bad-verify",
                     )
                 self.assertEqual(e_send.exception.status, 400)
+                self.assertIn(
+                    "project map and artifact fields can only be updated on a project review room",
+                    str(e_send.exception),
+                )
 
                 # 2. Between project reviews (`phase == "developing"`), `start` with `"action": "ask_operator"`
                 #    opens a linked session directly in `operator_dev` pause and resumes via `send` (`action: "review"`):

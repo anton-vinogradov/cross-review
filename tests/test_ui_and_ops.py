@@ -1597,14 +1597,63 @@ vm.runInContext(uiCode, sandbox);
                 fresh = (out_dir / name).read_text(encoding="utf-8")
                 self.assertEqual(committed, fresh, name)
 
-        # 2. Showcase assets remain repo-only and never bloat `GET /api/skill?include_files=1`:
+        # 2. Showcase assets remain repo-only and never bloat `GET /api/skill?include_files=1`,
+        #    while unpacked `README*.md` inside a standalone site bundle provide working local links + GitHub mockup URLs:
+        link_re = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
         with tempfile.TemporaryDirectory() as b_tmp:
+            unpacked_dir = Path(b_tmp) / "unpacked-skill"
             harness = SwappableServerHarness(Path(b_tmp) / "bundle.db")
             try:
                 bundle = harness.client().get_skill_bundle(include_files=True)
-                for rel in bundle["contents"]:
+                for rel, content in bundle["contents"].items():
                     self.assertFalse(rel.startswith("docs/"), rel)
                     self.assertNotEqual(rel, "scripts/generate_showcase.py")
+                    dst = unpacked_dir / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    dst.write_text(content, encoding="utf-8")
+                for doc_name in ("README.md", "README.ru.md"):
+                    unpacked_doc = (unpacked_dir / doc_name).read_text(encoding="utf-8")
+                    for raw_target in link_re.findall(unpacked_doc):
+                        target = raw_target.split("#", 1)[0].strip()
+                        if not target or target.startswith(("http://", "https://", "mailto:")):
+                            continue
+                        if target.startswith("docs/assets/mockup-"):
+                            self.assertIn(
+                                f"https://github.com/anton-vinogradov/cross-review/blob/main/{target}",
+                                unpacked_doc,
+                                f"unpacked {doc_name} missing GitHub fallback URL for {target}",
+                            )
+                        else:
+                            self.assertTrue(
+                                (unpacked_dir / target).is_file(),
+                                f"unpacked {doc_name} references missing bundle file {target!r}",
+                            )
+                # Also verify documented `configure --server` (no --token-file) and `status --token-file` CLI invocations:
+                from unittest.mock import patch
+                import io
+                from xreview import cli
+
+                tok_path = Path(b_tmp) / "admin.token"
+                tok_path.write_text("secret-tok\n", encoding="utf-8")
+                cfg_env = patch.dict(
+                    os.environ,
+                    {
+                        "XREVIEW_CONFIG_DIR": str(Path(b_tmp) / "cfg"),
+                        "XREVIEW_STATE_DIR": str(Path(b_tmp) / "state"),
+                    },
+                    clear=False,
+                )
+                with cfg_env, patch("sys.stdout", io.StringIO()):
+                    self.assertEqual(cli.main(["configure", "--server", "http://127.0.0.1:8765"]), 0)
+                with (
+                    cfg_env,
+                    patch("xreview.cli.ReviewClient", side_effect=lambda *a, **kw: harness.client()),
+                    patch("sys.stdout", io.StringIO()),
+                ):
+                    self.assertEqual(
+                        cli.main(["status", "--server", "http://127.0.0.1:8765", "--token-file", str(tok_path)]),
+                        0,
+                    )
             finally:
                 harness.close()
 

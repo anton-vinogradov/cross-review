@@ -27,14 +27,14 @@
   <circle cx="50" cy="99" r="5" fill="#3fb950"/>
   <text x="66" y="95" class="sans" font-size="14.5" font-weight="700" fill="#b2f2bb">Проект завершён · одобрено ревьюером</text>
   <text x="66" y="114" class="sans" font-size="12" fill="#8ce99a">Все 3 целевых артефакта переведены в «Проверено ревьюером ✓» · открытых пунктов плана: 0 · сессий ревью: 3</text>
-  <rect x="28" y="142" width="238" height="28" rx="14" fill="#1c2940" stroke="#58a6ff" stroke-width="1"/>
-  <text x="147" y="160" text-anchor="middle" class="sans" font-size="12" font-weight="600" fill="#f0f6fc">Всё общение (3 ревью · 8 зап.)</text>
-  <rect x="274" y="142" width="166" height="28" rx="14" fill="#0d131f" stroke="#232f42" stroke-width="1"/>
-  <text x="357" y="160" text-anchor="middle" class="sans" font-size="12" font-weight="600" fill="#c9d4e4">Ревью № 3 (финал) ✓</text>
-  <rect x="448" y="142" width="118" height="28" rx="14" fill="#0d131f" stroke="#232f42" stroke-width="1"/>
-  <text x="507" y="160" text-anchor="middle" class="sans" font-size="12" font-weight="600" fill="#c9d4e4">Ревью № 2 ✓</text>
-  <rect x="574" y="142" width="118" height="28" rx="14" fill="#0d131f" stroke="#232f42" stroke-width="1"/>
-  <text x="633" y="160" text-anchor="middle" class="sans" font-size="12" font-weight="600" fill="#c9d4e4">Ревью № 1 ✓</text>
+  <rect x="28" y="142" width="162" height="28" rx="14" fill="#1c2940" stroke="#58a6ff" stroke-width="1"/>
+  <text x="109" y="160" text-anchor="middle" class="sans" font-size="12" font-weight="600" fill="#f0f6fc">Всё общение (9)</text>
+  <rect x="198" y="142" width="166" height="28" rx="14" fill="#0d131f" stroke="#232f42" stroke-width="1"/>
+  <text x="281" y="160" text-anchor="middle" class="sans" font-size="12" font-weight="600" fill="#c9d4e4">Ревью № 3 (финал) ✓</text>
+  <rect x="372" y="142" width="118" height="28" rx="14" fill="#0d131f" stroke="#232f42" stroke-width="1"/>
+  <text x="431" y="160" text-anchor="middle" class="sans" font-size="12" font-weight="600" fill="#c9d4e4">Ревью № 2 ✓</text>
+  <rect x="498" y="142" width="118" height="28" rx="14" fill="#0d131f" stroke="#232f42" stroke-width="1"/>
+  <text x="557" y="160" text-anchor="middle" class="sans" font-size="12" font-weight="600" fill="#c9d4e4">Ревью № 1 ✓</text>
   <text x="1092" y="160" text-anchor="end" class="sans" font-size="12" fill="#8b9bb0">Свежие записи сверху</text>
   <rect x="28" y="186" width="1064" height="148" rx="13" fill="#121824" stroke="#236836" stroke-width="1.2"/>
   <rect x="28" y="186" width="4" height="148" rx="2" fill="#3fb950"/>
