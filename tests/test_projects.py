@@ -10004,6 +10004,483 @@ vm.runInNewContext(uiCode, {
 """
         )
 
+    def test_ui_open_artifact_details_delayed_browser_toggle_never_loops_on_503_or_lagging_get_and_copy_checks_result(
+        self,
+    ) -> None:
+        self._run_dashboard_node_harness(
+            r"""
+const { doc, byId } = makeDom();
+// Emulate real Chromium `<details>` behavior: mutating `det.open` schedules an asynchronous `"toggle"` event task!
+const origCreateElement = doc.createElement.bind(doc);
+doc.createElement = function(tag) {
+  const el = origCreateElement(tag);
+  if (el.tagName === "DETAILS") {
+    let isOpen = false;
+    Object.defineProperty(el, "open", {
+      get() { return isOpen; },
+      set(v) {
+        const next = Boolean(v);
+        if (next !== isOpen) {
+          isOpen = next;
+          setTimeout(() => el.trigger("toggle"), 0);
+        }
+      }
+    });
+  }
+  return el;
+};
+
+let activeES = null;
+function FakeES() { this.listeners = {}; activeES = this; }
+FakeES.prototype.addEventListener = function(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); };
+FakeES.prototype.close = function() {};
+FakeES.prototype.emit = function(ev, obj) { (this.listeners[ev] || []).forEach(fn => fn({ data: JSON.stringify(obj) })); };
+
+const win = {
+  location: { pathname: "/p/p-loop", origin: "http://example.test:8765" },
+  history: {
+    replaceState(_s, _t, u) { if (u) win.location.pathname = u; },
+    pushState(_s, _t, u) { if (u) win.location.pathname = u; }
+  },
+  addEventListener() {}
+};
+
+function makeProj(seq, sha, content) {
+  const art = {
+    key: "spec", title: "Spec", status: "ready", summary: "Summary", location: "docs/spec.md",
+    has_content: true, content_sha256: sha, updated_at: 1000 + seq
+  };
+  if (content !== undefined) art.content = content;
+  return {
+    project_id: "p-loop", title: "Loop Guard", goal: "Goal", goal_spec: "## Spec\nV1",
+    current_stage: "Stage 3", developer_client: "Antigravity", reviewer_client: "Codex",
+    status: "active", phase: "developing", operator_paused: false, pause_reason: "", paused_at: null,
+    done_items: [], remaining_items: ["Stage 3"], deferred_items: [],
+    artifacts: [art], review_count: 1, active_room_id: null, active_room: null,
+    reviews: [], operator_messages: [], state_version: seq, event_seq: seq, updated_at: 1000 + seq
+  };
+}
+
+let mode = "v1";
+let getCount = 0;
+async function fetchMock(url) {
+  if (url === "/api/auth") return { ok: true, status: 200, async json() { return { require_read_auth: false, authenticated: true }; } };
+  if (url === "/api/projects/p-loop") {
+    getCount += 1;
+    if (mode === "503") {
+      return { ok: false, status: 503, async json() { return { error: "backend unavailable" }; } };
+    }
+    if (mode === "lagging_200") {
+      // Perpetually returns stale seq=10 even though SSE advanced to seq=12:
+      return { ok: true, status: 200, async json() { return { project: makeProj(10, "1111aaaa1111aaaa", "V1_TEXT") }; } };
+    }
+    if (mode === "v2") {
+      return { ok: true, status: 200, async json() { return { project: makeProj(12, "2222bbbb2222bbbb", "V2_FRESH_TEXT") }; } };
+    }
+    return { ok: true, status: 200, async json() { return { project: makeProj(10, "1111aaaa1111aaaa", "V1_TEXT") }; } };
+  }
+  throw new Error("unexpected fetch: " + url);
+}
+
+let execCopyResult = false;
+doc.execCommand = () => execCopyResult;
+
+vm.runInNewContext(uiCode, {
+  window: win, document: doc, navigator: {}, EventSource: FakeES, fetch: fetchMock,
+  setInterval: () => 1, setTimeout,
+  Date, Number, String, Boolean, Object, Array, Set, Map, Math, JSON, encodeURIComponent
+});
+
+(async () => {
+  await new Promise(r => setTimeout(r, 20));
+  activeES.emit("snapshot", { event_seq: 10, rooms: [], projects: [makeProj(10, "1111aaaa1111aaaa")] });
+  await new Promise(r => setTimeout(r, 25));
+
+  // User opens `artifactDetails_spec` and checks clipboard fallback false vs true:
+  const specDet = doc.getElementById("artifactDetails_spec");
+  specDet.open = true;
+  await new Promise(r => setTimeout(r, 15));
+  assert(doc.getElementById("artifactContentBody_spec").textContent.includes("V1_TEXT"));
+
+  // Non-blocking check: when fallback `execCommand("copy")` returns false, MUST NOT display "Скопировано ✓":
+  execCopyResult = false;
+  let copyBtn = doc.getElementById("copyArtifactBtn_spec");
+  copyBtn.click();
+  assert(!copyBtn.textContent.includes("Скопировано"), "failed fallback copy must NOT claim Скопировано");
+  assert.strictEqual(copyBtn.textContent, "Не удалось скопировать");
+  execCopyResult = true;
+  copyBtn.click();
+  assert.strictEqual(copyBtn.textContent, "Скопировано ✓");
+
+  // 1. Single SSE update with new `content_sha256` while server returns 503 -> strictly 1 GET (ZERO toggle loop!):
+  mode = "503";
+  const before503 = getCount;
+  activeES.emit("room_update", {
+    event_type: "project_progress_updated",
+    project: makeProj(12, "2222bbbb2222bbbb")
+  });
+  await new Promise(r => setTimeout(r, 60));
+  assert.strictEqual(getCount - before503, 1, "503 with open <details> must make strictly 1 GET without looping");
+  assert(doc.getElementById("retryArtifactLoadBtn_spec"), "shows manual retry button inside open artifact");
+  assert(!doc.getElementById("artifactContentBody_spec").textContent.includes("V1_TEXT"), "never shows stale V1_TEXT");
+
+  // 2. Perpetually lagging 200 (`seq=10 < latestSeq=12`): manual retry makes strictly 2 GETs (1 + 1 bounded catch-up) and stops with retry button!
+  mode = "lagging_200";
+  const beforeLag = getCount;
+  doc.getElementById("retryArtifactLoadBtn_spec").click();
+  await new Promise(r => setTimeout(r, 60));
+  assert.strictEqual(getCount - beforeLag, 2, "perpetually lagging 200 must stop after 1 bounded catch-up GET");
+  assert(doc.getElementById("artifactContentBody_spec").textContent.includes("ответ отстаёт от потока событий"));
+  assert(doc.getElementById("retryArtifactLoadBtn_spec"), "shows manual retry button after bounded catch-up lags");
+  assert(doc.getElementById("retryProjectDetailLoadBtn"), "shows header retry button too");
+
+  // 3. Server catches up (`v2`, `seq=12`): clicking retry loads `V2_FRESH_TEXT` in 1 GET!
+  mode = "v2";
+  const beforeV2 = getCount;
+  doc.getElementById("retryArtifactLoadBtn_spec").click();
+  await new Promise(r => setTimeout(r, 40));
+  assert.strictEqual(getCount - beforeV2, 1);
+  assert(doc.getElementById("artifactContentBody_spec").textContent.includes("V2_FRESH_TEXT"));
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+        )
+
+    def test_ui_create_project_preserves_goal_spec_on_old_server_and_blocks_duplicates_across_429_and_409_mismatch(
+        self,
+    ) -> None:
+        self._run_dashboard_node_harness(
+            r"""
+function runScenario(modeName) {
+  const { doc, byId } = makeDom();
+  let activeES = null;
+  function FakeES() { this.listeners = {}; activeES = this; }
+  FakeES.prototype.addEventListener = function(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); };
+  FakeES.prototype.close = function() {};
+  FakeES.prototype.emit = function(ev, obj) { (this.listeners[ev] || []).forEach(fn => fn({ data: JSON.stringify(obj) })); };
+
+  const win = {
+    location: { pathname: "/", origin: "http://example.test:8765" },
+    history: {
+      replaceState(_s, _t, u) { if (u) win.location.pathname = u; },
+      pushState(_s, _t, u) { if (u) win.location.pathname = u; }
+    },
+    addEventListener() {}
+  };
+
+  // Simulated SQLite projects table keyed by project_id + request_id index:
+  const dbProjects = [];
+  const byReqId = new Map();
+  let attemptNum = 0;
+
+  async function fetchMock(url, opts) {
+    if (url === "/api/auth") return { ok: true, status: 200, async json() { return { require_read_auth: false, authenticated: true }; } };
+    if (url.startsWith("/api/projects/") && (!opts || !opts.method || opts.method === "GET")) {
+      const pid = url.split("/").pop();
+      const found = dbProjects.find(p => p.project_id === pid);
+      return found
+        ? { ok: true, status: 200, async json() { return { project: found }; } }
+        : { ok: false, status: 404, async json() { return { error: "not found" }; } };
+    }
+    if (url === "/api/projects" && opts && opts.method === "POST") {
+      attemptNum += 1;
+      const body = JSON.parse(opts.body);
+      const rid = body.request_id;
+
+      if (modeName === "old_server_201_drops_goal_spec") {
+        if (!byReqId.has(rid)) {
+          const p = {
+            project_id: "p-old1", title: body.title, goal: body.goal,
+            // Pre-Stage-2 server omits `goal_spec`!
+            status: "active", phase: "developing", done_items: [], remaining_items: [], deferred_items: [],
+            review_count: 0, state_version: 1, event_seq: 1, updated_at: 100
+          };
+          dbProjects.push(p);
+          byReqId.set(rid, { project: p });
+        }
+        return { ok: true, status: 201, async json() { return { project: byReqId.get(rid).project }; } };
+      }
+
+      if (modeName === "lost_old_201_then_upgrade_409_mismatch") {
+        if (attemptNum === 1) {
+          const p = {
+            project_id: "p-upg1", title: body.title, goal: body.goal,
+            status: "active", phase: "developing", done_items: [], remaining_items: [], deferred_items: [],
+            review_count: 0, state_version: 1, event_seq: 1, updated_at: 100
+          };
+          dbProjects.push(p);
+          byReqId.set(rid, { project: p, hashV1: true });
+          throw new Error("network response lost after SQLite commit");
+        }
+        const existing = byReqId.get(rid);
+        if (existing) {
+          return {
+            ok: false,
+            status: 409,
+            async json() {
+              return {
+                code: "idempotency_key_mismatch",
+                error: "request_id was already used with different project parameters (existing project_id=" + existing.project.project_id + ")"
+              };
+            }
+          };
+        }
+        // If UI minted a new request_id, a duplicate project would be inserted here!
+        dbProjects.push({ project_id: "p-dup-" + attemptNum });
+        return { ok: true, status: 201, async json() { return { project: dbProjects[dbProjects.length - 1] }; } };
+      }
+
+      if (modeName === "lost_201_then_429_then_replay") {
+        if (attemptNum === 1) {
+          const p = {
+            project_id: "p-one", title: body.title, goal: body.goal, goal_spec: body.goal_spec || "",
+            status: "active", phase: "developing", done_items: [], remaining_items: [], deferred_items: [],
+            review_count: 0, state_version: 1, event_seq: 1, updated_at: 100
+          };
+          dbProjects.push(p);
+          byReqId.set(rid, { project: p });
+          throw new Error("network drop after write");
+        }
+        if (attemptNum === 2) {
+          return { ok: false, status: 429, async json() { return { code: "rate_limited", error: "Too many requests" }; } };
+        }
+        if (byReqId.has(rid)) {
+          return { ok: true, status: 200, async json() { return { project: byReqId.get(rid).project, replayed: true }; } };
+        }
+        dbProjects.push({ project_id: "p-dup-" + attemptNum, goal_spec: body.goal_spec || "" });
+        return { ok: true, status: 201, async json() { return { project: dbProjects[dbProjects.length - 1] }; } };
+      }
+    }
+    throw new Error("unexpected fetch: " + url);
+  }
+
+  vm.runInNewContext(uiCode, {
+    window: win, document: doc, navigator: {}, EventSource: FakeES, fetch: fetchMock,
+    setInterval: () => 1, setTimeout: () => 1,
+    Date, Number, String, Boolean, Object, Array, Set, Map, Math, JSON, encodeURIComponent
+  });
+
+  return { doc, byId, win, getActiveES: () => activeES, dbProjects };
+}
+
+(async () => {
+  // Branch 1: Older server returns 201 without `goal_spec` -> draft preserved, link shown, retry creates NO duplicate!
+  {
+    const s = runScenario("old_server_201_drops_goal_spec");
+    await new Promise(r => setTimeout(r, 15));
+    s.getActiveES().emit("snapshot", { event_seq: 1, rooms: [], projects: [] });
+    s.doc.getElementById("openCreateProjectBtn").click();
+    const t = s.doc.getElementById("createProjTitleInput"); t.value = "Proj"; t.trigger("input");
+    const g = s.doc.getElementById("createProjGoalInput"); g.value = "Goal"; g.trigger("input");
+    const gs = s.doc.getElementById("createProjGoalSpecInput"); gs.value = "## Spec\nKEEP_ME"; gs.trigger("input");
+    s.doc.getElementById("overviewCreatePanel").submit();
+    await new Promise(r => setTimeout(r, 15));
+
+    assert.strictEqual(s.win.location.pathname, "/", "form stays open when server dropped goal_spec");
+    assert.strictEqual(s.doc.getElementById("createProjGoalSpecInput").value, "## Spec\nKEEP_ME", "goal_spec draft preserved");
+    assert(s.doc.getElementById("createFormError").textContent.includes("/p/p-old1"));
+    assert(s.doc.getElementById("createFormError").textContent.includes("progress --goal-spec"));
+    assert(s.doc.getElementById("openExistingCreatedObjBtn").textContent.includes("/p/p-old1"));
+
+    // Second submit with unchanged form reuses request_id -> still strictly 1 project!
+    s.doc.getElementById("overviewCreatePanel").submit();
+    await new Promise(r => setTimeout(r, 15));
+    assert.strictEqual(s.dbProjects.length, 1, "no second project created");
+  }
+
+  // Branch 2: Lost 201 on old server -> upgraded server returns 409 idempotency_key_mismatch -> 3rd click with unchanged form creates NO duplicate!
+  {
+    const s = runScenario("lost_old_201_then_upgrade_409_mismatch");
+    await new Promise(r => setTimeout(r, 15));
+    s.getActiveES().emit("snapshot", { event_seq: 1, rooms: [], projects: [] });
+    s.doc.getElementById("openCreateProjectBtn").click();
+    const t = s.doc.getElementById("createProjTitleInput"); t.value = "Proj"; t.trigger("input");
+    const g = s.doc.getElementById("createProjGoalInput"); g.value = "Goal"; g.trigger("input");
+    const gs = s.doc.getElementById("createProjGoalSpecInput"); gs.value = "## Spec\nKEEP_ME_409"; gs.trigger("input");
+
+    // Click 1 (lost response):
+    s.doc.getElementById("overviewCreatePanel").submit();
+    await new Promise(r => setTimeout(r, 15));
+    // Click 2 (409 idempotency_key_mismatch):
+    s.doc.getElementById("overviewCreatePanel").submit();
+    await new Promise(r => setTimeout(r, 15));
+    assert(s.doc.getElementById("createFormError").textContent.includes("/p/p-upg1"), "409 names existing project");
+    assert(s.doc.getElementById("openExistingCreatedObjBtn").textContent.includes("/p/p-upg1"));
+    assert.strictEqual(s.doc.getElementById("createProjGoalSpecInput").value, "## Spec\nKEEP_ME_409");
+
+    // Click 3 with unchanged form MUST NOT mint a fresh request_id or create a 2nd project!
+    s.doc.getElementById("overviewCreatePanel").submit();
+    await new Promise(r => setTimeout(r, 15));
+    assert.strictEqual(s.dbProjects.length, 1, "3rd click after 409 mismatch must NOT create duplicate project");
+  }
+
+  // Branch 3: Lost 201 -> intermediate 429 -> 3rd click with unchanged form replays 1 project!
+  {
+    const s = runScenario("lost_201_then_429_then_replay");
+    await new Promise(r => setTimeout(r, 15));
+    s.getActiveES().emit("snapshot", { event_seq: 1, rooms: [], projects: [] });
+    s.doc.getElementById("openCreateProjectBtn").click();
+    const t = s.doc.getElementById("createProjTitleInput"); t.value = "Proj"; t.trigger("input");
+    const g = s.doc.getElementById("createProjGoalInput"); g.value = "Goal"; g.trigger("input");
+    const gs = s.doc.getElementById("createProjGoalSpecInput"); gs.value = "## Spec\nSAVED_V2"; gs.trigger("input");
+
+    s.doc.getElementById("overviewCreatePanel").submit(); // 1: network drop
+    await new Promise(r => setTimeout(r, 15));
+    s.doc.getElementById("overviewCreatePanel").submit(); // 2: 429
+    await new Promise(r => setTimeout(r, 15));
+    s.doc.getElementById("overviewCreatePanel").submit(); // 3: 200 replay!
+    await new Promise(r => setTimeout(r, 15));
+
+    assert.strictEqual(s.dbProjects.length, 1, "3rd click after 429 replays existing project without duplicate");
+    assert.strictEqual(s.win.location.pathname, "/p/p-one");
+  }
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+        )
+
+    def test_ui_pause_controls_isolate_overview_card_reason_hold_lock_during_json_and_handle_sse_confirmed_truncation_and_invites(
+        self,
+    ) -> None:
+        self._run_dashboard_node_harness(
+            r"""
+const { doc, byId } = makeDom();
+let activeES = null;
+function FakeES() { this.listeners = {}; activeES = this; }
+FakeES.prototype.addEventListener = function(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); };
+FakeES.prototype.close = function() {};
+FakeES.prototype.emit = function(ev, obj) { (this.listeners[ev] || []).forEach(fn => fn({ data: JSON.stringify(obj) })); };
+
+const win = {
+  location: { pathname: "/p/p-iso", origin: "http://example.test:8765" },
+  history: {
+    replaceState(_s, _t, u) { if (u) win.location.pathname = u; },
+    pushState(_s, _t, u) { if (u) win.location.pathname = u; }
+  },
+  addEventListener() {}
+};
+
+let copiedInvite = "";
+const nav = { clipboard: { async writeText(t) { copiedInvite = t; } } };
+
+let projIso = {
+  project_id: "p-iso", title: "Pause Isolation", goal: "Goal", goal_spec: "Spec",
+  current_stage: "Dev", developer_client: "Antigravity", reviewer_client: "",
+  status: "active", phase: "developing", operator_paused: false, pause_reason: "", paused_at: null,
+  done_items: [], remaining_items: ["S1"], deferred_items: [], artifacts: [],
+  review_count: 0, active_room_id: null, active_room: null, reviews: [], operator_messages: [],
+  state_version: 1, event_seq: 10, updated_at: 100
+};
+let otherProj = Object.assign({}, projIso, { project_id: "p-other", title: "Other", event_seq: 11 });
+
+let pauseRequests = [];
+let pauseMode = "503";
+let releaseDelayedBody = null;
+
+async function fetchMock(url, opts) {
+  if (url === "/api/auth") return { ok: true, status: 200, async json() { return { require_read_auth: false, authenticated: true }; } };
+  if (url === "/api/projects/p-iso") return { ok: true, status: 200, async json() { return { project: projIso }; } };
+  if (url === "/api/projects/p-iso/pause" && opts && opts.method === "POST") {
+    const body = JSON.parse(opts.body);
+    pauseRequests.push(body);
+    if (pauseMode === "503") {
+      return { ok: false, status: 503, async json() { return { error: "pause backend 503" }; } };
+    }
+    if (pauseMode === "delayed_body_then_truncated_after_sse") {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          await new Promise(r => { releaseDelayedBody = r; });
+          throw new SyntaxError("Unexpected end of JSON input");
+        }
+      };
+    }
+    projIso = Object.assign({}, projIso, { operator_paused: true, pause_reason: body.reason || "", phase: "paused", event_seq: projIso.event_seq + 1 });
+    return { ok: true, status: 200, async json() { return { project: projIso, changed: true }; } };
+  }
+  throw new Error("unexpected fetch: " + url);
+}
+
+vm.runInNewContext(uiCode, {
+  window: win, document: doc, navigator: nav, EventSource: FakeES, fetch: fetchMock,
+  setInterval: () => 1, setTimeout,
+  Date, Number, String, Boolean, Object, Array, Set, Map, Math, JSON, encodeURIComponent
+});
+
+(async () => {
+  await new Promise(r => setTimeout(r, 15));
+  activeES.emit("snapshot", { event_seq: 11, rooms: [], projects: [projIso, otherProj] });
+  await new Promise(r => setTimeout(r, 15));
+
+  // 1. Author invite when `developing` & `review_count == 0` prompts Session #1:
+  doc.getElementById("copyAuthorInviteBtn").click();
+  await new Promise(r => setTimeout(r, 5));
+  assert(copiedInvite.includes("сразу открой Сессию № 1"));
+
+  // Type an unsent pause reason on `/p/p-iso`, go back to `/`, and click `#overviewPauseBtn_p-iso` on 503:
+  const rInp = doc.getElementById("projectPauseReasonInput");
+  rInp.value = "Скрытый черновик из проекта";
+  rInp.trigger("input");
+  findBtnByText(byId.appRoot, "← К проектам").click();
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(win.location.pathname, "/");
+
+  pauseMode = "503";
+  doc.getElementById("overviewPauseBtn_p-iso").click();
+  await new Promise(r => setTimeout(r, 15));
+  assert.strictEqual(pauseRequests.length, 1);
+  assert.strictEqual(pauseRequests[0].reason, undefined, "overview card pause MUST NOT send hidden project reason draft");
+  const cardErr = doc.getElementById("overviewPauseError_p-iso");
+  assert(cardErr && cardErr.textContent.includes("pause backend 503"), "503 error shown directly next to overview card button");
+
+  // 2. Navigate back to `/p/p-iso` -> open Review #1 (`in_review`, reviewer still empty) -> author invite must NOT prompt Session #1!
+  const r1 = {
+    room_id: "r-iso-1", project_id: "p-iso", review_number: 1, is_final_review: false,
+    title: "R1", subtask: "Check", developer_client: "Antigravity", reviewer_client: "",
+    ball: "reviewer", work_state: "handed_off", turn_count: 1, event_seq: 12, updated_at: 120, turns: []
+  };
+  projIso = Object.assign({}, projIso, { phase: "in_review", review_count: 1, active_room_id: "r-iso-1", active_room: r1, reviews: [r1], event_seq: 12 });
+  doc.getElementById("projectCard_p-iso").click();
+  await new Promise(r => setTimeout(r, 15));
+  doc.getElementById("copyAuthorInviteBtn").click();
+  await new Promise(r => setTimeout(r, 5));
+  assert(copiedInvite.includes("продолжи открытую сессию ревью проекта"), "open review author invite tells author to continue open review");
+  assert(!copiedInvite.includes("открой Сессию № 1"), "must NOT tell author to open Session #1 when review already open");
+
+  // 3. Delayed response body after headers + SSE update of another project + second click -> lock held, strictly 1 POST;
+  //    then SSE confirms `operator_paused: true` before JSON truncates -> NO misleading "повтори действие" next to "Продолжить проект"!
+  pauseMode = "delayed_body_then_truncated_after_sse";
+  const countBeforeLockTest = pauseRequests.length;
+  doc.getElementById("projectPauseToggleBtn").click();
+  await new Promise(r => setTimeout(r, 10));
+  // SSE update for `p-other` re-renders while `resp.json()` is still pending:
+  otherProj = Object.assign({}, otherProj, { event_seq: 20, updated_at: 200 });
+  activeES.emit("room_update", { event_type: "project_progress_updated", project: otherProj });
+  await new Promise(r => setTimeout(r, 10));
+  assert.strictEqual(doc.getElementById("projectPauseToggleBtn").disabled, true, "button stays disabled until JSON finishes");
+  doc.getElementById("projectPauseToggleBtn").click();
+  assert.strictEqual(pauseRequests.length, countBeforeLockTest + 1, "second click during JSON streaming blocked");
+
+  // Now SSE delivers `project_paused` (`operator_paused: true`), and THEN `resp.json()` truncates:
+  projIso = Object.assign({}, projIso, { operator_paused: true, pause_reason: "Скрытый черновик из проекта", paused_at: 210, event_seq: 21 });
+  activeES.emit("room_update", { event_type: "project_paused", project: projIso });
+  releaseDelayedBody();
+  await new Promise(r => setTimeout(r, 15));
+
+  assert.strictEqual(doc.getElementById("projectPauseToggleBtn").textContent, "▶ Продолжить проект");
+  assert.strictEqual(doc.getElementById("projectPauseError").textContent, "", "no misleading retry error when SSE already confirmed pause");
+
+  // 4. Author invite when `phase: "paused"` tells author to wait on `listen` for `resume`:
+  const r1Done = Object.assign({}, r1, { ball: "done", work_state: "done", event_seq: 22 });
+  projIso = Object.assign({}, projIso, { phase: "paused", active_room_id: null, active_room: null, latest_room: r1Done, reviews: [r1Done], event_seq: 22 });
+  activeES.emit("room_update", { event_type: "turn_added", project: projIso, room: r1Done });
+  await new Promise(r => setTimeout(r, 15));
+  doc.getElementById("copyAuthorInviteBtn").click();
+  await new Promise(r => setTimeout(r, 5));
+  assert(copiedInvite.includes("на паузе у контрольной точки") && copiedInvite.includes("resume"));
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

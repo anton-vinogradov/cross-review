@@ -2020,6 +2020,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     const pendingCreateAttemptByMode = { project: null, room: null };
     const creatingByMode = { project: false, room: false };
     const createErrorByMode = { project: "", room: "" };
+    const createLinkTargetByMode = { project: "", room: "" };
     const PRESERVED_FOCUS_IDS = new Set([
       "authTokenInput",
       "operatorMsgInput",
@@ -2393,15 +2394,22 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       return hrs > 0 ? (hrs + ":" + mm + ":" + ss) : (mm + ":" + ss);
     }
 
-    function copyTextToClipboard(text, onDone) {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(text).then(onDone).catch(() => fallbackCopy(text, onDone));
+    function copyTextToClipboard(text, onDone, onFail) {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        navigator.clipboard.writeText(text).then(
+          () => { if (typeof onDone === "function") onDone(); },
+          () => fallbackCopy(text, onDone, onFail)
+        );
       } else {
-        fallbackCopy(text, onDone);
+        fallbackCopy(text, onDone, onFail);
       }
     }
 
-    function fallbackCopy(text, onDone) {
+    function fallbackCopy(text, onDone, onFail) {
+      if (!document.body || typeof document.execCommand !== "function") {
+        if (typeof onFail === "function") onFail();
+        return;
+      }
       const ta = document.createElement("textarea");
       ta.value = text;
       ta.style.position = "fixed";
@@ -2409,9 +2417,18 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       document.body.appendChild(ta);
       ta.focus();
       ta.select();
-      try { document.execCommand("copy"); } catch (e) {}
+      let copiedOk = false;
+      try {
+        copiedOk = document.execCommand("copy") === true;
+      } catch (e) {
+        copiedOk = false;
+      }
       document.body.removeChild(ta);
-      onDone();
+      if (copiedOk) {
+        if (typeof onDone === "function") onDone();
+      } else if (typeof onFail === "function") {
+        onFail();
+      }
     }
 
     function isReviewerApprovedDone(room) {
@@ -3190,9 +3207,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       return applyIrreversibleProjectCompletion(mergedProj, detProj);
     }
 
-    async function toggleProjectPause(projectId, wantPaused) {
+    async function toggleProjectPause(projectId, wantPaused, opts) {
       if (!projectId || togglingPauseProjectIds.has(projectId)) return;
-      const reasonDraft = wantPaused
+      const includeReasonDraft = Boolean(opts && opts.includeReasonDraft);
+      const reasonDraft = (wantPaused && includeReasonDraft)
         ? String(pauseReasonDraftByProject.get(projectId) || "").trim()
         : "";
       togglingPauseProjectIds.add(projectId);
@@ -3200,7 +3218,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       render();
 
       const endpoint = "/api/projects/" + encodeURIComponent(projectId) + (wantPaused ? "/pause" : "/resume");
-      const reqBody = wantPaused && reasonDraft
+      const reqBody = (wantPaused && reasonDraft)
         ? { paused: true, reason: reasonDraft }
         : { paused: Boolean(wantPaused) };
       try {
@@ -3209,8 +3227,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(reqBody)
         });
-        togglingPauseProjectIds.delete(projectId);
         if (resp.status === 401) {
+          togglingPauseProjectIds.delete(projectId);
           needsLogin = true;
           render();
           return;
@@ -3223,6 +3241,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           bodyReadFailed = true;
           data = {};
         }
+        togglingPauseProjectIds.delete(projectId);
         if (!resp.ok) {
           const gotClosed = resp.status === 409 && Boolean(data && data.code === "project_closed");
           if (gotClosed) {
@@ -3248,12 +3267,30 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           return;
         }
         if (bodyReadFailed || !data || !data.project) {
-          pauseErrorByProject.set(projectId, "Ответ сервера оборвался — повтори действие.");
+          const latestAfterDrop = mergeProjectForDetailView(projectId);
+          if (latestAfterDrop && Boolean(latestAfterDrop.operator_paused) === Boolean(wantPaused)) {
+            pauseErrorByProject.delete(projectId);
+            if (
+              wantPaused
+              && includeReasonDraft
+              && (pauseReasonDraftByProject.get(projectId) || "").trim() === reasonDraft
+              && (!reasonDraft || String(latestAfterDrop.pause_reason || "") === reasonDraft)
+            ) {
+              pauseReasonDraftByProject.delete(projectId);
+            }
+          } else {
+            pauseErrorByProject.set(
+              projectId,
+              wantPaused
+                ? "Ответ сервера оборвался — если проект ещё не на паузе, нажми «Пауза» ещё раз."
+                : "Ответ сервера оборвался — если пауза ещё не снята, нажми «Продолжить» ещё раз."
+            );
+          }
           render();
           return;
         }
         pauseErrorByProject.delete(projectId);
-        if (wantPaused && (pauseReasonDraftByProject.get(projectId) || "").trim() === reasonDraft) {
+        if (wantPaused && includeReasonDraft && (pauseReasonDraftByProject.get(projectId) || "").trim() === reasonDraft) {
           pauseReasonDraftByProject.delete(projectId);
         }
         const sanitized = applyIrreversibleProjectCompletion(data.project, activeProjectDetail);
@@ -3274,7 +3311,25 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         render();
       } catch (e) {
         togglingPauseProjectIds.delete(projectId);
-        pauseErrorByProject.set(projectId, "Ошибка сети — повтори действие.");
+        const latestAfterErr = mergeProjectForDetailView(projectId);
+        if (latestAfterErr && Boolean(latestAfterErr.operator_paused) === Boolean(wantPaused)) {
+          pauseErrorByProject.delete(projectId);
+          if (
+            wantPaused
+            && includeReasonDraft
+            && (pauseReasonDraftByProject.get(projectId) || "").trim() === reasonDraft
+            && (!reasonDraft || String(latestAfterErr.pause_reason || "") === reasonDraft)
+          ) {
+            pauseReasonDraftByProject.delete(projectId);
+          }
+        } else {
+          pauseErrorByProject.set(
+            projectId,
+            wantPaused
+              ? "Ошибка сети — если проект ещё не на паузе, нажми «Пауза» ещё раз."
+              : "Ошибка сети — если пауза ещё не снята, нажми «Продолжить» ещё раз."
+          );
+        }
         render();
       }
     }
@@ -3964,9 +4019,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       if (!built.valid) return;
 
       const prevAttempt = pendingCreateAttemptByMode[targetMode];
-      const reqId = (prevAttempt && prevAttempt.sig === built.sig)
+      const reusedAttempt = Boolean(prevAttempt && prevAttempt.sig === built.sig);
+      const reqId = reusedAttempt
         ? prevAttempt.reqId
         : makeClientRequestId();
+      if (!reusedAttempt) {
+        createLinkTargetByMode[targetMode] = "";
+      }
       pendingCreateAttemptByMode[targetMode] = { sig: built.sig, reqId: reqId };
       const sentSig = built.sig;
       creatingByMode[targetMode] = true;
@@ -4006,16 +4065,27 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         }
         creatingByMode[targetMode] = false;
         if (!resp.ok) {
-          if (
-            (resp.status >= 400 && resp.status < 500 && resp.status !== 409)
-            || Boolean(data && data.code === "idempotency_key_mismatch")
-          ) {
-            const curAtt = pendingCreateAttemptByMode[targetMode];
-            if (curAtt && curAtt.reqId === reqId) {
-              pendingCreateAttemptByMode[targetMode] = null;
+          // Keep `pendingCreateAttemptByMode[targetMode]` intact whenever form inputs (`sig`) are unchanged:
+          // - On transient/uncertain errors (429, 408, 5xx) after a lost response, retrying replays the same `request_id` without duplicates.
+          // - On `409 idempotency_key_mismatch` (e.g. lost 201 across server upgrade), keeping `request_id` blocks accidental duplicate creation on a 3rd click.
+          if (resp.status === 409 && Boolean(data && data.code === "idempotency_key_mismatch")) {
+            const rawErr = String((data && data.error) || "");
+            const idRe = targetMode === "project"
+              ? /existing project_id=([A-Za-z0-9_-]+)/
+              : /existing room_id=([A-Za-z0-9_-]+)/;
+            const idMatch = rawErr.match(idRe);
+            const existingId = idMatch ? idMatch[1] : "";
+            if (existingId) {
+              createLinkTargetByMode[targetMode] = existingId;
+              createErrorByMode[targetMode] = targetMode === "project"
+                ? ("Предыдущая попытка уже создала проект /p/" + existingId + " (конфликт параметров ключа при повторе). Черновик сохранён: открой /p/" + existingId + " по кнопке ниже и при необходимости обнови goal_spec через progress без повторного создания.")
+                : ("Предыдущая попытка уже создала сессию /r/" + existingId + " (конфликт параметров ключа при повторе). Черновик сохранён: открой /r/" + existingId + " по кнопке ниже без повторного создания.");
+            } else {
+              createErrorByMode[targetMode] = "Предыдущая попытка с этим ключом уже создала объект на сервере (" + (rawErr || "HTTP 409") + "). Проверь список на экране перед созданием нового объекта — черновик сохранён.";
             }
+          } else {
+            createErrorByMode[targetMode] = (data && data.error) || ("HTTP " + resp.status);
           }
-          createErrorByMode[targetMode] = (data && data.error) || ("HTTP " + resp.status);
           render();
           return;
         }
@@ -4031,6 +4101,20 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           upsertRoomSummary(createdObj);
         }
 
+        const sentGoalSpec = targetMode === "project" ? String(built.payload.goal_spec || "").trim() : "";
+        const savedGoalSpec = targetMode === "project" ? String(createdObj.goal_spec || "").trim() : "";
+        if (targetMode === "project" && sentGoalSpec && !savedGoalSpec) {
+          const createdPid = String(createdObj.project_id || "");
+          createLinkTargetByMode.project = createdPid;
+          createErrorByMode.project = "Проект /p/" + createdPid
+            + " уже создан, но сервер старой версии не сохранил формальное описание цели (goal_spec). "
+            + "Введённый текст сохранён в форме: скопируй его, обнови сервер (или передай автору через progress --goal-spec) "
+            + "и открой /p/" + createdPid + " по кнопке ниже без второго создания.";
+          render();
+          return;
+        }
+
+        createLinkTargetByMode[targetMode] = "";
         const curAttNow = pendingCreateAttemptByMode[targetMode];
         const attemptStillMatches = Boolean(curAttNow && curAttNow.reqId === reqId);
         if (attemptStillMatches) {
@@ -4322,6 +4406,25 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
       const actions = document.createElement("div");
       actions.className = "create-foot-actions";
+      const existingTargetId = String(createLinkTargetByMode[mode] || "").trim();
+      if (existingTargetId) {
+        const openExistingBtn = document.createElement("button");
+        openExistingBtn.type = "button";
+        openExistingBtn.id = "openExistingCreatedObjBtn";
+        openExistingBtn.className = "copy-btn";
+        openExistingBtn.textContent = mode === "project"
+          ? ("Открыть /p/" + existingTargetId + " →")
+          : ("Открыть /r/" + existingTargetId + " →");
+        openExistingBtn.addEventListener("click", () => {
+          createFormOpen = false;
+          if (mode === "project") {
+            navigateToProject(existingTargetId);
+          } else {
+            navigateTo(existingTargetId);
+          }
+        });
+        actions.appendChild(openExistingBtn);
+      }
       const cancelBtn = document.createElement("button");
       cancelBtn.type = "button";
       cancelBtn.className = "back-btn";
@@ -4405,9 +4508,24 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const grid = document.createElement("div");
       grid.className = "onboarding-grid";
 
-      const authorPrompt = isProject
-        ? ("Подключись к проекту кросс-ревью как автор (join " + fullUrl + " --role author; актуальный навык: " + skillUrl + "): сразу открой Сессию № 1 для согласования формальной цели (goal_spec), артефактов и этапов, затем автономно веди проект по контрольным точкам ревью по ссылке " + fullUrl)
-        : ("Подключись к сессии кросс-ревью как автор (join " + fullUrl + " --role author; актуальный навык: " + skillUrl + ") и отправь решение на проверку по ссылке " + fullUrl);
+      let authorPrompt = "";
+      if (!isProject) {
+        authorPrompt = "Подключись к сессии кросс-ревью как автор (join " + fullUrl + " --role author; актуальный навык: " + skillUrl + ") и отправь решение на проверку по ссылке " + fullUrl;
+      } else {
+        const pPhase = String(opts.projectPhase || "developing");
+        const revCnt = Number(opts.reviewCount || 0);
+        const hasOpenReview = pPhase === "in_review" || Boolean(opts.hasOpenReview);
+        const isPausedNow = pPhase === "paused" || (Boolean(opts.operatorPaused) && !hasOpenReview);
+        if (isPausedNow) {
+          authorPrompt = "Подключись к проекту кросс-ревью как автор (join " + fullUrl + " --role author; актуальный навык: " + skillUrl + "): проект на паузе у контрольной точки — запусти listen и дождись возобновления (resume) по постоянной ссылке " + fullUrl;
+        } else if (hasOpenReview) {
+          authorPrompt = "Подключись к проекту кросс-ревью как автор (join " + fullUrl + " --role author; актуальный навык: " + skillUrl + "): продолжи открытую сессию ревью проекта и автономно веди проект по контрольным точкам по постоянной ссылке " + fullUrl;
+        } else if (pPhase === "developing" && revCnt === 0) {
+          authorPrompt = "Подключись к проекту кросс-ревью как автор (join " + fullUrl + " --role author; актуальный навык: " + skillUrl + "): сразу открой Сессию № 1 для согласования формальной цели (goal_spec), артефактов и этапов, затем автономно веди проект по контрольным точкам ревью по ссылке " + fullUrl;
+        } else {
+          authorPrompt = "Подключись к проекту кросс-ревью как автор (join " + fullUrl + " --role author; актуальный навык: " + skillUrl + "): продолжай разработку текущего этапа и на следующей контрольной точке открой связанную сессию ревью по постоянной ссылке " + fullUrl;
+        }
+      }
       const reviewerPrompt = isProject
         ? ("Подключись к проекту кросс-ревью как ревьюер (join " + fullUrl + " --role reviewer; актуальный навык: " + skillUrl + ") и проверяй постановку цели, артефакты и связанные сессии ревью по постоянной ссылке " + fullUrl)
         : ("Подключись к сессии кросс-ревью как ревьюер (join " + fullUrl + " --role reviewer; актуальный навык: " + skillUrl + ") и слушай переходы по ссылке " + fullUrl);
@@ -4873,6 +4991,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             const fRightWrap = document.createElement("div");
             fRightWrap.className = "room-foot-right";
             if (proj.status !== "completed" && proj.phase !== "completed") {
+              const cardPauseErr = pauseErrorByProject.get(proj.project_id) || "";
+              if (cardPauseErr) {
+                const pErrSpan = document.createElement("span");
+                pErrSpan.id = "overviewPauseError_" + proj.project_id;
+                pErrSpan.className = "composer-err";
+                pErrSpan.textContent = cardPauseErr;
+                fRightWrap.appendChild(pErrSpan);
+              }
               const pBtn = document.createElement("button");
               pBtn.type = "button";
               pBtn.id = "overviewPauseBtn_" + proj.project_id;
@@ -4884,7 +5010,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
                 : (proj.operator_paused ? "▶ Продолжить" : "⏸ Пауза");
               pBtn.addEventListener("click", (ev) => {
                 if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
-                toggleProjectPause(proj.project_id, !proj.operator_paused);
+                toggleProjectPause(proj.project_id, !proj.operator_paused, { includeReasonDraft: false });
               });
               fRightWrap.appendChild(pBtn);
             }
@@ -5198,11 +5324,19 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         ? (window.location.origin + "/p/" + room.project_id)
         : fullUrl;
       if (!isDone && (!inviteDev || !inviteRev)) {
+        const linkedHasOpenRev = isLinkedProjectRoom && (
+          room.ball !== "done"
+          || Boolean(projForRoom && projForRoom.active_room && projForRoom.active_room.ball !== "done")
+        );
         headerArea.appendChild(makeOnboardingInvitesCard({
           isProject: isLinkedProjectRoom,
           fullUrl: inviteUrl,
           developerClient: inviteDev,
-          reviewerClient: inviteRev
+          reviewerClient: inviteRev,
+          projectPhase: projForRoom ? projForRoom.phase : (isLinkedProjectRoom ? "in_review" : ""),
+          reviewCount: projForRoom ? Number(projForRoom.review_count || 0) : (isLinkedProjectRoom ? Number(room.review_number || 1) : 0),
+          operatorPaused: Boolean(projForRoom && projForRoom.operator_paused),
+          hasOpenReview: linkedHasOpenRev
         }));
       }
 
@@ -5786,11 +5920,15 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           const specDet = document.createElement("details");
           specDet.id = "projectGoalSpecDetails";
           specDet.className = "goal-spec-details";
-          if (!closedGoalSpecProjects.has(proj.project_id)) {
+          let wasSpecOpen = !closedGoalSpecProjects.has(proj.project_id);
+          if (wasSpecOpen) {
             specDet.open = true;
           }
           specDet.addEventListener("toggle", () => {
-            if (specDet.open) closedGoalSpecProjects.delete(proj.project_id);
+            const nowOpen = Boolean(specDet.open);
+            if (nowOpen === wasSpecOpen) return;
+            wasSpecOpen = nowOpen;
+            if (nowOpen) closedGoalSpecProjects.delete(proj.project_id);
             else closedGoalSpecProjects.add(proj.project_id);
           });
           const specSum = document.createElement("summary");
@@ -6011,6 +6149,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           });
           render();
           if (needsDetailFetch && !loadingProjectDetailIds.has(proj.project_id)) {
+            catchUpRetrySeqByProject.delete(proj.project_id);
             loadProjectDetail(proj.project_id);
           }
         });
@@ -6077,13 +6216,18 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           const det = document.createElement("details");
           det.id = "artifactDetails_" + art.key;
           det.className = "raw-msg artifact-details";
-          if (openArtifactKeys.has(artDetKey)) {
+          let wasArtOpen = openArtifactKeys.has(artDetKey);
+          if (wasArtOpen) {
             det.open = true;
           }
           det.addEventListener("toggle", () => {
-            if (det.open) {
+            const nowOpen = Boolean(det.open);
+            if (nowOpen === wasArtOpen) return;
+            wasArtOpen = nowOpen;
+            if (nowOpen) {
               openArtifactKeys.add(artDetKey);
               if (typeof art.content !== "string" && !loadingProjectDetailIds.has(proj.project_id)) {
+                catchUpRetrySeqByProject.delete(proj.project_id);
                 loadProjectDetail(proj.project_id);
               }
             } else {
@@ -6107,10 +6251,17 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             copyArtBtn.className = "copy-btn";
             copyArtBtn.textContent = "Копировать артефакт";
             copyArtBtn.addEventListener("click", () => {
-              copyTextToClipboard(art.content, () => {
-                copyArtBtn.textContent = "Скопировано ✓";
-                setTimeout(() => { copyArtBtn.textContent = "Копировать артефакт"; }, 1400);
-              });
+              copyTextToClipboard(
+                art.content,
+                () => {
+                  copyArtBtn.textContent = "Скопировано ✓";
+                  setTimeout(() => { copyArtBtn.textContent = "Копировать артефакт"; }, 1400);
+                },
+                () => {
+                  copyArtBtn.textContent = "Не удалось скопировать";
+                  setTimeout(() => { copyArtBtn.textContent = "Копировать артефакт"; }, 1400);
+                }
+              );
             });
             bar.appendChild(copyArtBtn);
             detBody.appendChild(bar);
@@ -6124,7 +6275,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             retryBtn.id = "retryArtifactLoadBtn_" + art.key;
             retryBtn.className = "copy-btn";
             retryBtn.textContent = "Повторить загрузку";
-            retryBtn.addEventListener("click", () => loadProjectDetail(proj.project_id));
+            retryBtn.addEventListener("click", () => {
+              catchUpRetrySeqByProject.delete(proj.project_id);
+              loadProjectDetail(proj.project_id);
+            });
             detBody.append(errRow, retryBtn);
           } else {
             const pendingRow = document.createElement("div");
@@ -6339,7 +6493,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           reasonInput.addEventListener("keydown", (ev) => {
             if (ev.key === "Enter") {
               ev.preventDefault();
-              toggleProjectPause(proj.project_id, true);
+              toggleProjectPause(proj.project_id, true, { includeReasonDraft: true });
             }
           });
           pauseControls.appendChild(reasonInput);
@@ -6354,7 +6508,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           ? "Обновление паузы..."
           : (proj.operator_paused ? "▶ Продолжить проект" : "⏸ Пауза у контрольной точки");
         pauseBtn.addEventListener("click", () => {
-          toggleProjectPause(proj.project_id, !proj.operator_paused);
+          toggleProjectPause(proj.project_id, !proj.operator_paused, { includeReasonDraft: true });
         });
         pauseControls.appendChild(pauseBtn);
 
@@ -6369,11 +6523,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
       headerArea.appendChild(headerCard);
       if (!isCompleted && (!proj.developer_client || !proj.reviewer_client)) {
+        const projHasOpenRev = Boolean(proj.active_room && proj.active_room.ball !== "done");
         headerArea.appendChild(makeOnboardingInvitesCard({
           isProject: true,
           fullUrl: fullUrl,
           developerClient: proj.developer_client,
-          reviewerClient: proj.reviewer_client
+          reviewerClient: proj.reviewer_client,
+          projectPhase: proj.phase,
+          reviewCount: Number(proj.review_count || 0),
+          operatorPaused: Boolean(proj.operator_paused),
+          hasOpenReview: projHasOpenRev
         }));
       }
       headerArea.appendChild(makeProjectMapCard(proj));
@@ -6384,8 +6543,20 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
       if (projectLoadError) {
         const warn = document.createElement("div");
+        warn.id = "projectHistoryWarn";
         warn.className = "history-warn";
-        warn.textContent = "Не удалось догрузить полную историю проекта (" + projectLoadError + "). Показана актуальная сводка из потока событий.";
+        const warnTxt = document.createElement("span");
+        warnTxt.textContent = "Не удалось догрузить полную историю проекта (" + projectLoadError + "). Показана актуальная сводка из потока событий. ";
+        const retryProjBtn = document.createElement("button");
+        retryProjBtn.type = "button";
+        retryProjBtn.id = "retryProjectDetailLoadBtn";
+        retryProjBtn.className = "copy-btn";
+        retryProjBtn.textContent = "Повторить загрузку";
+        retryProjBtn.addEventListener("click", () => {
+          catchUpRetrySeqByProject.delete(proj.project_id);
+          loadProjectDetail(proj.project_id);
+        });
+        warn.append(warnTxt, retryProjBtn);
         warn.style.marginTop = "14px";
         warn.style.marginBottom = "0";
         headerArea.appendChild(warn);
@@ -7653,17 +7824,25 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           const latestKnown = projects.find((p) => p.project_id === projectId);
           const latestSeq = latestKnown ? Number(latestKnown.event_seq || 0) : 0;
           const caughtUpNow = isDetailCaughtUpToProject(activeProjectDetail, mergeProjectForDetailView(projectId));
+          const shouldAutoCatchUp = Boolean(
+            latestKnown
+            && latestSeq > gotSeq
+            && !caughtUpNow
+            && catchUpRetrySeqByProject.get(projectId) !== latestSeq
+          );
           if (
             (!latestKnown || gotSeq >= latestSeq || caughtUpNow)
             && (!knownCompletedProjectIds.has(projectId) || incomingCompleted)
           ) {
             projectLoadError = "";
             catchUpRetrySeqByProject.delete(projectId);
+          } else if (!shouldAutoCatchUp && latestKnown && latestSeq > gotSeq && !caughtUpNow) {
+            projectLoadError = "ответ отстаёт от потока событий";
           }
           activeProjectMissing = false;
           render();
-          // If SSE already advanced `projects` ahead of a delayed GET response, trigger one catch-up GET for that seq:
-          if (latestKnown && latestSeq > gotSeq && !caughtUpNow && catchUpRetrySeqByProject.get(projectId) !== latestSeq) {
+          // If SSE already advanced `projects` ahead of a delayed GET response, trigger one bounded catch-up GET for that seq:
+          if (shouldAutoCatchUp) {
             catchUpRetrySeqByProject.set(projectId, latestSeq);
             loadProjectDetail(projectId);
           }

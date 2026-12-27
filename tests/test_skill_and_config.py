@@ -1732,11 +1732,73 @@ class SkillAndConfigTest(unittest.TestCase):
             ):
                 self.assertIn(token, text, f"{doc_name} missing required Stage 3 documentation token: {token!r}")
 
-        # Author autonomy + one-shot --fresh-request retry warning present in both languages:
+        # Author autonomy + one-shot --fresh-request retry warning + intermediate/final done & full-list rules in both languages:
         self.assertIn("autonomously", en_text.lower())
         self.assertIn("without `--fresh-request`", en_text.lower())
+        self.assertIn("complete new list and order", en_text.lower())
+        self.assertIn('leaves `"ready"` artifacts as `"ready"`', en_text)
+        self.assertIn("never on a closed room", en_text.lower())
+
         self.assertIn("автономно", ru_text)
         self.assertIn("без `--fresh-request`", ru_text.lower())
+        self.assertIn("полный новый список и порядок", ru_text.lower())
+        self.assertIn('оставляет `"ready"` артефакты в статусе `"ready"`', ru_text)
+        self.assertIn("никогда не отправляй `progress` в закрытую комнату", ru_text.lower())
+
+        # Execute the documented empty-folder non-Git bootstrap flow (`contents["scripts/update.py"]` -> `--bootstrap-from-server` -> `bin/xreview --help`):
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str).resolve()
+            harness = SwappableServerHarness(tmp / "boot.db", version="1" * 40)
+            try:
+                bundle_json = harness.client().get_skill_bundle(include_files=True)
+                target_skill_dir = tmp / "fresh-standalone-skill"
+                (target_skill_dir / "scripts").mkdir(parents=True, exist_ok=True)
+                (target_skill_dir / "scripts" / "update.py").write_text(
+                    bundle_json["contents"]["scripts/update.py"],
+                    encoding="utf-8",
+                )
+                spec = importlib.util.spec_from_file_location(
+                    "doc_boot_update_mod",
+                    target_skill_dir / "scripts" / "update.py",
+                )
+                assert spec is not None and spec.loader is not None
+                boot_mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(boot_mod)
+
+                class _FakeResp(io.BytesIO):
+                    def __init__(self, status: int, raw: bytes) -> None:
+                        super().__init__(raw)
+                        self.status = status
+
+                    def __enter__(self) -> "_FakeResp":
+                        return self
+
+                    def __exit__(self, *exc_info: object) -> None:
+                        self.close()
+
+                def _fake_urlopen(req: object, timeout: float = 10.0) -> _FakeResp:
+                    full_url = getattr(req, "full_url", "")
+                    path_and_q = full_url.split("http://127.0.0.1:8765", 1)[1]
+                    st, body = harness.transport("GET", path_and_q, {"Accept": "application/json"}, None, timeout)
+                    return _FakeResp(st, body)
+
+                boot_buf = io.StringIO()
+                with (
+                    patch.object(boot_mod, "urlopen", side_effect=_fake_urlopen),
+                    patch("sys.stdout", boot_buf),
+                ):
+                    boot_mod.main(["--bootstrap-from-server", "--server", "http://127.0.0.1:8765"])
+                self.assertEqual(json.loads(boot_buf.getvalue())["status"], "updated")
+                help_proc = subprocess.run(
+                    [str(target_skill_dir / "bin" / "xreview"), "--help"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(help_proc.returncode, 0, help_proc.stderr)
+                self.assertIn("sync-skill", help_proc.stdout)
+            finally:
+                harness.close()
 
         # Verify every CLI subcommand documented in SKILL*.md exists and accepts its documented flags:
         expected_flags_by_subcmd = {
