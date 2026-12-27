@@ -111,7 +111,7 @@ No token is needed on a trusted localhost or LAN by default. On an untrusted net
 Automatic updates are enabled by default and skip modified files so local edits are never overwritten:
 
 - **Git clone:** compares local `HEAD` with `X-XReview-Version` and `origin/main`, fast-forwarding clean clones automatically.
-- **Site-synced folder (`.xreview-skill-manifest.json`):** every `bin/xreview` command checks `X-XReview-Skill-Hash` and atomically updates clean standalone installs from `GET /api/skill?include_files=1`. Live instructions are also served at `/SKILL.md` and `/SKILL.ru.md`.
+- **Site-synced folder (`.xreview-skill-manifest.json`):** every server-contacting `bin/xreview` command (excluding local `configure` and `show-config`) checks `X-XReview-Skill-Hash` and atomically updates clean standalone installs from `GET /api/skill?include_files=1`. Live instructions are also served at `/SKILL.md` and `/SKILL.ru.md`.
 
 ```sh
 python3 -B "$HOME/.agents/skills/cross-review/scripts/update.py"

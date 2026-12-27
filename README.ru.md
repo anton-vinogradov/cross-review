@@ -111,7 +111,7 @@ python3 -B "$HOME/.agents/skills/cross-review/scripts/update.py" --bootstrap-fro
 Автообновление включено по умолчанию и пропускает изменённые файлы, не затирая локальные правки:
 
 - **Git-копия:** сверяет локальный `HEAD` с заголовком `X-XReview-Version` и `origin/main`, автоматически выполняя fast-forward чистой копии.
-- **Папка с привязкой к сайту (`.xreview-skill-manifest.json`):** каждый вызов `bin/xreview` сверяет `X-XReview-Skill-Hash` и атомарно обновляет чистую копию из `GET /api/skill?include_files=1`. Актуальный текст инструкции также всегда открыт на `/SKILL.md` и `/SKILL.ru.md`.
+- **Папка с привязкой к сайту (`.xreview-skill-manifest.json`):** каждый обращающийся к серверу вызов `bin/xreview` (кроме локальных `configure` и `show-config`) сверяет `X-XReview-Skill-Hash` и атомарно обновляет чистую копию из `GET /api/skill?include_files=1`. Актуальный текст инструкции также всегда открыт на `/SKILL.md` и `/SKILL.ru.md`.
 
 ```sh
 python3 -B "$HOME/.agents/skills/cross-review/scripts/update.py"

@@ -1120,10 +1120,23 @@ class SkillAndConfigTest(unittest.TestCase):
                 harness.app = type(harness.app)(harness.store, version="2" * 40, skill_root=srv_skill_root)
 
                 # 1. Make `xreview/` directory read-only (0555) -> pre-flight / rollback keeps V1 completely intact!
+                #    Under root (e.g. systemd pre-deploy tests with CAP_DAC_OVERRIDE), enforce 0555 on write_bytes too.
+                orig_write_bytes = Path.write_bytes
+
+                def _dac_aware_write_bytes(self_p: Path, data: bytes) -> int:
+                    parent = self_p.parent
+                    if parent == (site_dir / "xreview") and (parent.stat().st_mode & 0o222) == 0:
+                        raise PermissionError(13, "Permission denied (read-only directory)", str(self_p))
+                    return orig_write_bytes(self_p, data)
+
                 (site_dir / "xreview").chmod(0o555)
                 try:
                     buf_fail = io.StringIO()
-                    with patch.object(rb_mod, "urlopen", side_effect=_fake_urlopen), patch("sys.stdout", buf_fail):
+                    with (
+                        patch.object(rb_mod, "urlopen", side_effect=_fake_urlopen),
+                        patch.object(Path, "write_bytes", _dac_aware_write_bytes),
+                        patch("sys.stdout", buf_fail),
+                    ):
                         rb_mod.main(["--force", "--server", "http://127.0.0.1:8765"])
                     self.assertEqual(json.loads(buf_fail.getvalue())["status"], "skipped")
                     self.assertEqual((site_dir / "SKILL.md").read_text(encoding="utf-8"), v1_skill_md)
