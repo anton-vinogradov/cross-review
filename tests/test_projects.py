@@ -10481,6 +10481,178 @@ vm.runInNewContext(uiCode, {
 """
         )
 
+    def test_ui_late_sse_or_get_pause_reconciles_interrupted_attempt_normalizes_multi_space_reason_and_preserves_new_or_overview_drafts(
+        self,
+    ) -> None:
+        self._run_dashboard_node_harness(
+            r"""
+const { doc, byId } = makeDom();
+let activeES = null;
+function FakeES() { this.listeners = {}; activeES = this; }
+FakeES.prototype.addEventListener = function(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); };
+FakeES.prototype.close = function() {};
+FakeES.prototype.emit = function(ev, obj) { (this.listeners[ev] || []).forEach(fn => fn({ data: JSON.stringify(obj) })); };
+
+const win = {
+  location: { pathname: "/p/p-late", origin: "http://example.test:8765" },
+  history: {
+    replaceState(_s, _t, u) { if (u) win.location.pathname = u; },
+    pushState(_s, _t, u) { if (u) win.location.pathname = u; }
+  },
+  addEventListener() {}
+};
+
+let projLate = {
+  project_id: "p-late", title: "Late Pause Ack", goal: "Goal", goal_spec: "Spec",
+  current_stage: "Stage 1", developer_client: "Antigravity", reviewer_client: "Codex",
+  status: "active", phase: "developing", operator_paused: false, pause_reason: "", paused_at: null,
+  done_items: [], remaining_items: ["S1"], deferred_items: [], artifacts: [],
+  review_count: 0, active_room_id: null, active_room: null, reviews: [], operator_messages: [],
+  state_version: 1, event_seq: 10, updated_at: 100
+};
+
+let pausePosts = [];
+let resumePosts = [];
+let postBehavior = "truncate_json";
+
+async function fetchMock(url, opts) {
+  if (url === "/api/auth") return { ok: true, status: 200, async json() { return { require_read_auth: false, authenticated: true }; } };
+  if (url === "/api/projects/p-late") return { ok: true, status: 200, async json() { return { project: projLate }; } };
+  if (url === "/api/projects/p-late/pause" && opts && opts.method === "POST") {
+    const body = JSON.parse(opts.body);
+    pausePosts.push(body);
+    if (postBehavior === "truncate_json") {
+      return { ok: true, status: 200, async json() { throw new SyntaxError("Unexpected end of JSON"); } };
+    }
+    if (postBehavior === "network_error") {
+      throw new Error("socket hang up");
+    }
+    const normR = String(body.reason || "").trim().replace(/\s+/g, " ");
+    projLate = Object.assign({}, projLate, {
+      operator_paused: true, pause_reason: normR, paused_at: 200, phase: "paused", event_seq: projLate.event_seq + 1
+    });
+    return { ok: true, status: 200, async json() { return { project: projLate, changed: true }; } };
+  }
+  if (url === "/api/projects/p-late/resume" && opts && opts.method === "POST") {
+    const body = JSON.parse(opts.body);
+    resumePosts.push(body);
+    if (postBehavior === "network_error") {
+      throw new Error("socket hang up");
+    }
+    projLate = Object.assign({}, projLate, {
+      operator_paused: false, pause_reason: "", paused_at: null, phase: "developing", event_seq: projLate.event_seq + 1
+    });
+    return { ok: true, status: 200, async json() { return { project: projLate, changed: true }; } };
+  }
+  throw new Error("unexpected fetch: " + url);
+}
+
+vm.runInNewContext(uiCode, {
+  window: win, document: doc, navigator: {}, EventSource: FakeES, fetch: fetchMock,
+  setInterval: () => 1, setTimeout,
+  Date, Number, String, Boolean, Object, Array, Set, Map, Math, JSON, encodeURIComponent
+});
+
+(async () => {
+  await new Promise(r => setTimeout(r, 15));
+  activeES.emit("snapshot", { event_seq: 10, rooms: [], projects: [projLate] });
+  await new Promise(r => setTimeout(r, 15));
+
+  // 1. Order A: JSON truncates FIRST (with multi-space reason `"Ждём   согласования"`), THEN SSE + GET confirm normalized `"Ждём согласования"`!
+  postBehavior = "truncate_json";
+  let inp = doc.getElementById("projectPauseReasonInput");
+  inp.value = "Ждём   согласования";
+  inp.trigger("input");
+  doc.getElementById("projectPauseToggleBtn").click();
+  await new Promise(r => setTimeout(r, 15));
+
+  assert.strictEqual(pausePosts.length, 1);
+  assert.strictEqual(pausePosts[0].reason, "Ждём согласования", "client normalizes internal whitespace matching store.py");
+  assert(doc.getElementById("projectPauseError").textContent.includes("Ответ сервера оборвался"), "temporary error shown before SSE arrives");
+
+  // Now late SSE arrives with normalized `pause_reason: "Ждём согласования"` (followed by GET):
+  projLate = Object.assign({}, projLate, {
+    operator_paused: true, pause_reason: "Ждём согласования", paused_at: 150, phase: "paused", event_seq: 11
+  });
+  activeES.emit("room_update", { event_type: "project_paused", project: projLate });
+  await new Promise(r => setTimeout(r, 20));
+  assert.strictEqual(doc.getElementById("projectPauseToggleBtn").textContent, "▶ Продолжить проект");
+  assert.strictEqual(doc.getElementById("projectPauseError").textContent, "", "late SSE confirmation clears error banner");
+
+  // Check zero-review paused overview card text (`/`):
+  findBtnByText(byId.appRoot, "← К проектам").click();
+  await new Promise(r => setTimeout(r, 10));
+  assert(byId.appRoot.textContent.includes("проект на паузе; после нажатия «Продолжить» автор откроет Сессию № 1"));
+  doc.getElementById("projectCard_p-late").click();
+  await new Promise(r => setTimeout(r, 15));
+
+  // Resume (with network drop before late SSE!) -> late SSE reconciles resume, and `#projectPauseReasonInput` is EMPTY (old reason NOT retained!):
+  postBehavior = "network_error";
+  doc.getElementById("projectPauseToggleBtn").click();
+  await new Promise(r => setTimeout(r, 15));
+  assert(doc.getElementById("projectPauseError").textContent.includes("Ошибка сети"));
+  projLate = Object.assign({}, projLate, {
+    operator_paused: false, pause_reason: "", paused_at: null, phase: "developing", event_seq: 12
+  });
+  activeES.emit("room_update", { event_type: "project_resumed", project: projLate });
+  await new Promise(r => setTimeout(r, 20));
+  assert.strictEqual(doc.getElementById("projectPauseError").textContent, "", "late SSE resume clears error");
+  assert.strictEqual(doc.getElementById("projectPauseReasonInput").value, "", "already-sent pause reason draft cleared");
+
+  // Next pause without typing MUST NOT resend old `"Ждём согласования"`!
+  postBehavior = "ok";
+  doc.getElementById("projectPauseToggleBtn").click();
+  await new Promise(r => setTimeout(r, 15));
+  assert.strictEqual(pausePosts.length, 2);
+  assert.strictEqual(pausePosts[1].reason, undefined, "subsequent pause without input sends NO stale reason");
+
+  // Resume cleanly:
+  doc.getElementById("projectPauseToggleBtn").click();
+  await new Promise(r => setTimeout(r, 15));
+
+  // 2. User edits `#projectPauseReasonInput` to a NEW reason AFTER network drop and BEFORE late SSE -> new draft preserved!
+  postBehavior = "network_error";
+  inp = doc.getElementById("projectPauseReasonInput");
+  inp.value = "Отправленная  причина";
+  inp.trigger("input");
+  doc.getElementById("projectPauseToggleBtn").click();
+  await new Promise(r => setTimeout(r, 15));
+  // Before SSE arrives, user edits draft to something new:
+  inp = doc.getElementById("projectPauseReasonInput");
+  inp.value = "Новый несохранённый ввод";
+  inp.trigger("input");
+  projLate = Object.assign({}, projLate, {
+    operator_paused: true, pause_reason: "Отправленная причина", paused_at: 250, phase: "paused", event_seq: 20
+  });
+  activeES.emit("room_update", { event_type: "project_paused", project: projLate });
+  await new Promise(r => setTimeout(r, 20));
+  assert.strictEqual(doc.getElementById("projectPauseError").textContent, "");
+  postBehavior = "ok";
+  doc.getElementById("projectPauseToggleBtn").click(); // resume
+  await new Promise(r => setTimeout(r, 15));
+  assert.strictEqual(doc.getElementById("projectPauseReasonInput").value, "Новый несохранённый ввод", "newly edited draft preserved");
+
+  // 3. Pause from `/` overview card with network drop + late SSE preserves unsaved `/p/p-late` draft!
+  findBtnByText(byId.appRoot, "← К проектам").click();
+  await new Promise(r => setTimeout(r, 10));
+  postBehavior = "network_error";
+  doc.getElementById("overviewPauseBtn_p-late").click();
+  await new Promise(r => setTimeout(r, 15));
+  assert(doc.getElementById("overviewPauseError_p-late").textContent.includes("Ошибка сети"));
+  projLate = Object.assign({}, projLate, { operator_paused: true, pause_reason: "", paused_at: 260, phase: "paused", event_seq: 22 });
+  activeES.emit("room_update", { event_type: "project_paused", project: projLate });
+  await new Promise(r => setTimeout(r, 20));
+  assert.strictEqual(doc.getElementById("overviewPauseError_p-late"), null, "late SSE clears overview card pause error");
+  postBehavior = "ok";
+  doc.getElementById("overviewPauseBtn_p-late").click(); // resume from card
+  await new Promise(r => setTimeout(r, 15));
+  doc.getElementById("projectCard_p-late").click();
+  await new Promise(r => setTimeout(r, 15));
+  assert.strictEqual(doc.getElementById("projectPauseReasonInput").value, "Новый несохранённый ввод", "overview card pause preserved unsaved project draft");
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

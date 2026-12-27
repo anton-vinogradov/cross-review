@@ -1745,6 +1745,108 @@ class SkillAndConfigTest(unittest.TestCase):
         self.assertIn('оставляет `"ready"` артефакты в статусе `"ready"`', ru_text)
         self.assertIn("никогда не отправляй `progress` в закрытую комнату", ru_text.lower())
 
+        # Anti-premature-closure rules & sync-skill --bootstrap "skipped" guidance in both languages:
+        self.assertIn('"status": "skipped"', en_text)
+        self.assertIn("non-empty `summary`", en_text)
+        self.assertIn("completed, tested change", en_text)
+        self.assertIn("option a vs option b", en_text.lower())
+
+        self.assertIn('"status": "skipped"', ru_text)
+        self.assertIn("непустой `summary`", ru_text)
+        self.assertIn("готовое и проверенное изменение", ru_text)
+        self.assertIn("вариант а или вариант б", ru_text.lower())
+
+        # Mechanically execute the Project Mode `start` -> intermediate `done` (no verified_artifact_keys) -> `progress`
+        # JSON examples directly from BOTH SKILL.md and SKILL.ru.md against a live server!
+        import re
+
+        for idx, (doc_name, text) in enumerate((("SKILL.md", en_text), ("SKILL.ru.md", ru_text))):
+            json_blocks = [json.loads(m.group(1)) for m in re.finditer(r" *```json\n(.*?)\n *```", text, re.S)]
+            start_proj_ex = next(b for b in json_blocks if "goal_spec" in b and "artifacts" in b)
+            prog_art_ex = next(b for b in json_blocks if "expected_state_version" in b and "artifacts" in b)
+            with tempfile.TemporaryDirectory() as ex_tmp_str:
+                ex_tmp = Path(ex_tmp_str).resolve()
+                ex_h = SwappableServerHarness(ex_tmp / f"ex_{idx}.db", version="1" * 40)
+                try:
+                    c = ex_h.client()
+                    start_pf = ex_tmp / "start-project.json"
+                    start_pf.write_text(json.dumps(start_proj_ex, ensure_ascii=False), encoding="utf-8")
+                    start_out = io.StringIO()
+                    with (
+                        patch.dict(
+                            os.environ,
+                            {
+                                "XREVIEW_SERVER": "http://127.0.0.1:8765",
+                                "XREVIEW_CONFIG_DIR": str(ex_tmp / "cfg"),
+                                "XREVIEW_STATE_DIR": str(ex_tmp / "state"),
+                            },
+                            clear=False,
+                        ),
+                        patch("xreview.cli.ReviewClient", side_effect=lambda *a, **kw: ex_h.client()),
+                        patch("sys.stdout", start_out),
+                    ):
+                        self.assertEqual(cli.main(["start", "--payload-file", str(start_pf)]), 0, doc_name)
+                    created = json.loads(start_out.getvalue())
+                    pid = created["project_id"]
+                    r1_id = created["active_room"]["room_id"]
+                    # Reviewer closes Session #1 with intermediate `done` WITHOUT `verified_artifact_keys`:
+                    done_pf = ex_tmp / "reviewer-done.json"
+                    done_pf.write_text(
+                        json.dumps(
+                            {
+                                "room": f"http://127.0.0.1:8765/r/{r1_id}",
+                                "role": "reviewer",
+                                "action": "done",
+                                "expected_seq": 1,
+                                "seen_operator_msg_id": 0,
+                                "summary": "Approved Stage 1.",
+                                "next": "Proceed to Stage 2.",
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    with (
+                        patch.dict(
+                            os.environ,
+                            {
+                                "XREVIEW_SERVER": "http://127.0.0.1:8765",
+                                "XREVIEW_CONFIG_DIR": str(ex_tmp / "cfg"),
+                                "XREVIEW_STATE_DIR": str(ex_tmp / "state"),
+                            },
+                            clear=False,
+                        ),
+                        patch("xreview.cli.ReviewClient", side_effect=lambda *a, **kw: ex_h.client()),
+                        patch("sys.stdout", io.StringIO()),
+                    ):
+                        self.assertEqual(cli.main(["send", "--payload-file", str(done_pf)]), 0, doc_name)
+                    # Now run the documented `progress` artifact update payload verbatim via `cli.main`:
+                    prog_payload = dict(prog_art_ex, project=f"http://127.0.0.1:8765/p/{pid}")
+                    prog_pf = ex_tmp / "prog-artifacts.json"
+                    prog_pf.write_text(json.dumps(prog_payload, ensure_ascii=False), encoding="utf-8")
+                    prog_out = io.StringIO()
+                    with (
+                        patch.dict(
+                            os.environ,
+                            {
+                                "XREVIEW_SERVER": "http://127.0.0.1:8765",
+                                "XREVIEW_CONFIG_DIR": str(ex_tmp / "cfg"),
+                                "XREVIEW_STATE_DIR": str(ex_tmp / "state"),
+                            },
+                            clear=False,
+                        ),
+                        patch("xreview.cli.ReviewClient", side_effect=lambda *a, **kw: ex_h.client()),
+                        patch("sys.stdout", prog_out),
+                    ):
+                        self.assertEqual(cli.main(["progress", "--payload-file", str(prog_pf)]), 0, doc_name)
+                    updated_res = json.loads(prog_out.getvalue())
+                    arts_by_key = {a["key"]: a for a in updated_res["project"]["artifacts"]}
+                    self.assertEqual(len(arts_by_key), 2, doc_name)
+                    self.assertEqual(arts_by_key["goal-and-plan"]["status"], "ready", doc_name)
+                    self.assertTrue(arts_by_key["goal-and-plan"]["has_content"], doc_name)
+                    self.assertEqual(arts_by_key["sqlite-store"]["status"], "ready", doc_name)
+                finally:
+                    ex_h.close()
+
         # Execute the documented empty-folder non-Git bootstrap flow (`contents["scripts/update.py"]` -> `--bootstrap-from-server` -> `bin/xreview --help`):
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str).resolve()

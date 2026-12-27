@@ -2000,6 +2000,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     const togglingPauseProjectIds = new Set();
     const pauseErrorByProject = new Map();
     const pauseReasonDraftByProject = new Map();
+    const pendingPauseVerifyByProject = new Map();
     const loadingProjectDetailIds = new Set();
     const catchUpRetrySeqByProject = new Map();
     const expandedComposerRooms = new Set();
@@ -3032,6 +3033,34 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       return true;
     }
 
+    function normalizePauseReason(raw) {
+      return String(raw || "").trim().replace(/\\s+/g, " ");
+    }
+
+    function reconcilePendingPauseWithProject(projectId, projObj) {
+      const pend = pendingPauseVerifyByProject.get(projectId);
+      if (!pend || !projObj) return false;
+      if (Number(projObj.event_seq || 0) < Number(pend.baselineSeq || 0)) {
+        return false;
+      }
+      if (Boolean(projObj.operator_paused) !== Boolean(pend.wantPaused)) {
+        return false;
+      }
+      if (pend.wantPaused && pend.includeReasonDraft) {
+        const serverNorm = normalizePauseReason(projObj.pause_reason);
+        if (pend.normReason && serverNorm !== pend.normReason) {
+          return false;
+        }
+        const curDraftNorm = normalizePauseReason(pauseReasonDraftByProject.get(projectId));
+        if (curDraftNorm === pend.normReason) {
+          pauseReasonDraftByProject.delete(projectId);
+        }
+      }
+      pauseErrorByProject.delete(projectId);
+      pendingPauseVerifyByProject.delete(projectId);
+      return true;
+    }
+
     function sortProjects(list) {
       return list.slice().sort((a, b) => {
         const aDone = a.status === "completed" ? 1 : 0;
@@ -3096,8 +3125,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           }
         }
         projects[idx] = applyIrreversibleProjectCompletion(merged, prev);
+        reconcilePendingPauseWithProject(updated.project_id, projects[idx]);
       } else {
-        projects.push(applyIrreversibleProjectCompletion(updated, null));
+        const addedProj = applyIrreversibleProjectCompletion(updated, null);
+        projects.push(addedProj);
+        reconcilePendingPauseWithProject(updated.project_id, addedProj);
       }
       projects = sortProjects(projects);
     }
@@ -3210,16 +3242,42 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     async function toggleProjectPause(projectId, wantPaused, opts) {
       if (!projectId || togglingPauseProjectIds.has(projectId)) return;
       const includeReasonDraft = Boolean(opts && opts.includeReasonDraft);
-      const reasonDraft = (wantPaused && includeReasonDraft)
-        ? String(pauseReasonDraftByProject.get(projectId) || "").trim()
+      const normReason = (wantPaused && includeReasonDraft)
+        ? normalizePauseReason(pauseReasonDraftByProject.get(projectId))
         : "";
+      const curKnownBefore = mergeProjectForDetailView(projectId);
+      const baselineSeq = curKnownBefore ? Number(curKnownBefore.event_seq || 0) : 0;
+      const attemptToken = {};
+      pendingPauseVerifyByProject.set(projectId, {
+        token: attemptToken,
+        wantPaused: Boolean(wantPaused),
+        includeReasonDraft: includeReasonDraft,
+        normReason: normReason,
+        baselineSeq: baselineSeq
+      });
       togglingPauseProjectIds.add(projectId);
       pauseErrorByProject.delete(projectId);
       render();
 
+      function handleInterruptedPauseAttempt(prefixText) {
+        const curPend = pendingPauseVerifyByProject.get(projectId);
+        const alreadyReconciled = !curPend || curPend.token !== attemptToken;
+        if (!alreadyReconciled && !reconcilePendingPauseWithProject(projectId, mergeProjectForDetailView(projectId))) {
+          pauseErrorByProject.set(
+            projectId,
+            prefixText + (
+              wantPaused
+                ? " — если проект ещё не на паузе, нажми «Пауза» ещё раз."
+                : " — если пауза ещё не снята, нажми «Продолжить» ещё раз."
+            )
+          );
+        }
+        render();
+      }
+
       const endpoint = "/api/projects/" + encodeURIComponent(projectId) + (wantPaused ? "/pause" : "/resume");
-      const reqBody = (wantPaused && reasonDraft)
-        ? { paused: true, reason: reasonDraft }
+      const reqBody = (wantPaused && normReason)
+        ? { paused: true, reason: normReason }
         : { paused: Boolean(wantPaused) };
       try {
         const resp = await fetch(endpoint, {
@@ -3229,6 +3287,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         });
         if (resp.status === 401) {
           togglingPauseProjectIds.delete(projectId);
+          if ((pendingPauseVerifyByProject.get(projectId) || {}).token === attemptToken) {
+            pendingPauseVerifyByProject.delete(projectId);
+          }
           needsLogin = true;
           render();
           return;
@@ -3243,6 +3304,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         }
         togglingPauseProjectIds.delete(projectId);
         if (!resp.ok) {
+          if ((pendingPauseVerifyByProject.get(projectId) || {}).token === attemptToken) {
+            pendingPauseVerifyByProject.delete(projectId);
+          }
           const gotClosed = resp.status === 409 && Boolean(data && data.code === "project_closed");
           if (gotClosed) {
             knownCompletedProjectIds.add(projectId);
@@ -3267,34 +3331,19 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           return;
         }
         if (bodyReadFailed || !data || !data.project) {
-          const latestAfterDrop = mergeProjectForDetailView(projectId);
-          if (latestAfterDrop && Boolean(latestAfterDrop.operator_paused) === Boolean(wantPaused)) {
-            pauseErrorByProject.delete(projectId);
-            if (
-              wantPaused
-              && includeReasonDraft
-              && (pauseReasonDraftByProject.get(projectId) || "").trim() === reasonDraft
-              && (!reasonDraft || String(latestAfterDrop.pause_reason || "") === reasonDraft)
-            ) {
-              pauseReasonDraftByProject.delete(projectId);
-            }
-          } else {
-            pauseErrorByProject.set(
-              projectId,
-              wantPaused
-                ? "Ответ сервера оборвался — если проект ещё не на паузе, нажми «Пауза» ещё раз."
-                : "Ответ сервера оборвался — если пауза ещё не снята, нажми «Продолжить» ещё раз."
-            );
-          }
-          render();
+          handleInterruptedPauseAttempt("Ответ сервера оборвался");
           return;
-        }
-        pauseErrorByProject.delete(projectId);
-        if (wantPaused && includeReasonDraft && (pauseReasonDraftByProject.get(projectId) || "").trim() === reasonDraft) {
-          pauseReasonDraftByProject.delete(projectId);
         }
         const sanitized = applyIrreversibleProjectCompletion(data.project, activeProjectDetail);
         upsertProjectSummary(sanitized);
+        reconcilePendingPauseWithProject(projectId, sanitized);
+        if ((pendingPauseVerifyByProject.get(projectId) || {}).token === attemptToken) {
+          pendingPauseVerifyByProject.delete(projectId);
+        }
+        pauseErrorByProject.delete(projectId);
+        if (wantPaused && includeReasonDraft && normalizePauseReason(pauseReasonDraftByProject.get(projectId)) === normReason) {
+          pauseReasonDraftByProject.delete(projectId);
+        }
         if (currentRouteProjectId() === projectId) {
           const curSeq = (activeProjectDetail && activeProjectDetail.project_id === projectId)
             ? Number(activeProjectDetail.event_seq || 0)
@@ -3311,26 +3360,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         render();
       } catch (e) {
         togglingPauseProjectIds.delete(projectId);
-        const latestAfterErr = mergeProjectForDetailView(projectId);
-        if (latestAfterErr && Boolean(latestAfterErr.operator_paused) === Boolean(wantPaused)) {
-          pauseErrorByProject.delete(projectId);
-          if (
-            wantPaused
-            && includeReasonDraft
-            && (pauseReasonDraftByProject.get(projectId) || "").trim() === reasonDraft
-            && (!reasonDraft || String(latestAfterErr.pause_reason || "") === reasonDraft)
-          ) {
-            pauseReasonDraftByProject.delete(projectId);
-          }
-        } else {
-          pauseErrorByProject.set(
-            projectId,
-            wantPaused
-              ? "Ошибка сети — если проект ещё не на паузе, нажми «Пауза» ещё раз."
-              : "Ошибка сети — если пауза ещё не снята, нажми «Продолжить» ещё раз."
-          );
-        }
-        render();
+        handleInterruptedPauseAttempt("Ошибка сети");
       }
     }
 
@@ -4108,8 +4138,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           createLinkTargetByMode.project = createdPid;
           createErrorByMode.project = "Проект /p/" + createdPid
             + " уже создан, но сервер старой версии не сохранил формальное описание цели (goal_spec). "
-            + "Введённый текст сохранён в форме: скопируй его, обнови сервер (или передай автору через progress --goal-spec) "
-            + "и открой /p/" + createdPid + " по кнопке ниже без второго создания.";
+            + "Введённый текст сохранён в форме: 1) скопируй описание цели и обнови сервер, "
+            + "2) затем открой /p/" + createdPid + " по кнопке ниже и передай текст автору для сохранения через progress --goal-spec без второго создания.";
           render();
           return;
         }
@@ -4937,7 +4967,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
               linkedEmpty.className = "linked-sessions-empty";
               linkedEmpty.textContent = proj.status === "completed"
                 ? "Проект завершён без открытия сессий ревью."
-                : "Сессий пока нет — при подключении автор сразу откроет Сессию № 1 для согласования цели, артефактов и плана этапов.";
+                : ((proj.phase === "paused" || proj.operator_paused)
+                  ? "Сессий пока нет — проект на паузе; после нажатия «Продолжить» автор откроет Сессию № 1."
+                  : "Сессий пока нет — при подключении автор сразу откроет Сессию № 1 для согласования цели, артефактов и плана этапов.");
               linkedBox.appendChild(linkedEmpty);
             } else {
               const chipsRow = document.createElement("div");
