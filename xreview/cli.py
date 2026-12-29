@@ -1180,8 +1180,26 @@ def _pick_opt_findings_patch(
     has_any = False
 
     cli_file = getattr(args, "findings_file", None)
-    if cli_file:
+    has_cli_file = cli_file is not None
+    has_payload_list = "findings" in payload and payload["findings"] is not None
+    has_payload_file = "findings_file" in payload and payload["findings_file"] is not None
+    list_sources: list[str] = []
+    if has_cli_file:
+        list_sources.append("--findings-file")
+    if has_payload_list:
+        list_sources.append("payload 'findings'")
+    if has_payload_file:
+        list_sources.append("payload 'findings_file'")
+    if len(list_sources) > 1:
+        raise ValueError(
+            f"conflicting findings sources ({', '.join(list_sources)}); "
+            "specify at most one of --findings-file, 'findings', or 'findings_file'"
+        )
+
+    if has_cli_file:
         has_any = True
+        if not isinstance(cli_file, str) or not cli_file.strip():
+            raise ValueError("--findings-file must be a non-empty file path")
         source_label = f"--findings-file {cli_file!r}"
         try:
             parsed = json.loads(Path(cli_file).expanduser().read_text(encoding="utf-8"))
@@ -1190,13 +1208,13 @@ def _pick_opt_findings_patch(
         if not isinstance(parsed, list) or any(not isinstance(x, dict) for x in parsed):
             raise ValueError(f"{source_label} must be a JSON array of finding objects")
         items.extend(dict(x) for x in parsed)
-    elif "findings" in payload and payload["findings"] is not None:
+    elif has_payload_list:
         has_any = True
         raw_val = payload["findings"]
         if not isinstance(raw_val, list) or any(not isinstance(x, dict) for x in raw_val):
             raise ValueError("findings must be a JSON array of finding objects")
         items.extend(dict(x) for x in raw_val)
-    elif "findings_file" in payload and payload["findings_file"] is not None:
+    elif has_payload_file:
         has_any = True
         fval = payload["findings_file"]
         if not isinstance(fval, str) or not fval.strip():
@@ -3779,8 +3797,8 @@ def main(argv: list[str] | None = None) -> int:
     p_start.add_argument("--empty-artifacts", action="store_true", default=False)
     p_start.add_argument("--findings-file", default=None, help="Read JSON list of initial room findings from file")
     p_start.add_argument("--finding", dest="open_findings", action="append", default=None, help="Open room finding as 'key::title' or 'key::(blocking|non_blocking)::title' (repeatable)")
-    p_start.add_argument("--base-commit", default=None, help="Base Git commit SHA or ref for this review")
-    p_start.add_argument("--head-commit", default=None, help="Head Git commit SHA or ref submitted by author")
+    p_start.add_argument("--base-commit", default=None, help="Base Git commit hex SHA (7..64 hex chars) for this review")
+    p_start.add_argument("--head-commit", default=None, help="Head Git commit hex SHA (7..64 hex chars) submitted by author")
     p_start.add_argument("--verification", default=None, help="1-line verification summary (tests/checks executed)")
     p_start.add_argument("--current-stage", default=None, help="Current project stage")
     p_start.add_argument("--subtask", default=None, help="Initial active subtask")
@@ -3885,9 +3903,9 @@ def main(argv: list[str] | None = None) -> int:
     p_send.add_argument("--verify-finding", dest="verified_findings", action="append", default=None, help="Mark finding verified by reviewer as 'key' or 'key::note'")
     p_send.add_argument("--reopen-finding", dest="reopened_findings", action="append", default=None, help="Reopen finding by reviewer as 'key' or 'key::reason'")
     p_send.add_argument("--dismiss-finding", dest="dismissed_findings", action="append", default=None, help="Dismiss finding by reviewer as 'key::reason'")
-    p_send.add_argument("--base-commit", default=None, help="Base Git commit SHA or ref (author)")
-    p_send.add_argument("--head-commit", default=None, help="Head Git commit SHA or ref submitted by author")
-    p_send.add_argument("--reviewed-commit", default=None, help="Git commit SHA or ref verified by reviewer")
+    p_send.add_argument("--base-commit", default=None, help="Base Git commit hex SHA (7..64 hex chars, author)")
+    p_send.add_argument("--head-commit", default=None, help="Head Git commit hex SHA (7..64 hex chars) submitted by author")
+    p_send.add_argument("--reviewed-commit", default=None, help="Git commit hex SHA (7..64 hex chars) verified by reviewer")
     p_send.add_argument("--verification", default=None, help="1-line verification summary (tests/checks executed)")
     p_send.add_argument("--done-item", dest="done_items", action="append", default=None)
     p_send.add_argument("--empty-done", action="store_true", default=False)

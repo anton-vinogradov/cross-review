@@ -2023,6 +2023,425 @@ vm.runInContext(uiCode, ctx);
             )
             self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
 
+    def test_pending_progress_confirmations_stay_bound_through_field_refinements_and_cancel_on_reopen_or_dismiss(
+        self,
+    ) -> None:
+        """Review #6 Turn #4 P1: progress verify/address followed by location/title/key-only edit in send enforces & stamps SHA."""
+        sha_a = "aaaa11111111aaaa11111111aaaa11111111aaaa"
+        sha_b = "bbbb22222222bbbb22222222bbbb22222222bbbb"
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            harness = SwappableServerHarness(Path(tmp_str) / "pending_refine.db")
+            self.addCleanup(harness.close)
+            c = harness.client(harness.admin_token)
+
+            c.create_room(
+                title="Pending SHA binding",
+                room_id="r-pend",
+                head_commit=sha_a,
+                initial_turn={"action": "review", "summary_primary": "Turn 1", "summary_next": "Review"},
+            )
+            c.send_turn(
+                room_id="r-pend",
+                actor="reviewer",
+                expected_turn_seq=1,
+                action="return",
+                reviewed_commit=sha_a,
+                findings=[
+                    {"key": "b1", "title": "Original b1 title", "location": "orig.py:1"},
+                    {"key": "b2", "title": "Original b2 title", "location": "orig.py:2"},
+                ],
+                summary_primary="Returned 2 blockers on A",
+                summary_next="Fix on B",
+            )
+
+            # Author marks b1 addressed in `progress`, then refines `location` in `send` with `head_commit=sha_b`:
+            c.update_progress(
+                room_id="r-pend",
+                actor="author",
+                expected_turn_seq=2,
+                findings=[{"key": "b1", "status": "addressed", "resolution": "Fixed b1 on B"}],
+            )
+            t3 = c.send_turn(
+                room_id="r-pend",
+                actor="author",
+                expected_turn_seq=2,
+                action="review",
+                head_commit=sha_b,
+                findings=[{"key": "b1", "location": "fixed.py:18"}],
+                summary_primary="Fixed b1 on B with refined location",
+                summary_next="Verify b1 on B",
+            )
+            by_k_t3 = {f["key"]: f for f in t3["room"]["findings"]}
+            self.assertEqual(by_k_t3["b1"]["status"], "addressed")
+            self.assertEqual(by_k_t3["b1"]["location"], "fixed.py:18")
+            self.assertEqual(by_k_t3["b1"]["addressed_commit"], sha_b)
+
+            # Reviewer marks `b1` verified in `progress`, then tries `send(action='return', reviewed_commit=sha_a)`
+            # while passing location-only, key-only, or title-only patch for `b1` -> ALL must reject with 409 and zero state mutation!
+            c.update_progress(
+                room_id="r-pend",
+                actor="reviewer",
+                expected_turn_seq=3,
+                findings=[{"key": "b1", "status": "verified"}],
+            )
+            for sneaky_patch in (
+                [{"key": "b1", "location": "test.py:18"}],
+                [{"key": "b1"}],
+                [{"key": "b1", "title": "Sneaky title edit"}],
+            ):
+                with self.assertRaises(RemoteAPIError) as ctx_sneaky:
+                    c.send_turn(
+                        room_id="r-pend",
+                        actor="reviewer",
+                        expected_turn_seq=3,
+                        action="return",
+                        reviewed_commit=sha_a,
+                        findings=sneaky_patch,
+                        summary_primary="Trying stale SHA after progress verify",
+                        summary_next="Should fail",
+                    )
+                self.assertEqual(ctx_sneaky.exception.status, 409)
+                self.assertEqual(ctx_sneaky.exception.code, "commit_mismatch")
+                snap_after_fail = c.get_room("r-pend")
+                self.assertEqual(snap_after_fail["turn_count"], 3)
+                self.assertEqual(snap_after_fail["ball"], "reviewer")
+                b1_snap = {f["key"]: f for f in snap_after_fail["findings"]}["b1"]
+                self.assertEqual(b1_snap["location"], "fixed.py:18")
+                self.assertEqual(b1_snap["title"], "Original b1 title")
+
+            # Retry with matching `reviewed_commit=sha_b` and location/title refinement succeeds and stamps `verified_commit=sha_b`:
+            t4 = c.send_turn(
+                room_id="r-pend",
+                actor="reviewer",
+                expected_turn_seq=3,
+                action="return",
+                reviewed_commit=sha_b,
+                findings=[{"key": "b1", "location": "verified.py:22", "title": "Verified b1 title"}],
+                summary_primary="Verified b1 on B; b2 still open",
+                summary_next="Fix b2",
+            )
+            b1_t4 = {f["key"]: f for f in t4["room"]["findings"]}["b1"]
+            self.assertEqual(b1_t4["status"], "verified")
+            self.assertEqual(b1_t4["verified_commit"], sha_b)
+            self.assertEqual(b1_t4["location"], "verified.py:22")
+            self.assertEqual(b1_t4["title"], "Verified b1 title")
+            self.assertTrue(t4["room"]["version_binding"]["head_verified"])
+
+            # Cancelling a pending `progress --verify-finding` via `open` or `dismissed` allows `return` on an older SHA:
+            sha_c = "cccc33333333cccc33333333cccc33333333cccc"
+            c.send_turn(
+                room_id="r-pend",
+                actor="author",
+                expected_turn_seq=4,
+                action="review",
+                head_commit=sha_c,
+                findings=[{"key": "b2", "status": "addressed", "resolution": "Attempted b2 on C"}],
+                summary_primary="Pushed C",
+                summary_next="Review C",
+            )
+            c.update_progress(
+                room_id="r-pend",
+                actor="reviewer",
+                expected_turn_seq=5,
+                findings=[{"key": "b2", "status": "verified"}],
+            )
+            t6_cancel = c.send_turn(
+                room_id="r-pend",
+                actor="reviewer",
+                expected_turn_seq=5,
+                action="return",
+                reviewed_commit=sha_b,
+                findings=[{"key": "b2", "status": "open", "resolution": "Cancelled premature verify"}],
+                summary_primary="Reopened b2",
+                summary_next="Fix b2",
+            )
+            b2_t6 = {f["key"]: f for f in t6_cancel["room"]["findings"]}["b2"]
+            self.assertEqual(b2_t6["status"], "open")
+            self.assertEqual(b2_t6["verified_commit"], "")
+
+    def test_selective_verified_artifact_keys_reject_mismatched_reviewed_commit(self) -> None:
+        """Review #6 Turn #4 P2: non-empty verified_artifact_keys rejects mismatched reviewed_commit; non-Git & plain return work."""
+        sha_a = "aaaa111122223333444455556666777788889999"
+        sha_b = "bbbb999988887777666655554444333322221111"
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            harness = SwappableServerHarness(Path(tmp_str) / "art_sha.db")
+            self.addCleanup(harness.close)
+            c = harness.client(harness.admin_token)
+
+            p = c.create_project(
+                title="Artifact SHA gate",
+                goal="Ensure code artifact verification matches head_commit",
+                remaining_items=["Stage A", "Stage B"],
+                project_id="p-art-sha",
+                room_id="r-art-sha",
+                artifacts=[
+                    {
+                        "key": "pkg",
+                        "title": "Code package",
+                        "status": "ready",
+                        "summary": "Package ready for review.",
+                    }
+                ],
+                head_commit=sha_a,
+                initial_turn={"action": "review", "summary_primary": "Submitted A", "summary_next": "Review"},
+            )
+            c.send_project_turn(
+                "p-art-sha",
+                "r-art-sha",
+                "reviewer",
+                1,
+                "Found issue on A",
+                "Fix on B",
+                action="return",
+                reviewed_commit=sha_a,
+            )
+            t3 = c.send_project_turn(
+                "p-art-sha",
+                "r-art-sha",
+                "author",
+                2,
+                "Fixed on B",
+                "Verify pkg on B",
+                action="review",
+                head_commit=sha_b,
+            )
+            sv = int(t3["project"]["state_version"])
+
+            # Mismatched `reviewed_commit=sha_a` (and omitted `reviewed_commit` with stale `prior_reviewed_commit=sha_a`)
+            # MUST reject `verified_artifact_keys=["pkg"]` with 409 `commit_mismatch` and keep `pkg` in `ready`!
+            for bad_rc in (sha_a, None):
+                with self.assertRaises(RemoteAPIError) as ctx_art_sha:
+                    c.send_project_turn(
+                        "p-art-sha",
+                        "r-art-sha",
+                        "reviewer",
+                        3,
+                        "Verifying pkg on wrong SHA",
+                        "Return",
+                        action="return",
+                        reviewed_commit=bad_rc,
+                        verified_artifact_keys=["pkg"],
+                        expected_state_version=sv,
+                    )
+                self.assertEqual(ctx_art_sha.exception.status, 409)
+                self.assertEqual(ctx_art_sha.exception.code, "commit_mismatch")
+                self.assertIn(sha_a, ctx_art_sha.exception.message)
+                self.assertIn(sha_b, ctx_art_sha.exception.message)
+
+            p_after = c.get_project("p-art-sha")
+            self.assertEqual(p_after["artifacts"][0]["status"], "ready")
+            self.assertEqual(p_after["state_version"], sv)
+            self.assertEqual(p_after["active_room"]["turn_count"], 3)
+
+            # Ordinary `return` on `sha_a` without `verified_artifact_keys` remains allowed:
+            c.send_project_turn(
+                "p-art-sha",
+                "r-art-sha",
+                "reviewer",
+                3,
+                "Note on A",
+                "Confirm B",
+                action="return",
+                reviewed_commit=sha_a,
+            )
+            c.send_project_turn(
+                "p-art-sha",
+                "r-art-sha",
+                "author",
+                4,
+                "Still on B",
+                "Verify pkg on B",
+                action="review",
+                head_commit=sha_b,
+            )
+
+            # Matching `reviewed_commit=sha_b` promotes `pkg` to `verified`!
+            ok_ver = c.send_project_turn(
+                "p-art-sha",
+                "r-art-sha",
+                "reviewer",
+                5,
+                "Verified pkg on B",
+                "Proceed to Stage B",
+                action="return",
+                reviewed_commit=sha_b,
+                verified_artifact_keys=["pkg"],
+                expected_state_version=sv,
+            )
+            self.assertEqual(ok_ver["project"]["artifacts"][0]["status"], "verified")
+
+            # Non-Git project without `head_commit` promotes `verified_artifact_keys` unchanged:
+            p_doc = c.create_project(
+                title="Non-Git Doc Project",
+                goal="Doc review",
+                remaining_items=["Draft", "Final"],
+                project_id="p-doc-only",
+                room_id="r-doc-only",
+                artifacts=[
+                    {"key": "doc", "title": "Spec", "status": "ready", "summary": "Spec ready."}
+                ],
+                initial_turn={"action": "review", "summary_primary": "Draft", "summary_next": "Review"},
+            )
+            doc_ver = c.send_project_turn(
+                "p-doc-only",
+                "r-doc-only",
+                "reviewer",
+                1,
+                "Spec verified",
+                "Next stage",
+                action="return",
+                verified_artifact_keys=["doc"],
+                expected_state_version=int(p_doc["state_version"]),
+            )
+            self.assertEqual(doc_ver["project"]["artifacts"][0]["status"], "verified")
+
+    def test_cli_rejects_conflicting_findings_and_findings_file_sources_and_documents_hex_sha_help(
+        self,
+    ) -> None:
+        """Review #6 Turn #4 P2: reject simultaneous findings & findings_file in start/progress/send; check hex SHA help."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp_path = Path(tmp_str)
+            harness = SwappableServerHarness(tmp_path / "cli_conf.db")
+            self.addCleanup(harness.close)
+
+            env_patch = patch.dict(
+                os.environ,
+                {
+                    "XREVIEW_CONFIG_DIR": str(tmp_path / "cfg"),
+                    "XREVIEW_STATE_DIR": str(tmp_path / "state"),
+                    "XREVIEW_DISABLE_AUTO_UPDATE": "1",
+                },
+                clear=False,
+            )
+
+            file_findings = tmp_path / "blocker.json"
+            file_findings.write_text(
+                json.dumps([{"key": "b-file", "severity": "blocking", "title": "Blocker in file"}]),
+                encoding="utf-8",
+            )
+
+            # 1. `start` payload with both `findings` (non-blocking) and `findings_file` (blocker) + `action='done'` MUST fail before creating room:
+            start_pf = tmp_path / "start_conflict.json"
+            start_pf.write_text(
+                json.dumps(
+                    {
+                        "title": "Should not create",
+                        "room_id": "r-cli-never",
+                        "action": "done",
+                        "summary": "Done",
+                        "next": "None",
+                        "findings": [{"key": "n-inline", "severity": "non_blocking", "title": "Nit"}],
+                        "findings_file": str(file_findings),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with (
+                env_patch,
+                patch("xreview.cli.ReviewClient", side_effect=lambda *a, **kw: harness.client(harness.admin_token)),
+                self.assertRaises(ValueError) as ctx_start_conf,
+            ):
+                cli.main(["start", "--payload-file", str(start_pf)])
+            self.assertIn("conflicting findings sources", str(ctx_start_conf.exception))
+            with self.assertRaises(RemoteAPIError) as ctx_no_room:
+                harness.client().get_room("r-cli-never")
+            self.assertEqual(ctx_no_room.exception.status, 404)
+
+            # Create a valid room using `findings_file` + additive `--finding` flag (distinct keys allowed):
+            valid_start_pf = tmp_path / "start_valid.json"
+            valid_start_pf.write_text(
+                json.dumps(
+                    {
+                        "title": "Additive findings",
+                        "room_id": "r-cli-ok",
+                        "summary": "S",
+                        "next": "N",
+                        "findings_file": str(file_findings),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            buf_ok = io.StringIO()
+            with (
+                env_patch,
+                patch("xreview.cli.ReviewClient", side_effect=lambda *a, **kw: harness.client(harness.admin_token)),
+                patch("sys.stdout", buf_ok),
+            ):
+                cli.main(
+                    [
+                        "start",
+                        "--payload-file",
+                        str(valid_start_pf),
+                        "--finding",
+                        "n-flag::non_blocking::Added via flag",
+                    ]
+                )
+            created_r = harness.client().get_room("r-cli-ok")
+            self.assertEqual([f["key"] for f in created_r["findings"]], ["b-file", "n-flag"])
+
+            # 2. `progress` and `send` also reject simultaneous `findings` + `findings_file` and `--findings-file` + `findings`:
+            prog_pf = tmp_path / "prog_conflict.json"
+            prog_pf.write_text(
+                json.dumps(
+                    {
+                        "room": "http://127.0.0.1:8765/r/r-cli-ok",
+                        "role": "reviewer",
+                        "expected_seq": 1,
+                        "findings": [{"key": "n-flag", "status": "verified"}],
+                        "findings_file": str(file_findings),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with (
+                env_patch,
+                patch("xreview.cli.ReviewClient", side_effect=lambda *a, **kw: harness.client(harness.admin_token)),
+                self.assertRaises(ValueError),
+            ):
+                cli.main(["progress", "--payload-file", str(prog_pf)])
+
+            send_pf = tmp_path / "send_conflict.json"
+            send_pf.write_text(
+                json.dumps(
+                    {
+                        "room": "http://127.0.0.1:8765/r/r-cli-ok",
+                        "role": "reviewer",
+                        "expected_seq": 1,
+                        "action": "return",
+                        "summary": "S",
+                        "next": "N",
+                        "findings": [{"key": "n-flag", "status": "verified"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with (
+                env_patch,
+                patch("xreview.cli.ReviewClient", side_effect=lambda *a, **kw: harness.client(harness.admin_token)),
+                self.assertRaises(ValueError),
+            ):
+                cli.main(
+                    [
+                        "send",
+                        "--payload-file",
+                        str(send_pf),
+                        "--findings-file",
+                        str(file_findings),
+                    ]
+                )
+
+            # 3. `start --help` and `send --help` advertise hex SHA format without stale 'SHA or ref':
+            for subcmd in ("start", "send"):
+                help_buf = io.StringIO()
+                with patch("sys.stdout", help_buf), self.assertRaises(SystemExit) as ctx_help:
+                    cli.main([subcmd, "--help"])
+                self.assertEqual(ctx_help.exception.code, 0)
+                help_txt = help_buf.getvalue()
+                self.assertNotIn("SHA or ref", help_txt)
+                self.assertIn("hex SHA", help_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

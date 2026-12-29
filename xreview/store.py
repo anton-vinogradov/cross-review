@@ -920,14 +920,17 @@ def _apply_findings_patch(
     eff_head_commit: str = "",
     eff_reviewed_commit: str = "",
     now: float,
-) -> tuple[list[dict[str, Any]], bool]:
+) -> tuple[list[dict[str, Any]], bool, list[str]]:
     by_key: dict[str, dict[str, Any]] = {str(f["key"]): dict(f) for f in prev_findings}
     order: list[str] = [str(f["key"]) for f in prev_findings]
-    patched_keys: set[str] = set()
+    active_pend_seq = (
+        pending_progress_seq
+        if (is_turn_commit and pending_progress_seq is not None)
+        else turn_seq
+    )
 
     for inp in parsed_patch or []:
         key = str(inp["key"])
-        patched_keys.add(key)
         prev = by_key.get(key)
         if prev is None:
             if len(order) >= MAX_FINDINGS:
@@ -1015,20 +1018,12 @@ def _apply_findings_patch(
                     or prev_status != "addressed"
                     or inp["resolution"] is not None
                 )
-                if is_turn_commit:
-                    if explicitly_readdressed:
-                        next_addr_c = eff_head_commit
-                        next_pend_seq = None
-                    else:
-                        next_addr_c = prev_addr_c
-                        next_pend_seq = prev_pend_seq
+                if explicitly_readdressed:
+                    next_addr_c = ""
+                    next_pend_seq = active_pend_seq
                 else:
-                    if explicitly_readdressed:
-                        next_addr_c = ""
-                        next_pend_seq = turn_seq
-                    else:
-                        next_addr_c = prev_addr_c
-                        next_pend_seq = prev_pend_seq
+                    next_addr_c = prev_addr_c
+                    next_pend_seq = prev_pend_seq
             else:
                 if inp["resolution"] is not None:
                     eff_res = str(inp["resolution"])
@@ -1092,20 +1087,12 @@ def _apply_findings_patch(
                     or prev_status != "verified"
                     or inp["resolution"] is not None
                 )
-                if is_turn_commit:
-                    if explicitly_reverified:
-                        next_ver_c = eff_reviewed_commit
-                        next_pend_seq = None
-                    else:
-                        next_ver_c = prev_ver_c
-                        next_pend_seq = prev_pend_seq
+                if explicitly_reverified:
+                    next_ver_c = ""
+                    next_pend_seq = active_pend_seq
                 else:
-                    if explicitly_reverified:
-                        next_ver_c = ""
-                        next_pend_seq = turn_seq
-                    else:
-                        next_ver_c = prev_ver_c
-                        next_pend_seq = prev_pend_seq
+                    next_ver_c = prev_ver_c
+                    next_pend_seq = prev_pend_seq
 
         item_changed = (
             eff_sev != prev_sev
@@ -1134,12 +1121,11 @@ def _apply_findings_patch(
         )
         by_key[key] = updated_item
 
-    if is_turn_commit and pending_progress_seq is not None:
+    bound_keys: list[str] = []
+    if is_turn_commit:
         for key in order:
-            if key in patched_keys:
-                continue
             item = by_key[key]
-            if item.get("pending_commit_seq") != pending_progress_seq:
+            if item.get("pending_commit_seq") != active_pend_seq:
                 continue
             if actor == "developer" and item.get("status") == "addressed":
                 patched = dict(item)
@@ -1148,6 +1134,7 @@ def _apply_findings_patch(
                 patched["updated_turn_seq"] = turn_seq
                 patched["updated_at"] = now
                 by_key[key] = patched
+                bound_keys.append(key)
             elif actor == "reviewer" and item.get("status") == "verified":
                 patched = dict(item)
                 patched["verified_commit"] = eff_reviewed_commit
@@ -1155,9 +1142,10 @@ def _apply_findings_patch(
                 patched["updated_turn_seq"] = turn_seq
                 patched["updated_at"] = now
                 by_key[key] = patched
+                bound_keys.append(key)
 
     next_list = [by_key[k] for k in order]
-    return next_list, (next_list != prev_findings)
+    return next_list, (next_list != prev_findings), bound_keys
 
 
 def _build_findings_summary(findings: list[dict[str, Any]]) -> dict[str, int]:
@@ -1213,58 +1201,42 @@ def _ensure_reviewer_commit_matches_head(
     room_head_commit: str,
     prior_reviewed_commit: str,
     turn_reviewed_commit: str,
-    cur_findings: list[dict[str, Any]],
-    parsed_findings_edit: list[dict[str, Any]] | None,
-    pending_progress_seq: int,
+    verifying_finding_keys: list[str],
+    verifying_artifact_keys: list[str] | None = None,
 ) -> None:
-    patch_by_key = {str(p["key"]): p for p in (parsed_findings_edit or [])}
-    verifying_keys: list[str] = []
-    cur_by_key = {str(f["key"]): f for f in cur_findings}
-
-    for key, p in patch_by_key.items():
-        prev = cur_by_key.get(key)
-        prev_st = str(prev.get("status") or "open") if prev is not None else "open"
-        eff_st = str(p["status"]) if p["status"] is not None else prev_st
-        if eff_st == "verified" and (
-            p["status"] == "verified" or prev_st != "verified" or p["resolution"] is not None
-        ):
-            verifying_keys.append(key)
-
-    for f in cur_findings:
-        key = str(f["key"])
-        if key in patch_by_key:
-            continue
-        if f.get("status") == "verified" and f.get("pending_commit_seq") == pending_progress_seq:
-            verifying_keys.append(key)
-
-    requires_matching_version = (action == "done") or bool(verifying_keys)
+    art_keys = [str(k) for k in (verifying_artifact_keys or []) if str(k)]
+    requires_matching_version = (
+        (action == "done")
+        or bool(verifying_finding_keys)
+        or bool(art_keys)
+    )
     if not requires_matching_version:
         return
 
+    def _describe_op() -> str:
+        if action == "done":
+            return f"approve/close room {room_id!r}"
+        parts: list[str] = []
+        if verifying_finding_keys:
+            parts.append(f"verify finding(s) {', '.join(verifying_finding_keys)}")
+        if art_keys:
+            parts.append(f"verify artifact(s) {', '.join(art_keys)}")
+        return f"{' and '.join(parts)} in room {room_id!r}"
+
     if turn_reviewed_commit:
         if room_head_commit and not _commits_match(room_head_commit, turn_reviewed_commit):
-            op_desc = (
-                f"approve/close room {room_id!r}"
-                if action == "done"
-                else f"verify finding(s) {', '.join(verifying_keys)} in room {room_id!r}"
-            )
             raise ConflictError(
                 "commit_mismatch",
-                f"cannot {op_desc}: reviewer reviewed_commit {turn_reviewed_commit!r} "
+                f"cannot {_describe_op()}: reviewer reviewed_commit {turn_reviewed_commit!r} "
                 f"does not match author's latest head_commit {room_head_commit!r}; "
                 f"inspect {room_head_commit!r} and pass reviewed_commit={room_head_commit!r}",
             )
     elif room_head_commit and prior_reviewed_commit and not _commits_match(
         room_head_commit, prior_reviewed_commit
     ):
-        op_desc = (
-            f"approve/close room {room_id!r}"
-            if action == "done"
-            else f"verify finding(s) {', '.join(verifying_keys)} in room {room_id!r}"
-        )
         raise ConflictError(
             "commit_mismatch",
-            f"cannot {op_desc}: author's latest head_commit is {room_head_commit!r} "
+            f"cannot {_describe_op()}: author's latest head_commit is {room_head_commit!r} "
             f"while reviewer's last reviewed_commit is {prior_reviewed_commit!r}; "
             f"inspect {room_head_commit!r} and pass reviewed_commit={room_head_commit!r}",
         )
@@ -3211,7 +3183,7 @@ class ReviewStore:
         now = self._clock()
         init_findings: list[dict[str, Any]] = []
         if parsed_initial is not None and parsed_init_findings is not None:
-            init_findings, _ = _apply_findings_patch(
+            init_findings, _, _ = _apply_findings_patch(
                 [],
                 parsed_init_findings,
                 actor="developer",
@@ -3966,7 +3938,7 @@ class ReviewStore:
                 reviewer_ver_changed = False
                 next_seq = current_turn_count + 1
                 cur_findings = _load_stored_findings(room_row["findings_json"])
-                next_findings, _ = _apply_findings_patch(
+                next_findings, _, bound_finding_keys = _apply_findings_patch(
                     cur_findings,
                     parsed_findings_edit,
                     actor=actor,
@@ -3977,6 +3949,42 @@ class ReviewStore:
                     eff_reviewed_commit=reviewed_commit,
                     now=now,
                 )
+                if proj_row is not None and actor == "reviewer":
+                    rem_for_rev = [str(x) for x in _safe_json_list(proj_row["remaining_items_json"])]
+                    is_final_rev_done = bool(
+                        action == "done" and next_is_final and len(rem_for_rev) == 0
+                    )
+                    if is_final_rev_done:
+                        _ensure_no_unfinished_artifacts(
+                            cur_artifacts, context="approve final project review"
+                        )
+                    if cleaned_verified_keys is not None or is_final_rev_done:
+                        cur_artifacts, reviewer_ver_changed = _apply_reviewer_artifact_verification(
+                            cur_artifacts,
+                            cleaned_verified_keys,
+                            promote_all_ready=is_final_rev_done,
+                            now=now,
+                        )
+                        if reviewer_ver_changed:
+                            cur_done_rev = [str(x) for x in _safe_json_list(proj_row["done_items_json"])]
+                            cur_def_rev = [
+                                {"item": str(d.get("item", "")), "reason": str(d.get("reason", ""))}
+                                for d in _safe_json_list(proj_row["deferred_items_json"])
+                                if isinstance(d, dict)
+                            ]
+                            next_map_snap_json = json.dumps(
+                                _build_map_snapshot_dict(
+                                    goal=str(proj_row["goal"] or ""),
+                                    goal_spec=str(proj_row["goal_spec"] or ""),
+                                    current_stage=str(proj_row["current_stage"] or ""),
+                                    done_items=cur_done_rev,
+                                    remaining_items=rem_for_rev,
+                                    deferred_items=cur_def_rev,
+                                    artifacts=cur_artifacts,
+                                ),
+                                ensure_ascii=False,
+                                separators=(",", ":"),
+                            )
                 if actor == "reviewer":
                     prior_ver_rows = (
                         conn.execute(
@@ -3998,9 +4006,8 @@ class ReviewStore:
                         room_head_commit=str(prior_vb["head_commit"] or ""),
                         prior_reviewed_commit=str(prior_vb["reviewed_commit"] or ""),
                         turn_reviewed_commit=reviewed_commit,
-                        cur_findings=cur_findings,
-                        parsed_findings_edit=parsed_findings_edit,
-                        pending_progress_seq=current_turn_count,
+                        verifying_finding_keys=bound_finding_keys,
+                        verifying_artifact_keys=cleaned_verified_keys,
                     )
                 if action == "done":
                     _ensure_no_unresolved_blocking_findings(
@@ -4089,43 +4096,6 @@ class ReviewStore:
                         "SELECT * FROM projects WHERE project_id = ?",
                         (room_proj_id,),
                     ).fetchone()
-
-                if proj_row is not None and actor == "reviewer":
-                    rem_for_rev = [str(x) for x in _safe_json_list(proj_row["remaining_items_json"])]
-                    is_final_rev_done = bool(
-                        action == "done" and next_is_final and len(rem_for_rev) == 0
-                    )
-                    if is_final_rev_done:
-                        _ensure_no_unfinished_artifacts(
-                            cur_artifacts, context="approve final project review"
-                        )
-                    if cleaned_verified_keys is not None or is_final_rev_done:
-                        cur_artifacts, reviewer_ver_changed = _apply_reviewer_artifact_verification(
-                            cur_artifacts,
-                            cleaned_verified_keys,
-                            promote_all_ready=is_final_rev_done,
-                            now=now,
-                        )
-                        if reviewer_ver_changed:
-                            cur_done_rev = [str(x) for x in _safe_json_list(proj_row["done_items_json"])]
-                            cur_def_rev = [
-                                {"item": str(d.get("item", "")), "reason": str(d.get("reason", ""))}
-                                for d in _safe_json_list(proj_row["deferred_items_json"])
-                                if isinstance(d, dict)
-                            ]
-                            next_map_snap_json = json.dumps(
-                                _build_map_snapshot_dict(
-                                    goal=str(proj_row["goal"] or ""),
-                                    goal_spec=str(proj_row["goal_spec"] or ""),
-                                    current_stage=str(proj_row["current_stage"] or ""),
-                                    done_items=cur_done_rev,
-                                    remaining_items=rem_for_rev,
-                                    deferred_items=cur_def_rev,
-                                    artifacts=cur_artifacts,
-                                ),
-                                ensure_ascii=False,
-                                separators=(",", ":"),
-                            )
 
                 conn.execute(
                     """
@@ -4609,7 +4579,7 @@ class ReviewStore:
                 next_findings = cur_findings
                 findings_changed = False
                 if parsed_findings_edit is not None:
-                    next_findings, findings_changed = _apply_findings_patch(
+                    next_findings, findings_changed, _ = _apply_findings_patch(
                         cur_findings,
                         parsed_findings_edit,
                         actor=actor,
@@ -5173,7 +5143,7 @@ class ReviewStore:
             _ensure_no_unfinished_artifacts(init_artifacts, context="open final_review")
         init_proj_findings: list[dict[str, Any]] = []
         if parsed_initial is not None and parsed_init_findings is not None:
-            init_proj_findings, _ = _apply_findings_patch(
+            init_proj_findings, _, _ = _apply_findings_patch(
                 [],
                 parsed_init_findings,
                 actor="developer",
@@ -5791,7 +5761,7 @@ class ReviewStore:
         now = self._clock()
         init_rev_findings: list[dict[str, Any]] = []
         if parsed_rev_findings is not None:
-            init_rev_findings, _ = _apply_findings_patch(
+            init_rev_findings, _, _ = _apply_findings_patch(
                 [],
                 parsed_rev_findings,
                 actor="developer",
