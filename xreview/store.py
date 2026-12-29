@@ -54,6 +54,73 @@ ARTIFACT_KEY_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 ARTIFACT_STATUSES = frozenset({"planned", "in_progress", "ready", "verified"})
 UNFINISHED_ARTIFACT_STATUSES = frozenset({"planned", "in_progress"})
 
+MAX_OUTCOMES = 12
+MAX_OUTCOME_TITLE_CHARS = 200
+MAX_OUTCOME_RESULT_CHARS = 400
+MAX_OUTCOME_CHECK_CHARS = 400
+
+MAX_PLAN_STEPS = 80
+MAX_STEP_TITLE_CHARS = 200
+MAX_STEP_TRACK_CHARS = 80
+MAX_STEP_VALUE_CHARS = 360
+MAX_STEP_CHECK_CHARS = 360
+MAX_STEP_EVIDENCE_CHARS = 360
+MAX_STEP_DEFER_REASON_CHARS = 360
+
+STEP_STATUSES = frozenset({"planned", "in_progress", "done", "deferred"})
+UNFINISHED_STEP_STATUSES = frozenset({"planned", "in_progress"})
+STEP_DETAILS = frozenset({"detailed", "sketch"})
+OUTCOME_DERIVED_STATUSES = frozenset(
+    {"done", "awaiting_artifact", "in_progress", "ready", "sketch", "blocked", "deferred"}
+)
+ALLOWED_OUTCOME_INPUT_KEYS = frozenset(
+    {
+        "key",
+        "title",
+        "result",
+        "check",
+        "artifact_keys",
+        "index",
+        "status",
+        "progress_pct",
+        "total_steps",
+        "active_steps",
+        "done_steps",
+        "in_progress_steps",
+        "ready_steps",
+        "blocked_steps",
+        "sketch_steps",
+        "sketch_total_steps",
+        "deferred_steps",
+        "unready_artifact_keys",
+    }
+)
+ALLOWED_STEP_INPUT_KEYS = frozenset(
+    {
+        "key",
+        "outcome_key",
+        "title",
+        "status",
+        "detail",
+        "track",
+        "value",
+        "check",
+        "evidence",
+        "defer_reason",
+        "depends_on",
+        "requires_artifacts",
+        "produces_artifacts",
+        "updated_at",
+        "index",
+        "effective_status",
+        "unmet_step_keys",
+        "deferred_blocker_keys",
+        "unmet_artifact_keys",
+        "external_artifact_keys",
+        "unlocks_step_keys",
+    }
+)
+
 MAX_FINDINGS = 50
 MAX_FINDING_KEY_CHARS = 64
 MAX_FINDING_TITLE_CHARS = 240
@@ -759,6 +826,1219 @@ def _format_artifact_view(art: dict[str, Any], include_content: bool) -> dict[st
     return item
 
 
+def _clean_key_ref_list(value: Any, field_name: str, max_items: int) -> list[str]:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ValidationError(f"{field_name} must be a list of keys")
+    if len(value) > max_items:
+        raise ValidationError(f"{field_name} exceeds maximum of {max_items} keys")
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for idx, raw_key in enumerate(value):
+        if not isinstance(raw_key, str) or not ARTIFACT_KEY_RE.match(raw_key.strip()):
+            raise ValidationError(
+                f"{field_name}[{idx}] must match [A-Za-z0-9._-]{{1,{MAX_ARTIFACT_KEY_CHARS}}}"
+            )
+        key = raw_key.strip()
+        if key in seen:
+            raise ValidationError(f"duplicate key {key!r} in {field_name}")
+        seen.add(key)
+        cleaned.append(key)
+    return cleaned
+
+
+def _parse_outcomes_input(value: Any) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        raise ValidationError("outcomes must be a list of outcome objects")
+    if len(value) == 0:
+        raise ValidationError(
+            "outcomes must contain 1..12 items (pass empty_roadmap=True with replacement map items to clear a structured roadmap)"
+        )
+    if len(value) > MAX_OUTCOMES:
+        raise ValidationError(f"outcomes exceeds maximum of {MAX_OUTCOMES} items")
+    parsed: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    for idx, entry in enumerate(value):
+        if not isinstance(entry, dict):
+            raise ValidationError(f"outcomes[{idx}] must be an object")
+        unknown = sorted(set(entry.keys()) - ALLOWED_OUTCOME_INPUT_KEYS)
+        if unknown:
+            raise ValidationError(f"unknown field(s) in outcomes[{idx}]: {', '.join(unknown)}")
+        raw_key = entry.get("key")
+        if not isinstance(raw_key, str) or not ARTIFACT_KEY_RE.match(raw_key.strip()):
+            raise ValidationError(
+                f"outcomes[{idx}].key must match [A-Za-z0-9._-]{{1,{MAX_ARTIFACT_KEY_CHARS}}}"
+            )
+        key = raw_key.strip()
+        if key in seen_keys:
+            raise ValidationError(f"duplicate outcome key: {key!r}")
+        seen_keys.add(key)
+        title = _clean_required_line(
+            entry.get("title"),
+            f"outcomes[{idx}].title",
+            MAX_OUTCOME_TITLE_CHARS,
+        )
+        result = _clean_required_line(
+            entry.get("result"),
+            f"outcomes[{idx}].result",
+            MAX_OUTCOME_RESULT_CHARS,
+        )
+        check = _clean_required_line(
+            entry.get("check"),
+            f"outcomes[{idx}].check",
+            MAX_OUTCOME_CHECK_CHARS,
+        )
+        artifact_keys = _clean_key_ref_list(
+            entry.get("artifact_keys"),
+            f"outcomes[{idx}].artifact_keys",
+            MAX_ARTIFACTS,
+        )
+        parsed.append(
+            {
+                "key": key,
+                "title": title,
+                "result": result,
+                "check": check,
+                "artifact_keys": artifact_keys,
+            }
+        )
+    return parsed
+
+
+def _parse_steps_input(value: Any) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        raise ValidationError("steps must be a list of step objects")
+    if len(value) == 0:
+        raise ValidationError(
+            "steps must contain 1..80 items (pass empty_roadmap=True with replacement map items to clear a structured roadmap)"
+        )
+    if len(value) > MAX_PLAN_STEPS:
+        raise ValidationError(f"steps exceeds maximum of {MAX_PLAN_STEPS} items")
+    parsed: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    for idx, entry in enumerate(value):
+        if not isinstance(entry, dict):
+            raise ValidationError(f"steps[{idx}] must be an object")
+        unknown = sorted(set(entry.keys()) - ALLOWED_STEP_INPUT_KEYS)
+        if unknown:
+            raise ValidationError(f"unknown field(s) in steps[{idx}]: {', '.join(unknown)}")
+        raw_key = entry.get("key")
+        if not isinstance(raw_key, str) or not ARTIFACT_KEY_RE.match(raw_key.strip()):
+            raise ValidationError(
+                f"steps[{idx}].key must match [A-Za-z0-9._-]{{1,{MAX_ARTIFACT_KEY_CHARS}}}"
+            )
+        key = raw_key.strip()
+        if key in seen_keys:
+            raise ValidationError(f"duplicate step key: {key!r}")
+        seen_keys.add(key)
+
+        raw_okey = entry.get("outcome_key")
+        if not isinstance(raw_okey, str) or not ARTIFACT_KEY_RE.match(raw_okey.strip()):
+            raise ValidationError(
+                f"steps[{idx}].outcome_key must match [A-Za-z0-9._-]{{1,{MAX_ARTIFACT_KEY_CHARS}}}"
+            )
+        outcome_key = raw_okey.strip()
+
+        title = _clean_required_line(
+            entry.get("title"),
+            f"steps[{idx}].title",
+            MAX_STEP_TITLE_CHARS,
+        )
+        raw_status = entry.get("status", "planned")
+        if raw_status is None:
+            raw_status = "planned"
+        if not isinstance(raw_status, str) or raw_status.strip() not in STEP_STATUSES:
+            raise ValidationError(
+                f"steps[{idx}].status must be one of {sorted(STEP_STATUSES)}"
+            )
+        status = raw_status.strip()
+
+        raw_detail = entry.get("detail", "detailed")
+        if raw_detail is None:
+            raw_detail = "detailed"
+        if not isinstance(raw_detail, str) or raw_detail.strip() not in STEP_DETAILS:
+            raise ValidationError(
+                f"steps[{idx}].detail must be one of {sorted(STEP_DETAILS)}"
+            )
+        detail = raw_detail.strip()
+
+        raw_track = _clean_optional_text(
+            entry.get("track"),
+            f"steps[{idx}].track",
+            MAX_STEP_TRACK_CHARS,
+        )
+        track = " ".join(raw_track.split()) if raw_track else ""
+
+        val_txt = _clean_required_line(
+            entry.get("value"),
+            f"steps[{idx}].value",
+            MAX_STEP_VALUE_CHARS,
+        )
+        check_txt = _clean_required_line(
+            entry.get("check"),
+            f"steps[{idx}].check",
+            MAX_STEP_CHECK_CHARS,
+        )
+
+        raw_ev = _clean_optional_text(
+            entry.get("evidence"),
+            f"steps[{idx}].evidence",
+            MAX_STEP_EVIDENCE_CHARS,
+        )
+        evidence = " ".join(raw_ev.split()) if raw_ev else ""
+
+        raw_dr = _clean_optional_text(
+            entry.get("defer_reason"),
+            f"steps[{idx}].defer_reason",
+            MAX_STEP_DEFER_REASON_CHARS,
+        )
+        defer_reason = (" ".join(raw_dr.split()) if raw_dr else "") if status == "deferred" else ""
+
+        depends_on = _clean_key_ref_list(
+            entry.get("depends_on"),
+            f"steps[{idx}].depends_on",
+            MAX_PLAN_STEPS,
+        )
+        requires_artifacts = _clean_key_ref_list(
+            entry.get("requires_artifacts"),
+            f"steps[{idx}].requires_artifacts",
+            MAX_ARTIFACTS,
+        )
+        produces_artifacts = _clean_key_ref_list(
+            entry.get("produces_artifacts"),
+            f"steps[{idx}].produces_artifacts",
+            MAX_ARTIFACTS,
+        )
+        parsed.append(
+            {
+                "key": key,
+                "outcome_key": outcome_key,
+                "title": title,
+                "status": status,
+                "detail": detail,
+                "track": track,
+                "value": val_txt,
+                "check": check_txt,
+                "evidence": evidence,
+                "defer_reason": defer_reason,
+                "depends_on": depends_on,
+                "requires_artifacts": requires_artifacts,
+                "produces_artifacts": produces_artifacts,
+            }
+        )
+    return parsed
+
+
+def _parse_step_updates_input(value: Any) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        raise ValidationError("step_updates must be a list of step patch objects")
+    if len(value) == 0:
+        raise ValidationError("step_updates must contain at least one step patch object")
+    if len(value) > MAX_PLAN_STEPS:
+        raise ValidationError(f"step_updates exceeds maximum of {MAX_PLAN_STEPS} items")
+    parsed: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    for idx, entry in enumerate(value):
+        if not isinstance(entry, dict):
+            raise ValidationError(f"step_updates[{idx}] must be an object")
+        unknown = sorted(set(entry.keys()) - ALLOWED_STEP_INPUT_KEYS)
+        if unknown:
+            raise ValidationError(f"unknown field(s) in step_updates[{idx}]: {', '.join(unknown)}")
+        raw_key = entry.get("key")
+        if not isinstance(raw_key, str) or not ARTIFACT_KEY_RE.match(raw_key.strip()):
+            raise ValidationError(
+                f"step_updates[{idx}].key must match [A-Za-z0-9._-]{{1,{MAX_ARTIFACT_KEY_CHARS}}}"
+            )
+        key = raw_key.strip()
+        if key in seen_keys:
+            raise ValidationError(f"duplicate step key in step_updates: {key!r}")
+        seen_keys.add(key)
+
+        patch: dict[str, Any] = {"key": key}
+        if "outcome_key" in entry and entry["outcome_key"] is not None:
+            raw_okey = entry["outcome_key"]
+            if not isinstance(raw_okey, str) or not ARTIFACT_KEY_RE.match(raw_okey.strip()):
+                raise ValidationError(
+                    f"step_updates[{idx}].outcome_key must match [A-Za-z0-9._-]{{1,{MAX_ARTIFACT_KEY_CHARS}}}"
+                )
+            patch["outcome_key"] = raw_okey.strip()
+        if "title" in entry and entry["title"] is not None:
+            patch["title"] = _clean_required_line(
+                entry["title"],
+                f"step_updates[{idx}].title",
+                MAX_STEP_TITLE_CHARS,
+            )
+        if "status" in entry and entry["status"] is not None:
+            raw_st = entry["status"]
+            if not isinstance(raw_st, str) or raw_st.strip() not in STEP_STATUSES:
+                raise ValidationError(
+                    f"step_updates[{idx}].status must be one of {sorted(STEP_STATUSES)}"
+                )
+            patch["status"] = raw_st.strip()
+        if "detail" in entry and entry["detail"] is not None:
+            raw_det = entry["detail"]
+            if not isinstance(raw_det, str) or raw_det.strip() not in STEP_DETAILS:
+                raise ValidationError(
+                    f"step_updates[{idx}].detail must be one of {sorted(STEP_DETAILS)}"
+                )
+            patch["detail"] = raw_det.strip()
+        if "track" in entry and entry["track"] is not None:
+            raw_tr = _clean_optional_text(
+                entry["track"],
+                f"step_updates[{idx}].track",
+                MAX_STEP_TRACK_CHARS,
+            )
+            patch["track"] = " ".join(raw_tr.split()) if raw_tr else ""
+        if "value" in entry and entry["value"] is not None:
+            patch["value"] = _clean_required_line(
+                entry["value"],
+                f"step_updates[{idx}].value",
+                MAX_STEP_VALUE_CHARS,
+            )
+        if "check" in entry and entry["check"] is not None:
+            patch["check"] = _clean_required_line(
+                entry["check"],
+                f"step_updates[{idx}].check",
+                MAX_STEP_CHECK_CHARS,
+            )
+        if "evidence" in entry and entry["evidence"] is not None:
+            raw_ev = _clean_optional_text(
+                entry["evidence"],
+                f"step_updates[{idx}].evidence",
+                MAX_STEP_EVIDENCE_CHARS,
+            )
+            patch["evidence"] = " ".join(raw_ev.split()) if raw_ev else ""
+        if "defer_reason" in entry and entry["defer_reason"] is not None:
+            raw_dr = _clean_optional_text(
+                entry["defer_reason"],
+                f"step_updates[{idx}].defer_reason",
+                MAX_STEP_DEFER_REASON_CHARS,
+            )
+            patch["defer_reason"] = " ".join(raw_dr.split()) if raw_dr else ""
+        if "depends_on" in entry and entry["depends_on"] is not None:
+            patch["depends_on"] = _clean_key_ref_list(
+                entry["depends_on"],
+                f"step_updates[{idx}].depends_on",
+                MAX_PLAN_STEPS,
+            )
+        if "requires_artifacts" in entry and entry["requires_artifacts"] is not None:
+            patch["requires_artifacts"] = _clean_key_ref_list(
+                entry["requires_artifacts"],
+                f"step_updates[{idx}].requires_artifacts",
+                MAX_ARTIFACTS,
+            )
+        if "produces_artifacts" in entry and entry["produces_artifacts"] is not None:
+            patch["produces_artifacts"] = _clean_key_ref_list(
+                entry["produces_artifacts"],
+                f"step_updates[{idx}].produces_artifacts",
+                MAX_ARTIFACTS,
+            )
+        parsed.append(patch)
+    return parsed
+
+
+def _parse_roadmap_edit_inputs(
+    payload: Mapping[str, Any],
+) -> tuple[
+    list[dict[str, Any]] | None,
+    list[dict[str, Any]] | None,
+    list[dict[str, Any]] | None,
+    bool,
+    bool,
+]:
+    empty_roadmap = False
+    if "empty_roadmap" in payload and payload.get("empty_roadmap") is not None:
+        if not isinstance(payload["empty_roadmap"], bool):
+            raise ValidationError("empty_roadmap must be a boolean")
+        empty_roadmap = payload["empty_roadmap"]
+
+    has_rm_obj = "roadmap" in payload and payload.get("roadmap") is not None
+    has_out = "outcomes" in payload and payload.get("outcomes") is not None
+    has_st = "steps" in payload and payload.get("steps") is not None
+    if has_rm_obj:
+        rm_val = payload["roadmap"]
+        if not isinstance(rm_val, dict):
+            raise ValidationError("roadmap must be an object with 'outcomes' and 'steps'")
+        unknown_rm = sorted(set(rm_val.keys()) - {"outcomes", "steps"})
+        if unknown_rm:
+            raise ValidationError(f"unknown field(s) in roadmap: {', '.join(unknown_rm)}")
+        if has_out or has_st:
+            raise ValidationError("cannot pass both 'roadmap' and top-level 'outcomes'/'steps'")
+        if rm_val.get("outcomes") is None or rm_val.get("steps") is None:
+            raise ValidationError("roadmap object requires both 'outcomes' and 'steps'")
+        outcomes_in: list[dict[str, Any]] | None = _parse_outcomes_input(rm_val["outcomes"])
+        steps_in: list[dict[str, Any]] | None = _parse_steps_input(rm_val["steps"])
+    else:
+        outcomes_in = _parse_outcomes_input(payload["outcomes"]) if has_out else None
+        steps_in = _parse_steps_input(payload["steps"]) if has_st else None
+
+    step_updates_in = (
+        _parse_step_updates_input(payload["step_updates"])
+        if ("step_updates" in payload and payload.get("step_updates") is not None)
+        else None
+    )
+    has_edit = bool(
+        empty_roadmap
+        or outcomes_in is not None
+        or steps_in is not None
+        or step_updates_in is not None
+    )
+    return outcomes_in, steps_in, step_updates_in, empty_roadmap, has_edit
+
+
+def _reject_roadmap_fields(payload: Mapping[str, Any], *, context: str) -> None:
+    present = [
+        k
+        for k in ("roadmap", "outcomes", "steps", "step_updates", "empty_roadmap")
+        if k in payload and payload.get(k) is not None
+    ]
+    if present:
+        raise ValidationError(
+            f"project roadmap fields ({', '.join(present)}) are only supported on projects (/p/<id>), not {context}"
+        )
+
+
+def _load_stored_outcomes(raw: Any) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for entry in _safe_json_list(raw):
+        if not isinstance(entry, dict):
+            continue
+        key = str(entry.get("key") or "").strip()
+        if not key:
+            continue
+        art_keys = [
+            str(k).strip()
+            for k in (entry.get("artifact_keys") or [])
+            if isinstance(k, str) and str(k).strip()
+        ]
+        items.append(
+            {
+                "key": key,
+                "title": str(entry.get("title") or ""),
+                "result": str(entry.get("result") or ""),
+                "check": str(entry.get("check") or ""),
+                "artifact_keys": art_keys,
+            }
+        )
+    return items
+
+
+def _load_stored_steps(raw: Any) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for entry in _safe_json_list(raw):
+        if not isinstance(entry, dict):
+            continue
+        key = str(entry.get("key") or "").strip()
+        if not key:
+            continue
+        status = str(entry.get("status") or "planned").strip()
+        if status not in STEP_STATUSES:
+            status = "planned"
+        detail = str(entry.get("detail") or "detailed").strip()
+        if detail not in STEP_DETAILS:
+            detail = "detailed"
+        items.append(
+            {
+                "key": key,
+                "outcome_key": str(entry.get("outcome_key") or "").strip(),
+                "title": str(entry.get("title") or ""),
+                "status": status,
+                "detail": detail,
+                "track": str(entry.get("track") or ""),
+                "value": str(entry.get("value") or ""),
+                "check": str(entry.get("check") or ""),
+                "evidence": str(entry.get("evidence") or ""),
+                "defer_reason": str(entry.get("defer_reason") or "") if status == "deferred" else "",
+                "depends_on": [
+                    str(k).strip()
+                    for k in (entry.get("depends_on") or [])
+                    if isinstance(k, str) and str(k).strip()
+                ],
+                "requires_artifacts": [
+                    str(k).strip()
+                    for k in (entry.get("requires_artifacts") or [])
+                    if isinstance(k, str) and str(k).strip()
+                ],
+                "produces_artifacts": [
+                    str(k).strip()
+                    for k in (entry.get("produces_artifacts") or [])
+                    if isinstance(k, str) and str(k).strip()
+                ],
+                "updated_at": float(entry.get("updated_at") or 0.0),
+            }
+        )
+    return items
+
+
+_STEP_COMPARABLE_FIELDS = (
+    "outcome_key",
+    "title",
+    "status",
+    "detail",
+    "track",
+    "value",
+    "check",
+    "evidence",
+    "defer_reason",
+    "depends_on",
+    "requires_artifacts",
+    "produces_artifacts",
+)
+
+
+def _apply_full_steps_update(
+    prev_steps: list[dict[str, Any]],
+    parsed_steps: list[dict[str, Any]],
+    now: float,
+) -> list[dict[str, Any]]:
+    prev_by_key = {str(s["key"]): s for s in prev_steps}
+    out: list[dict[str, Any]] = []
+    for inp in parsed_steps:
+        key = str(inp["key"])
+        prev = prev_by_key.get(key)
+        item = dict(inp)
+        if prev is not None and all(item[f] == prev.get(f) for f in _STEP_COMPARABLE_FIELDS):
+            item["updated_at"] = float(prev.get("updated_at") or now)
+        else:
+            item["updated_at"] = now
+        out.append(item)
+    return out
+
+
+def _apply_step_updates_patch(
+    prev_steps: list[dict[str, Any]],
+    step_updates: list[dict[str, Any]],
+    now: float,
+) -> list[dict[str, Any]]:
+    by_key: dict[str, dict[str, Any]] = {str(s["key"]): dict(s) for s in prev_steps}
+    order: list[str] = [str(s["key"]) for s in prev_steps]
+    for patch in step_updates:
+        key = str(patch["key"])
+        prev = by_key.get(key)
+        if prev is None:
+            if len(order) >= MAX_PLAN_STEPS:
+                raise ValidationError(f"steps cannot exceed {MAX_PLAN_STEPS} items")
+            missing_req = [
+                req_f
+                for req_f in ("outcome_key", "title", "value", "check")
+                if req_f not in patch
+            ]
+            if missing_req:
+                raise ValidationError(
+                    f"unknown step key in step_updates: {key!r} "
+                    f"(to append a new step, provide {', '.join(missing_req)})"
+                )
+            eff_status = str(patch.get("status", "planned"))
+            new_item: dict[str, Any] = {
+                "key": key,
+                "outcome_key": str(patch["outcome_key"]),
+                "title": str(patch["title"]),
+                "status": eff_status,
+                "detail": str(patch.get("detail", "detailed")),
+                "track": str(patch.get("track", "")),
+                "value": str(patch["value"]),
+                "check": str(patch["check"]),
+                "evidence": str(patch.get("evidence", "")),
+                "defer_reason": str(patch.get("defer_reason", "")) if eff_status == "deferred" else "",
+                "depends_on": list(patch.get("depends_on", [])),
+                "requires_artifacts": list(patch.get("requires_artifacts", [])),
+                "produces_artifacts": list(patch.get("produces_artifacts", [])),
+                "updated_at": now,
+            }
+            by_key[key] = new_item
+            order.append(key)
+            continue
+
+        prev_status = str(prev.get("status") or "planned")
+        eff_status = str(patch.get("status", prev_status))
+        if "evidence" in patch:
+            eff_evidence = str(patch["evidence"])
+        elif prev_status == "done" and eff_status != "done":
+            eff_evidence = ""
+        else:
+            eff_evidence = str(prev.get("evidence") or "")
+
+        if eff_status == "deferred":
+            eff_defer_reason = (
+                str(patch["defer_reason"])
+                if "defer_reason" in patch
+                else str(prev.get("defer_reason") or "")
+            )
+        else:
+            eff_defer_reason = ""
+
+        merged: dict[str, Any] = {
+            "key": key,
+            "outcome_key": str(patch.get("outcome_key", prev.get("outcome_key") or "")),
+            "title": str(patch.get("title", prev.get("title") or "")),
+            "status": eff_status,
+            "detail": str(patch.get("detail", prev.get("detail") or "detailed")),
+            "track": str(patch.get("track", prev.get("track") or "")),
+            "value": str(patch.get("value", prev.get("value") or "")),
+            "check": str(patch.get("check", prev.get("check") or "")),
+            "evidence": eff_evidence,
+            "defer_reason": eff_defer_reason,
+            "depends_on": list(patch["depends_on"]) if "depends_on" in patch else list(prev.get("depends_on") or []),
+            "requires_artifacts": (
+                list(patch["requires_artifacts"])
+                if "requires_artifacts" in patch
+                else list(prev.get("requires_artifacts") or [])
+            ),
+            "produces_artifacts": (
+                list(patch["produces_artifacts"])
+                if "produces_artifacts" in patch
+                else list(prev.get("produces_artifacts") or [])
+            ),
+        }
+        if all(merged[f] == prev.get(f) for f in _STEP_COMPARABLE_FIELDS):
+            merged["updated_at"] = float(prev.get("updated_at") or now)
+        else:
+            merged["updated_at"] = now
+        by_key[key] = merged
+    return [by_key[k] for k in order]
+
+
+def _empty_roadmap_summary() -> dict[str, Any]:
+    return {
+        "has_roadmap": False,
+        "outcomes_total": 0,
+        "outcomes_done": 0,
+        "outcomes_awaiting_artifact": 0,
+        "outcomes_in_progress": 0,
+        "outcomes_ready": 0,
+        "outcomes_sketch": 0,
+        "outcomes_blocked": 0,
+        "outcomes_deferred": 0,
+        "steps_total": 0,
+        "steps_active": 0,
+        "steps_done": 0,
+        "steps_in_progress": 0,
+        "steps_ready": 0,
+        "steps_blocked": 0,
+        "steps_sketch": 0,
+        "steps_waiting": 0,
+        "steps_deferred": 0,
+        "parallel_tracks_ready": 0,
+        "progress_pct": 0,
+    }
+
+
+def _find_step_graph_cycle(
+    remaining_order: list[str],
+    adj: Mapping[str, list[tuple[str, str]]],
+) -> str:
+    rem_set = set(remaining_order)
+    state: dict[str, int] = {}
+    for start in remaining_order:
+        if state.get(start, 0) != 0:
+            continue
+        frames: list[tuple[str, int]] = [(start, 0)]
+        state[start] = 1
+        stack_nodes: list[str] = [start]
+        stack_labels: list[str] = []
+        while frames:
+            u, idx = frames[-1]
+            neighbors = [(v, lbl) for v, lbl in adj.get(u, []) if v in rem_set]
+            if idx >= len(neighbors):
+                state[u] = 2
+                frames.pop()
+                stack_nodes.pop()
+                if stack_labels:
+                    stack_labels.pop()
+                continue
+            frames[-1] = (u, idx + 1)
+            v, lbl = neighbors[idx]
+            v_st = state.get(v, 0)
+            if v_st == 1:
+                pos = stack_nodes.index(v)
+                cyc_nodes = stack_nodes[pos:]
+                cyc_labels = stack_labels[pos:] + [lbl]
+                parts: list[str] = [cyc_nodes[0]]
+                for step_i, edge_lbl in enumerate(cyc_labels):
+                    nxt = cyc_nodes[step_i + 1] if (step_i + 1) < len(cyc_nodes) else v
+                    via = f" (via artifact {edge_lbl})" if edge_lbl else ""
+                    parts.append(f"{via} -> {nxt}")
+                return "".join(parts)
+            if v_st == 0:
+                state[v] = 1
+                stack_nodes.append(v)
+                stack_labels.append(lbl)
+                frames.append((v, 0))
+    return " -> ".join(remaining_order[:4])
+
+
+def _enrich_roadmap_views(
+    outcomes: list[dict[str, Any]],
+    steps: list[dict[str, Any]],
+    artifacts: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    if not outcomes or not steps:
+        return [], [], _empty_roadmap_summary()
+
+    artifact_by_key = {str(a["key"]): a for a in artifacts if a.get("key")}
+    step_by_key = {str(s["key"]): s for s in steps if s.get("key")}
+    producer_by_artifact: dict[str, str] = {}
+    for s in steps:
+        sk = str(s["key"])
+        for ak in s.get("produces_artifacts") or []:
+            if ak not in producer_by_artifact:
+                producer_by_artifact[ak] = sk
+
+    unlocks_by_step: dict[str, list[str]] = {str(s["key"]): [] for s in steps}
+    for s in steps:
+        vk = str(s["key"])
+        prereq_steps: list[str] = []
+        for u in s.get("depends_on") or []:
+            if u in unlocks_by_step and u not in prereq_steps:
+                prereq_steps.append(u)
+        for ak in s.get("requires_artifacts") or []:
+            prod = producer_by_artifact.get(ak)
+            if prod and prod in unlocks_by_step and prod != vk and prod not in prereq_steps:
+                prereq_steps.append(prod)
+        for u in prereq_steps:
+            unlocks_by_step[u].append(vk)
+
+    steps_view: list[dict[str, Any]] = []
+    for idx, s in enumerate(steps, start=1):
+        sk = str(s["key"])
+        st = str(s.get("status") or "planned")
+        det = str(s.get("detail") or "detailed")
+        deps = [str(u) for u in (s.get("depends_on") or [])]
+        req_arts = [str(ak) for ak in (s.get("requires_artifacts") or [])]
+        prod_arts = [str(ak) for ak in (s.get("produces_artifacts") or [])]
+
+        unmet_steps = [
+            u for u in deps if (u not in step_by_key or str(step_by_key[u].get("status")) != "done")
+        ]
+        def_blockers: list[str] = [
+            u for u in deps if (u in step_by_key and str(step_by_key[u].get("status")) == "deferred")
+        ]
+        unmet_arts = [
+            ak
+            for ak in req_arts
+            if (ak not in artifact_by_key or str(artifact_by_key[ak].get("status")) in UNFINISHED_ARTIFACT_STATUSES)
+        ]
+        for ak in unmet_arts:
+            prod = producer_by_artifact.get(ak)
+            if (
+                prod
+                and prod in step_by_key
+                and str(step_by_key[prod].get("status")) == "deferred"
+                and prod not in def_blockers
+            ):
+                def_blockers.append(prod)
+        ext_arts = [ak for ak in req_arts if ak not in producer_by_artifact]
+
+        if st in ("done", "in_progress", "deferred"):
+            eff_st = st
+        elif unmet_steps or unmet_arts:
+            eff_st = "blocked"
+        elif det == "sketch":
+            eff_st = "sketch"
+        else:
+            eff_st = "ready"
+
+        steps_view.append(
+            {
+                "index": idx,
+                "key": sk,
+                "outcome_key": str(s.get("outcome_key") or ""),
+                "title": str(s.get("title") or ""),
+                "status": st,
+                "effective_status": eff_st,
+                "detail": det,
+                "track": str(s.get("track") or ""),
+                "value": str(s.get("value") or ""),
+                "check": str(s.get("check") or ""),
+                "evidence": str(s.get("evidence") or ""),
+                "defer_reason": str(s.get("defer_reason") or "") if st == "deferred" else "",
+                "depends_on": deps,
+                "requires_artifacts": req_arts,
+                "produces_artifacts": prod_arts,
+                "unmet_step_keys": unmet_steps,
+                "deferred_blocker_keys": def_blockers,
+                "unmet_artifact_keys": unmet_arts,
+                "external_artifact_keys": ext_arts,
+                "unlocks_step_keys": unlocks_by_step.get(sk, []),
+                "updated_at": float(s.get("updated_at") or 0.0),
+            }
+        )
+
+    steps_by_outcome: dict[str, list[dict[str, Any]]] = {str(o["key"]): [] for o in outcomes}
+    for sv in steps_view:
+        ok = sv["outcome_key"]
+        if ok in steps_by_outcome:
+            steps_by_outcome[ok].append(sv)
+
+    outcomes_view: list[dict[str, Any]] = []
+    for o_idx, o in enumerate(outcomes, start=1):
+        ok = str(o["key"])
+        o_arts = [str(ak) for ak in (o.get("artifact_keys") or [])]
+        o_steps = steps_by_outcome.get(ok, [])
+        active_s = [sv for sv in o_steps if sv["status"] != "deferred"]
+        done_s = [sv for sv in active_s if sv["status"] == "done"]
+        in_prog_s = [sv for sv in active_s if sv["status"] == "in_progress"]
+        ready_s = [sv for sv in active_s if sv["effective_status"] == "ready"]
+        sketch_s = [sv for sv in active_s if sv["effective_status"] == "sketch"]
+        blocked_s = [sv for sv in active_s if sv["effective_status"] == "blocked"]
+        deferred_s = [sv for sv in o_steps if sv["status"] == "deferred"]
+        sketch_total = sum(1 for sv in active_s if sv["detail"] == "sketch")
+        unready_o_arts = [
+            ak
+            for ak in o_arts
+            if (ak not in artifact_by_key or str(artifact_by_key[ak].get("status")) in UNFINISHED_ARTIFACT_STATUSES)
+        ]
+
+        if not active_s:
+            o_pct = 0
+            o_status = "deferred"
+        else:
+            o_pct = int(round(100.0 * len(done_s) / len(active_s)))
+            if len(done_s) == len(active_s):
+                o_status = "done" if not unready_o_arts else "awaiting_artifact"
+            elif in_prog_s or done_s:
+                o_status = "in_progress"
+            elif ready_s:
+                o_status = "ready"
+            elif len(sketch_s) == len(active_s):
+                o_status = "sketch"
+            else:
+                o_status = "blocked"
+
+        outcomes_view.append(
+            {
+                "index": o_idx,
+                "key": ok,
+                "title": str(o.get("title") or ""),
+                "result": str(o.get("result") or ""),
+                "check": str(o.get("check") or ""),
+                "artifact_keys": o_arts,
+                "unready_artifact_keys": unready_o_arts,
+                "status": o_status,
+                "progress_pct": o_pct,
+                "total_steps": len(o_steps),
+                "active_steps": len(active_s),
+                "done_steps": len(done_s),
+                "in_progress_steps": len(in_prog_s),
+                "ready_steps": len(ready_s),
+                "blocked_steps": len(blocked_s),
+                "sketch_steps": len(sketch_s),
+                "sketch_total_steps": sketch_total,
+                "deferred_steps": len(deferred_s),
+            }
+        )
+
+    s_active = sum(1 for sv in steps_view if sv["status"] != "deferred")
+    s_done = sum(1 for sv in steps_view if sv["status"] == "done")
+    s_in_prog = sum(1 for sv in steps_view if sv["status"] == "in_progress")
+    s_ready = sum(1 for sv in steps_view if sv["effective_status"] == "ready")
+    s_blocked = sum(1 for sv in steps_view if sv["effective_status"] == "blocked")
+    s_sketch = sum(1 for sv in steps_view if sv["effective_status"] == "sketch")
+    s_deferred = sum(1 for sv in steps_view if sv["status"] == "deferred")
+    active_or_ready_tracks = {
+        (sv["track"] if sv["track"] else f"__step__:{sv['key']}")
+        for sv in steps_view
+        if sv["effective_status"] in ("in_progress", "ready")
+    }
+    total_pct = int(round(100.0 * s_done / s_active)) if s_active > 0 else 0
+
+    summary = {
+        "has_roadmap": True,
+        "outcomes_total": len(outcomes_view),
+        "outcomes_done": sum(1 for ov in outcomes_view if ov["status"] == "done"),
+        "outcomes_awaiting_artifact": sum(
+            1 for ov in outcomes_view if ov["status"] == "awaiting_artifact"
+        ),
+        "outcomes_in_progress": sum(1 for ov in outcomes_view if ov["status"] == "in_progress"),
+        "outcomes_ready": sum(1 for ov in outcomes_view if ov["status"] == "ready"),
+        "outcomes_sketch": sum(1 for ov in outcomes_view if ov["status"] == "sketch"),
+        "outcomes_blocked": sum(1 for ov in outcomes_view if ov["status"] == "blocked"),
+        "outcomes_deferred": sum(1 for ov in outcomes_view if ov["status"] == "deferred"),
+        "steps_total": len(steps_view),
+        "steps_active": s_active,
+        "steps_done": s_done,
+        "steps_in_progress": s_in_prog,
+        "steps_ready": s_ready,
+        "steps_blocked": s_blocked,
+        "steps_sketch": s_sketch,
+        "steps_waiting": s_blocked + s_sketch,
+        "steps_deferred": s_deferred,
+        "parallel_tracks_ready": len(active_or_ready_tracks),
+        "progress_pct": total_pct,
+    }
+    return outcomes_view, steps_view, summary
+
+
+def _validate_and_enrich_roadmap(
+    outcomes: list[dict[str, Any]],
+    steps: list[dict[str, Any]],
+    artifacts: list[dict[str, Any]],
+    *,
+    prev_artifacts: list[dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    if not outcomes and not steps:
+        return [], [], _empty_roadmap_summary()
+    if not outcomes or not steps:
+        raise ValidationError(
+            "structured project roadmap requires both non-empty 'outcomes' (1..12) and 'steps' (1..80)"
+        )
+    if len(outcomes) > MAX_OUTCOMES:
+        raise ValidationError(f"outcomes exceeds maximum of {MAX_OUTCOMES} items")
+    if len(steps) > MAX_PLAN_STEPS:
+        raise ValidationError(f"steps exceeds maximum of {MAX_PLAN_STEPS} items")
+
+    artifact_by_key = {str(a["key"]): a for a in artifacts}
+    outcome_by_key: dict[str, dict[str, Any]] = {}
+    for o in outcomes:
+        ok = str(o["key"])
+        if ok in outcome_by_key:
+            raise ValidationError(f"duplicate outcome key: {ok!r}")
+        for ak in o.get("artifact_keys") or []:
+            if ak not in artifact_by_key:
+                raise ValidationError(
+                    f"outcome {ok!r} references unknown artifact {ak!r} (declare it in project artifacts first)"
+                )
+        outcome_by_key[ok] = o
+
+    step_by_key: dict[str, dict[str, Any]] = {}
+    steps_per_outcome: dict[str, int] = {ok: 0 for ok in outcome_by_key}
+    producer_by_artifact: dict[str, str] = {}
+    for s in steps:
+        sk = str(s["key"])
+        if sk in step_by_key:
+            raise ValidationError(f"duplicate step key: {sk!r}")
+        ok = str(s["outcome_key"])
+        if ok not in outcome_by_key:
+            raise ValidationError(f"step {sk!r} references unknown outcome_key {ok!r}")
+        steps_per_outcome[ok] += 1
+
+        req_arts = list(s.get("requires_artifacts") or [])
+        prod_arts = list(s.get("produces_artifacts") or [])
+        for ak in req_arts:
+            if ak not in artifact_by_key:
+                raise ValidationError(
+                    f"step {sk!r} requires unknown artifact {ak!r} (declare it in project artifacts first)"
+                )
+        overlap = set(req_arts) & set(prod_arts)
+        if overlap:
+            raise ValidationError(
+                f"step {sk!r} cannot both require and produce artifact(s): {', '.join(sorted(overlap))}"
+            )
+        for ak in prod_arts:
+            if ak not in artifact_by_key:
+                raise ValidationError(
+                    f"step {sk!r} produces unknown artifact {ak!r} (declare it in project artifacts first)"
+                )
+            if ak in producer_by_artifact:
+                raise ValidationError(
+                    f"artifact {ak!r} cannot have multiple producer steps ({producer_by_artifact[ak]!r} and {sk!r})"
+                )
+            producer_by_artifact[ak] = sk
+        step_by_key[sk] = s
+
+    empty_outcomes = [ok for ok, cnt in steps_per_outcome.items() if cnt == 0]
+    if empty_outcomes:
+        raise ValidationError(
+            f"every outcome must have at least one step; empty outcome(s): {', '.join(empty_outcomes)}"
+        )
+
+    step_order = [str(s["key"]) for s in steps]
+    adj: dict[str, list[tuple[str, str]]] = {sk: [] for sk in step_order}
+    in_degree: dict[str, int] = {sk: 0 for sk in step_order}
+    seen_edges: set[tuple[str, str]] = set()
+
+    for s in steps:
+        vk = str(s["key"])
+        for u in s.get("depends_on") or []:
+            if u not in step_by_key:
+                raise ValidationError(f"step {vk!r} depends_on unknown step {u!r}")
+            if u == vk:
+                raise ValidationError(f"step {vk!r} cannot depend on itself")
+            if (u, vk) not in seen_edges:
+                seen_edges.add((u, vk))
+                adj[u].append((vk, ""))
+                in_degree[vk] += 1
+        for ak in s.get("requires_artifacts") or []:
+            prod = producer_by_artifact.get(ak)
+            if prod is not None:
+                if prod == vk:
+                    raise ValidationError(f"step {vk!r} has a self-dependency via artifact {ak!r}")
+                if (prod, vk) not in seen_edges:
+                    seen_edges.add((prod, vk))
+                    adj[prod].append((vk, ak))
+                    in_degree[vk] += 1
+
+    queue = [sk for sk in step_order if in_degree[sk] == 0]
+    q_idx = 0
+    while q_idx < len(queue):
+        u = queue[q_idx]
+        q_idx += 1
+        for v, _ in adj[u]:
+            in_degree[v] -= 1
+            if in_degree[v] == 0:
+                queue.append(v)
+
+    if len(queue) < len(step_order):
+        rem_nodes = [sk for sk in step_order if in_degree[sk] > 0]
+        cycle_desc = _find_step_graph_cycle(rem_nodes, adj)
+        raise ValidationError(f"cycle detected in step dependency graph: {cycle_desc}")
+
+    for s in steps:
+        sk = str(s["key"])
+        st = str(s["status"])
+        det = str(s["detail"])
+        if det == "sketch" and st in ("in_progress", "done"):
+            raise ValidationError(
+                f"sketch step {sk!r} cannot enter status {st!r}; refine detail to 'detailed' first"
+            )
+        if st == "done" and not str(s.get("evidence") or "").strip():
+            raise ValidationError(f"step {sk!r} requires non-empty 'evidence' when marked 'done'")
+        if st == "deferred" and not str(s.get("defer_reason") or "").strip():
+            raise ValidationError(
+                f"step {sk!r} requires non-empty 'defer_reason' when marked 'deferred'"
+            )
+
+    if prev_artifacts:
+        prev_ready_keys = {
+            str(a["key"])
+            for a in prev_artifacts
+            if str(a.get("status")) in ("ready", "verified")
+        }
+        for ak in sorted(prev_ready_keys):
+            cur_art = artifact_by_key.get(ak)
+            if cur_art is not None and str(cur_art["status"]) in UNFINISHED_ARTIFACT_STATUSES:
+                holders: list[str] = []
+                for s in steps:
+                    if ak in (s.get("produces_artifacts") or []) and s["status"] == "done":
+                        holders.append(f"{s['key']} (done producer)")
+                    elif ak in (s.get("requires_artifacts") or []) and s["status"] in (
+                        "in_progress",
+                        "done",
+                    ):
+                        holders.append(f"{s['key']} ({s['status']} consumer)")
+                if holders:
+                    raise ConflictError(
+                        "artifact_in_use_by_steps",
+                        (
+                            f"cannot revert artifact {ak!r} to {cur_art['status']!r} while in use by "
+                            f"step(s): {', '.join(holders)}; update those steps in the same request"
+                        ),
+                    )
+
+    for s in steps:
+        sk = str(s["key"])
+        st = str(s["status"])
+        if st in ("in_progress", "done"):
+            unmet_deps = [
+                f"{u} ({step_by_key[u]['status']})"
+                for u in (s.get("depends_on") or [])
+                if step_by_key[u]["status"] != "done"
+            ]
+            unmet_arts = [
+                f"{ak} ({artifact_by_key[ak]['status']})"
+                for ak in (s.get("requires_artifacts") or [])
+                if str(artifact_by_key[ak]["status"]) in UNFINISHED_ARTIFACT_STATUSES
+            ]
+            if unmet_deps or unmet_arts:
+                parts: list[str] = []
+                if unmet_deps:
+                    parts.append(f"depends_on not done: {', '.join(unmet_deps)}")
+                if unmet_arts:
+                    parts.append(f"requires_artifacts not ready: {', '.join(unmet_arts)}")
+                raise ConflictError(
+                    "unmet_step_dependencies",
+                    f"step {sk!r} cannot have status {st!r} with unmet prerequisites ({'; '.join(parts)})",
+                )
+        if st == "done":
+            unprod_arts = [
+                f"{ak} ({artifact_by_key[ak]['status']})"
+                for ak in (s.get("produces_artifacts") or [])
+                if str(artifact_by_key[ak]["status"]) in UNFINISHED_ARTIFACT_STATUSES
+            ]
+            if unprod_arts:
+                raise ConflictError(
+                    "artifact_in_use_by_steps",
+                    (
+                        f"producer step {sk!r} cannot be marked 'done' while its produced artifact(s) "
+                        f"remain unfinished: {', '.join(unprod_arts)}; mark produced artifacts 'ready' "
+                        "in the same or prior update"
+                    ),
+                )
+
+    return _enrich_roadmap_views(outcomes, steps, artifacts)
+
+
+def _derive_legacy_map_from_steps(
+    steps: list[dict[str, Any]],
+) -> tuple[list[str], list[str], list[dict[str, str]]]:
+    done_items = [f"{s['key']} · {s['title']}" for s in steps if s["status"] == "done"]
+    remaining_items = [
+        f"{s['key']} · {s['title']}"
+        for s in steps
+        if s["status"] in ("planned", "in_progress")
+    ]
+    deferred_items = [
+        {"item": f"{s['key']} · {s['title']}", "reason": str(s.get("defer_reason") or "")}
+        for s in steps
+        if s["status"] == "deferred"
+    ]
+    return done_items, remaining_items, deferred_items
+
+
+def _default_stage_from_steps(steps: list[dict[str, Any]], remaining_items: list[str]) -> str:
+    for s in steps:
+        if s.get("status") == "in_progress":
+            return f"{s['key']} · {s['title']}"
+    return remaining_items[0] if remaining_items else ""
+
+
+def _resolve_project_roadmap_mutation(
+    *,
+    cur_outcomes: list[dict[str, Any]],
+    cur_steps: list[dict[str, Any]],
+    cur_artifacts: list[dict[str, Any]],
+    eff_artifacts: list[dict[str, Any]],
+    cur_done: list[str],
+    cur_rem: list[str],
+    cur_def: list[dict[str, str]],
+    outcomes_in: list[dict[str, Any]] | None,
+    steps_in: list[dict[str, Any]] | None,
+    step_updates_in: list[dict[str, Any]] | None,
+    empty_roadmap: bool,
+    done_in: list[str] | None,
+    rem_in: list[str] | None,
+    def_in: list[dict[str, str]] | None,
+    now: float,
+    is_create: bool = False,
+) -> tuple[
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[str],
+    list[str],
+    list[dict[str, str]],
+]:
+    if empty_roadmap:
+        if is_create:
+            raise ValidationError("empty_roadmap cannot be True when creating a new project")
+        if outcomes_in is not None or steps_in is not None or step_updates_in is not None:
+            raise ValidationError(
+                "cannot combine empty_roadmap=True with outcomes, steps, or step_updates"
+            )
+        eff_done = done_in if done_in is not None else []
+        eff_rem = rem_in if rem_in is not None else []
+        eff_def = def_in if def_in is not None else []
+        if not eff_done and not eff_rem and not eff_def:
+            raise ValidationError(
+                "empty_roadmap=True requires non-empty replacement map items "
+                "(remaining_items, done_items, or deferred_items)"
+            )
+        return [], [], eff_done, eff_rem, eff_def
+
+    if is_create and step_updates_in is not None:
+        raise ValidationError(
+            "step_updates cannot be used when creating a new project; pass full 'outcomes' and 'steps'"
+        )
+    if steps_in is not None and step_updates_in is not None:
+        raise ValidationError(
+            "cannot pass both full 'steps' replacement and partial 'step_updates' in the same request"
+        )
+
+    wants_structured = bool(
+        cur_outcomes
+        or cur_steps
+        or outcomes_in is not None
+        or steps_in is not None
+        or step_updates_in is not None
+    )
+    if wants_structured:
+        if done_in is not None or rem_in is not None or def_in is not None:
+            raise ConflictError(
+                "structured_plan_active",
+                (
+                    "project uses a structured roadmap (outcomes + steps); "
+                    "done_items, remaining_items, and deferred_items are derived automatically from steps "
+                    "(omit manual map lists, or pass empty_roadmap=True with replacement lists to switch back)"
+                ),
+            )
+        eff_outcomes = (
+            [dict(o) for o in outcomes_in]
+            if outcomes_in is not None
+            else [dict(o) for o in cur_outcomes]
+        )
+        if steps_in is not None:
+            eff_steps = _apply_full_steps_update(cur_steps, steps_in, now)
+        elif step_updates_in is not None:
+            if not eff_outcomes or not cur_steps:
+                raise ValidationError(
+                    "cannot apply step_updates before initializing structured roadmap (outcomes and steps)"
+                )
+            eff_steps = _apply_step_updates_patch(cur_steps, step_updates_in, now)
+        else:
+            eff_steps = [dict(s) for s in cur_steps]
+
+        if not eff_outcomes or not eff_steps:
+            raise ValidationError(
+                "outcomes and steps must both be provided when initializing a structured project roadmap"
+            )
+        _validate_and_enrich_roadmap(
+            eff_outcomes,
+            eff_steps,
+            eff_artifacts,
+            prev_artifacts=cur_artifacts,
+        )
+        eff_done, eff_rem, eff_def = _derive_legacy_map_from_steps(eff_steps)
+        return eff_outcomes, eff_steps, eff_done, eff_rem, eff_def
+
+    eff_done = done_in if done_in is not None else cur_done
+    eff_rem = rem_in if rem_in is not None else cur_rem
+    eff_def = def_in if def_in is not None else cur_def
+    return [], [], eff_done, eff_rem, eff_def
+
+
+def _ensure_project_ready_for_closure(
+    *,
+    outcomes: list[dict[str, Any]],
+    steps: list[dict[str, Any]],
+    artifacts: list[dict[str, Any]],
+    done_items: list[str],
+    remaining_items: list[str],
+    deferred_items: list[dict[str, str]],
+    context: str,
+) -> None:
+    if outcomes or steps:
+        unfinished_steps = [
+            f"{s['key']} ({s['status']})"
+            for s in steps
+            if str(s.get("status")) in UNFINISHED_STEP_STATUSES
+        ]
+        if unfinished_steps:
+            raise ValidationError(
+                f"cannot {context} while project has unfinished roadmap steps: "
+                f"{', '.join(unfinished_steps)}; complete steps with evidence or defer them with defer_reason"
+            )
+        _ensure_no_unfinished_artifacts(artifacts, context=context)
+        _, _, summary = _enrich_roadmap_views(outcomes, steps, artifacts)
+        if int(summary["steps_done"]) < 1 or int(summary["outcomes_done"]) < 1:
+            raise ValidationError(
+                f"cannot {context}: structured project roadmap requires at least one completed ('done') "
+                "step and at least one completed ('done') outcome (cannot close with all outcomes deferred)"
+            )
+        return
+
+    if not done_items and not remaining_items and not deferred_items:
+        raise ValidationError(
+            f"cannot {context} before project plan (remaining_items) has been initialized"
+        )
+    if len(remaining_items) > 0:
+        raise ValidationError(
+            f"cannot {context}: remaining_items must be empty; move postponed tasks to deferred_items with a reason"
+        )
+    if not done_items and not deferred_items:
+        raise ValidationError("project map must have at least one completed or deferred item")
+    _ensure_no_unfinished_artifacts(artifacts, context=context)
+
+
 def _build_map_snapshot_dict(
     *,
     goal: str,
@@ -768,7 +2048,14 @@ def _build_map_snapshot_dict(
     remaining_items: list[str],
     deferred_items: list[dict[str, str]],
     artifacts: list[dict[str, Any]],
+    outcomes: list[dict[str, Any]] | None = None,
+    steps: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
+    outcomes_view, steps_view, roadmap_summary = _enrich_roadmap_views(
+        outcomes or [],
+        steps or [],
+        artifacts,
+    )
     return {
         "goal": goal,
         "goal_spec": goal_spec,
@@ -777,6 +2064,9 @@ def _build_map_snapshot_dict(
         "remaining_items": remaining_items,
         "deferred_items": deferred_items,
         "artifacts": [_format_artifact_view(a, include_content=False) for a in artifacts],
+        "outcomes": outcomes_view,
+        "steps": steps_view,
+        "roadmap_summary": roadmap_summary,
     }
 
 
@@ -1872,6 +3162,8 @@ class ReviewStore:
                     remaining_items_json TEXT NOT NULL DEFAULT '[]',
                     deferred_items_json TEXT NOT NULL DEFAULT '[]',
                     artifacts_json TEXT NOT NULL DEFAULT '[]',
+                    outcomes_json TEXT NOT NULL DEFAULT '[]',
+                    steps_json TEXT NOT NULL DEFAULT '[]',
                     operator_paused INTEGER NOT NULL DEFAULT 0,
                     pause_reason TEXT NOT NULL DEFAULT '',
                     paused_at REAL,
@@ -2010,6 +3302,10 @@ class ReviewStore:
                 conn.execute("ALTER TABLE projects ADD COLUMN goal_spec TEXT NOT NULL DEFAULT ''")
             if "artifacts_json" not in proj_cols:
                 conn.execute("ALTER TABLE projects ADD COLUMN artifacts_json TEXT NOT NULL DEFAULT '[]'")
+            if "outcomes_json" not in proj_cols:
+                conn.execute("ALTER TABLE projects ADD COLUMN outcomes_json TEXT NOT NULL DEFAULT '[]'")
+            if "steps_json" not in proj_cols:
+                conn.execute("ALTER TABLE projects ADD COLUMN steps_json TEXT NOT NULL DEFAULT '[]'")
             if "operator_paused" not in proj_cols:
                 conn.execute("ALTER TABLE projects ADD COLUMN operator_paused INTEGER NOT NULL DEFAULT 0")
             if "pause_reason" not in proj_cols:
@@ -3173,7 +4469,11 @@ class ReviewStore:
             try:
                 parsed_ms = json.loads(raw_map_snap)
                 if isinstance(parsed_ms, dict):
-                    map_snapshot = parsed_ms
+                    map_snapshot = dict(parsed_ms)
+                    map_snapshot.setdefault("outcomes", [])
+                    map_snapshot.setdefault("steps", [])
+                    if not isinstance(map_snapshot.get("roadmap_summary"), dict):
+                        map_snapshot["roadmap_summary"] = _empty_roadmap_summary()
             except json.JSONDecodeError:
                 map_snapshot = None
 
@@ -3518,6 +4818,21 @@ class ReviewStore:
         artifacts_view = [
             _format_artifact_view(a, include_content=eff_inc_art_content) for a in stored_artifacts
         ]
+        stored_outcomes = (
+            _load_stored_outcomes(proj_row["outcomes_json"])
+            if "outcomes_json" in proj_keys
+            else []
+        )
+        stored_steps = (
+            _load_stored_steps(proj_row["steps_json"])
+            if "steps_json" in proj_keys
+            else []
+        )
+        outcomes_view, steps_view, roadmap_summary = _enrich_roadmap_views(
+            stored_outcomes,
+            stored_steps,
+            stored_artifacts,
+        )
         done_items = [str(x) for x in _safe_json_list(proj_row["done_items_json"])]
         remaining_items = [str(x) for x in _safe_json_list(proj_row["remaining_items_json"])]
         deferred_items = [
@@ -3584,6 +4899,9 @@ class ReviewStore:
             "remaining_items": remaining_items,
             "deferred_items": deferred_items,
             "artifacts": artifacts_view,
+            "outcomes": outcomes_view,
+            "steps": steps_view,
+            "roadmap_summary": roadmap_summary,
             "review_count": int(proj_row["review_count"]),
             "active_room_id": active_room_id,
             "state_version": int(proj_row["state_version"]),
@@ -3642,10 +4960,21 @@ class ReviewStore:
             or "findings" not in snapshot
             or "findings_summary" not in snapshot
             or "version_binding" not in snapshot
+            or (
+                isinstance(snapshot.get("map_snapshot"), dict)
+                and not isinstance(snapshot["map_snapshot"].get("roadmap_summary"), dict)
+            )
         )
         if not include_turns:
             if need_defaults:
                 patched = dict(snapshot)
+                if isinstance(patched.get("map_snapshot"), dict):
+                    ms_short = dict(patched["map_snapshot"])
+                    ms_short.setdefault("outcomes", [])
+                    ms_short.setdefault("steps", [])
+                    if not isinstance(ms_short.get("roadmap_summary"), dict):
+                        ms_short["roadmap_summary"] = _empty_roadmap_summary()
+                    patched["map_snapshot"] = ms_short
                 patched.setdefault("last_operator_msg_id", 0)
                 patched.setdefault("latest_operator_message", None)
                 patched.setdefault("subtask", "")
@@ -3723,6 +5052,13 @@ class ReviewStore:
         hydrated.setdefault("review_number", None)
         hydrated.setdefault("is_final_review", False)
         hydrated.setdefault("map_snapshot", None)
+        if isinstance(hydrated.get("map_snapshot"), dict):
+            ms_full = dict(hydrated["map_snapshot"])
+            ms_full.setdefault("outcomes", [])
+            ms_full.setdefault("steps", [])
+            if not isinstance(ms_full.get("roadmap_summary"), dict):
+                ms_full["roadmap_summary"] = _empty_roadmap_summary()
+            hydrated["map_snapshot"] = ms_full
         hydrated.setdefault("subtask", "")
         hydrated.setdefault(
             "work_state",
@@ -3785,6 +5121,10 @@ class ReviewStore:
         hydrated = dict(proj_snapshot)
         hydrated.setdefault("goal_spec", "")
         hydrated.setdefault("artifacts", [])
+        hydrated.setdefault("outcomes", [])
+        hydrated.setdefault("steps", [])
+        if not isinstance(hydrated.get("roadmap_summary"), dict):
+            hydrated["roadmap_summary"] = _empty_roadmap_summary()
         hydrated.setdefault("operator_paused", False)
         hydrated.setdefault("pause_reason", "")
         hydrated.setdefault("paused_at", None)
@@ -3904,6 +5244,7 @@ class ReviewStore:
     ) -> dict[str, Any]:
         if require_auth:
             self.verify_token(token)
+        _reject_roadmap_fields(payload, context="standalone create_room")
         raw_created_by = payload.get("created_by")
         is_operator_created = False
         if raw_created_by is not None:
@@ -4531,7 +5872,15 @@ class ReviewStore:
                 raise ValidationError("project_id must be a non-empty string")
             expected_proj_id = expected_proj_id.strip()
 
-        has_map_edit = any(
+        (
+            parsed_outcomes_edit,
+            parsed_steps_edit,
+            parsed_step_updates_edit,
+            empty_roadmap_edit,
+            has_roadmap_edit,
+        ) = _parse_roadmap_edit_inputs(payload)
+
+        has_map_edit = has_roadmap_edit or any(
             k in payload and payload.get(k) is not None
             for k in (
                 "goal",
@@ -4656,6 +6005,14 @@ class ReviewStore:
                 map_hash_obj["goal_spec"] = cleaned_goal_spec_edit
             if parsed_artifacts_edit is not None:
                 map_hash_obj["artifacts"] = parsed_artifacts_edit
+            if parsed_outcomes_edit is not None:
+                map_hash_obj["outcomes"] = parsed_outcomes_edit
+            if parsed_steps_edit is not None:
+                map_hash_obj["steps"] = parsed_steps_edit
+            if parsed_step_updates_edit is not None:
+                map_hash_obj["step_updates"] = parsed_step_updates_edit
+            if empty_roadmap_edit:
+                map_hash_obj["empty_roadmap"] = True
             hash_input["map_edit"] = map_hash_obj
         legacy_no_ver_p_hash: str | None = None
         if cleaned_verified_keys is not None:
@@ -4841,13 +6198,25 @@ class ReviewStore:
                     now=now,
                 )
                 if proj_row is not None and actor == "reviewer":
+                    cur_outcomes_rev = _load_stored_outcomes(proj_row["outcomes_json"])
+                    cur_steps_rev = _load_stored_steps(proj_row["steps_json"])
+                    cur_done_rev = [str(x) for x in _safe_json_list(proj_row["done_items_json"])]
                     rem_for_rev = [str(x) for x in _safe_json_list(proj_row["remaining_items_json"])]
-                    is_final_rev_done = bool(
-                        action == "done" and next_is_final and len(rem_for_rev) == 0
-                    )
+                    cur_def_rev = [
+                        {"item": str(d.get("item", "")), "reason": str(d.get("reason", ""))}
+                        for d in _safe_json_list(proj_row["deferred_items_json"])
+                        if isinstance(d, dict)
+                    ]
+                    is_final_rev_done = bool(action == "done" and next_is_final)
                     if is_final_rev_done:
-                        _ensure_no_unfinished_artifacts(
-                            cur_artifacts, context="approve final project review"
+                        _ensure_project_ready_for_closure(
+                            outcomes=cur_outcomes_rev,
+                            steps=cur_steps_rev,
+                            artifacts=cur_artifacts,
+                            done_items=cur_done_rev,
+                            remaining_items=rem_for_rev,
+                            deferred_items=cur_def_rev,
+                            context="approve final project review",
                         )
                     if cleaned_verified_keys is not None or is_final_rev_done:
                         cur_artifacts, reviewer_ver_changed = _apply_reviewer_artifact_verification(
@@ -4857,12 +6226,6 @@ class ReviewStore:
                             now=now,
                         )
                         if reviewer_ver_changed:
-                            cur_done_rev = [str(x) for x in _safe_json_list(proj_row["done_items_json"])]
-                            cur_def_rev = [
-                                {"item": str(d.get("item", "")), "reason": str(d.get("reason", ""))}
-                                for d in _safe_json_list(proj_row["deferred_items_json"])
-                                if isinstance(d, dict)
-                            ]
                             next_map_snap_json = json.dumps(
                                 _build_map_snapshot_dict(
                                     goal=str(proj_row["goal"] or ""),
@@ -4872,6 +6235,8 @@ class ReviewStore:
                                     remaining_items=rem_for_rev,
                                     deferred_items=cur_def_rev,
                                     artifacts=cur_artifacts,
+                                    outcomes=cur_outcomes_rev,
+                                    steps=cur_steps_rev,
                                 ),
                                 ensure_ascii=False,
                                 separators=(",", ":"),
@@ -4918,6 +6283,9 @@ class ReviewStore:
                         for d in _safe_json_list(proj_row["deferred_items_json"])
                         if isinstance(d, dict)
                     ]
+                    cur_outcomes = _load_stored_outcomes(proj_row["outcomes_json"])
+                    cur_steps = _load_stored_steps(proj_row["steps_json"])
+                    prev_artifacts_snap = list(cur_artifacts)
                     eff_goal = (
                         cleaned_goal_edit
                         if cleaned_goal_edit is not None
@@ -4928,9 +6296,6 @@ class ReviewStore:
                         if cleaned_goal_spec_edit is not None
                         else str(proj_row["goal_spec"] or "")
                     )
-                    eff_done = cleaned_done_edit if cleaned_done_edit is not None else cur_done
-                    eff_rem = cleaned_rem_edit if cleaned_rem_edit is not None else cur_rem
-                    eff_def = cleaned_def_edit if cleaned_def_edit is not None else cur_def
                     eff_stage = (
                         cleaned_stage_edit
                         if cleaned_stage_edit is not None
@@ -4940,16 +6305,37 @@ class ReviewStore:
                         cur_artifacts, _ = _apply_author_artifacts_update(
                             cur_artifacts, parsed_artifacts_edit, now
                         )
+                    eff_outcomes, eff_steps, eff_done, eff_rem, eff_def = _resolve_project_roadmap_mutation(
+                        cur_outcomes=cur_outcomes,
+                        cur_steps=cur_steps,
+                        cur_artifacts=prev_artifacts_snap,
+                        eff_artifacts=cur_artifacts,
+                        cur_done=cur_done,
+                        cur_rem=cur_rem,
+                        cur_def=cur_def,
+                        outcomes_in=parsed_outcomes_edit,
+                        steps_in=parsed_steps_edit,
+                        step_updates_in=parsed_step_updates_edit,
+                        empty_roadmap=empty_roadmap_edit,
+                        done_in=cleaned_done_edit,
+                        rem_in=cleaned_rem_edit,
+                        def_in=cleaned_def_edit,
+                        now=now,
+                    )
                     if final_rev_edit is not None:
                         next_is_final = final_rev_edit
-                    if not eff_done and not eff_rem and not eff_def:
+                    if not eff_outcomes and not eff_done and not eff_rem and not eff_def:
                         raise ValidationError("project map cannot have empty done_items and remaining_items")
                     if next_is_final:
-                        if len(eff_rem) > 0:
-                            raise ValidationError(
-                                "final_review requires remaining_items to be empty; move postponed tasks to deferred_items with a reason"
-                            )
-                        _ensure_no_unfinished_artifacts(cur_artifacts, context="set final_review=True")
+                        _ensure_project_ready_for_closure(
+                            outcomes=eff_outcomes,
+                            steps=eff_steps,
+                            artifacts=cur_artifacts,
+                            done_items=eff_done,
+                            remaining_items=eff_rem,
+                            deferred_items=eff_def,
+                            context="set final_review=True",
+                        )
                     next_map_snap_json = json.dumps(
                         _build_map_snapshot_dict(
                             goal=eff_goal,
@@ -4959,6 +6345,8 @@ class ReviewStore:
                             remaining_items=eff_rem,
                             deferred_items=eff_def,
                             artifacts=cur_artifacts,
+                            outcomes=eff_outcomes,
+                            steps=eff_steps,
                         ),
                         ensure_ascii=False,
                         separators=(",", ":"),
@@ -4968,7 +6356,8 @@ class ReviewStore:
                         UPDATE projects
                         SET goal = ?, goal_spec = ?, current_stage = ?,
                             done_items_json = ?, remaining_items_json = ?, deferred_items_json = ?,
-                            artifacts_json = ?, state_version = state_version + 1, updated_at = ?
+                            artifacts_json = ?, outcomes_json = ?, steps_json = ?,
+                            state_version = state_version + 1, updated_at = ?
                         WHERE project_id = ?
                         """,
                         (
@@ -4979,6 +6368,8 @@ class ReviewStore:
                             json.dumps(eff_rem, ensure_ascii=False, separators=(",", ":")),
                             json.dumps(eff_def, ensure_ascii=False, separators=(",", ":")),
                             json.dumps(cur_artifacts, ensure_ascii=False, separators=(",", ":")),
+                            json.dumps(eff_outcomes, ensure_ascii=False, separators=(",", ":")),
+                            json.dumps(eff_steps, ensure_ascii=False, separators=(",", ":")),
                             now,
                             room_proj_id,
                         ),
@@ -5080,12 +6471,10 @@ class ReviewStore:
                             (client_name, room_proj_id),
                         )
                     if action == "done":
-                        rem_now = [str(x) for x in _safe_json_list(proj_row["remaining_items_json"])]
                         is_paused_now = bool(proj_row["operator_paused"])
                         completes_proj = bool(
                             actor == "reviewer"
                             and next_is_final
-                            and len(rem_now) == 0
                             and not is_paused_now
                         )
                         art_json_str = json.dumps(
@@ -5223,7 +6612,15 @@ class ReviewStore:
                 raise ValidationError("project_id must be a non-empty string")
             expected_proj_id = expected_proj_id.strip()
 
-        has_map_edit = any(
+        (
+            parsed_outcomes_edit,
+            parsed_steps_edit,
+            parsed_step_updates_edit,
+            empty_roadmap_edit,
+            has_roadmap_edit,
+        ) = _parse_roadmap_edit_inputs(payload)
+
+        has_map_edit = has_roadmap_edit or any(
             k in payload and payload.get(k) is not None
             for k in (
                 "goal",
@@ -5398,6 +6795,8 @@ class ReviewStore:
                         if isinstance(d, dict)
                     ]
                     cur_artifacts = _load_stored_artifacts(proj_row["artifacts_json"])
+                    cur_outcomes = _load_stored_outcomes(proj_row["outcomes_json"])
+                    cur_steps = _load_stored_steps(proj_row["steps_json"])
                     eff_goal = (
                         cleaned_goal_edit
                         if cleaned_goal_edit is not None
@@ -5408,9 +6807,6 @@ class ReviewStore:
                         if cleaned_goal_spec_edit is not None
                         else str(proj_row["goal_spec"] or "")
                     )
-                    eff_done = cleaned_done_edit if cleaned_done_edit is not None else cur_done
-                    eff_rem = cleaned_rem_edit if cleaned_rem_edit is not None else cur_rem
-                    eff_def = cleaned_def_edit if cleaned_def_edit is not None else cur_def
                     eff_stage = (
                         cleaned_stage_edit
                         if cleaned_stage_edit is not None
@@ -5421,16 +6817,37 @@ class ReviewStore:
                         eff_artifacts, _ = _apply_author_artifacts_update(
                             cur_artifacts, parsed_artifacts_edit, now
                         )
+                    eff_outcomes, eff_steps, eff_done, eff_rem, eff_def = _resolve_project_roadmap_mutation(
+                        cur_outcomes=cur_outcomes,
+                        cur_steps=cur_steps,
+                        cur_artifacts=cur_artifacts,
+                        eff_artifacts=eff_artifacts,
+                        cur_done=cur_done,
+                        cur_rem=cur_rem,
+                        cur_def=cur_def,
+                        outcomes_in=parsed_outcomes_edit,
+                        steps_in=parsed_steps_edit,
+                        step_updates_in=parsed_step_updates_edit,
+                        empty_roadmap=empty_roadmap_edit,
+                        done_in=cleaned_done_edit,
+                        rem_in=cleaned_rem_edit,
+                        def_in=cleaned_def_edit,
+                        now=now,
+                    )
                     if final_rev_edit is not None:
                         next_is_final = final_rev_edit
-                    if not eff_done and not eff_rem and not eff_def:
+                    if not eff_outcomes and not eff_done and not eff_rem and not eff_def:
                         raise ValidationError("project map cannot have empty done_items and remaining_items")
                     if next_is_final:
-                        if len(eff_rem) > 0:
-                            raise ValidationError(
-                                "final_review requires remaining_items to be empty; move postponed tasks to deferred_items with a reason"
-                            )
-                        _ensure_no_unfinished_artifacts(eff_artifacts, context="set final_review=True")
+                        _ensure_project_ready_for_closure(
+                            outcomes=eff_outcomes,
+                            steps=eff_steps,
+                            artifacts=eff_artifacts,
+                            done_items=eff_done,
+                            remaining_items=eff_rem,
+                            deferred_items=eff_def,
+                            context="set final_review=True",
+                        )
                     next_map_snap_json = json.dumps(
                         _build_map_snapshot_dict(
                             goal=eff_goal,
@@ -5440,6 +6857,8 @@ class ReviewStore:
                             remaining_items=eff_rem,
                             deferred_items=eff_def,
                             artifacts=eff_artifacts,
+                            outcomes=eff_outcomes,
+                            steps=eff_steps,
                         ),
                         ensure_ascii=False,
                         separators=(",", ":"),
@@ -5449,7 +6868,8 @@ class ReviewStore:
                         UPDATE projects
                         SET goal = ?, goal_spec = ?, current_stage = ?,
                             done_items_json = ?, remaining_items_json = ?, deferred_items_json = ?,
-                            artifacts_json = ?, state_version = state_version + 1, updated_at = ?
+                            artifacts_json = ?, outcomes_json = ?, steps_json = ?,
+                            state_version = state_version + 1, updated_at = ?
                         WHERE project_id = ?
                         """,
                         (
@@ -5460,6 +6880,8 @@ class ReviewStore:
                             json.dumps(eff_rem, ensure_ascii=False, separators=(",", ":")),
                             json.dumps(eff_def, ensure_ascii=False, separators=(",", ":")),
                             json.dumps(eff_artifacts, ensure_ascii=False, separators=(",", ":")),
+                            json.dumps(eff_outcomes, ensure_ascii=False, separators=(",", ":")),
+                            json.dumps(eff_steps, ensure_ascii=False, separators=(",", ":")),
                             now,
                             room_proj_id,
                         ),
@@ -5814,24 +7236,65 @@ class ReviewStore:
             if has_init_artifacts
             else []
         )
-        done_items = (
+        (
+            parsed_init_outcomes,
+            parsed_init_steps,
+            parsed_init_step_updates,
+            init_empty_roadmap,
+            has_init_roadmap,
+        ) = _parse_roadmap_edit_inputs(payload)
+
+        done_in = (
             _clean_map_items(payload.get("done_items"), "done_items", allow_empty=True)
             if payload.get("done_items") is not None
-            else []
+            else None
         )
-        if is_operator_created and payload.get("remaining_items") is None:
-            remaining_items: list[str] = []
-        else:
-            remaining_items = _clean_map_items(
+        if payload.get("remaining_items") is not None:
+            rem_in: list[str] | None = _clean_map_items(
                 payload.get("remaining_items"),
                 "remaining_items",
                 allow_empty=True,
             )
-        deferred_items = _clean_deferred_items(payload.get("deferred_items"))
+        elif is_operator_created or has_init_roadmap:
+            rem_in = None
+        else:
+            rem_in = _clean_map_items(
+                payload.get("remaining_items"),
+                "remaining_items",
+                allow_empty=True,
+            )
+        def_in = (
+            _clean_deferred_items(payload.get("deferred_items"))
+            if payload.get("deferred_items") is not None
+            else None
+        )
 
         raw_final_rev = payload.get("final_review", False)
         if not isinstance(raw_final_rev, bool):
             raise ValidationError("final_review must be a boolean")
+
+        now = self._clock()
+        init_artifacts, _ = _apply_author_artifacts_update([], parsed_init_artifacts, now)
+        init_outcomes, init_steps, done_items, remaining_items, deferred_items = (
+            _resolve_project_roadmap_mutation(
+                cur_outcomes=[],
+                cur_steps=[],
+                cur_artifacts=[],
+                eff_artifacts=init_artifacts,
+                cur_done=[],
+                cur_rem=[],
+                cur_def=[],
+                outcomes_in=parsed_init_outcomes,
+                steps_in=parsed_init_steps,
+                step_updates_in=parsed_init_step_updates,
+                empty_roadmap=init_empty_roadmap,
+                done_in=done_in,
+                rem_in=rem_in,
+                def_in=def_in,
+                now=now,
+                is_create=True,
+            )
+        )
 
         initial_turn = payload.get("initial_turn")
         if is_operator_created:
@@ -5839,20 +7302,30 @@ class ReviewStore:
                 raise ValidationError("operator-created project cannot include initial_turn")
             if raw_final_rev:
                 raise ValidationError("operator-created project cannot start with final_review=True")
-            if (done_items or deferred_items) and not remaining_items:
+            if init_outcomes and not remaining_items:
+                raise ValidationError(
+                    "initial project roadmap must include at least one planned or in_progress step"
+                )
+            if not init_outcomes and (done_items or deferred_items) and not remaining_items:
                 raise ValidationError(
                     "initial project plan must include at least one item in remaining_items"
                 )
         else:
             if initial_turn is None and not remaining_items:
                 raise ValidationError(
-                    "remaining_items must contain at least one item when starting a project"
+                    "remaining_items (or at least one planned/in_progress roadmap step) is required when starting a project"
                 )
-            if not done_items and not remaining_items and not deferred_items:
+            if not init_outcomes and not done_items and not remaining_items and not deferred_items:
                 raise ValidationError("project map must contain at least one item")
-            if raw_final_rev and len(remaining_items) > 0:
-                raise ValidationError(
-                    "final_review requires remaining_items to be empty; move postponed tasks to deferred_items with a reason"
+            if raw_final_rev:
+                _ensure_project_ready_for_closure(
+                    outcomes=init_outcomes,
+                    steps=init_steps,
+                    artifacts=init_artifacts,
+                    done_items=done_items,
+                    remaining_items=remaining_items,
+                    deferred_items=deferred_items,
+                    context="open final_review",
                 )
 
         raw_init_subtask = _clean_optional_text(
@@ -5874,7 +7347,11 @@ class ReviewStore:
         current_stage = (
             " ".join(raw_stage.split())
             if raw_stage
-            else (remaining_items[0] if remaining_items else "")
+            else (
+                _default_stage_from_steps(init_steps, remaining_items)
+                if init_steps
+                else (remaining_items[0] if remaining_items else "")
+            )
         )
         if is_operator_created:
             raw_dev_client = _clean_optional_text(
@@ -6021,6 +7498,9 @@ class ReviewStore:
             create_hash_fields["goal_spec"] = goal_spec
         if has_init_artifacts:
             create_hash_fields["artifacts"] = parsed_init_artifacts
+        if has_init_roadmap:
+            create_hash_fields["outcomes"] = parsed_init_outcomes
+            create_hash_fields["steps"] = parsed_init_steps
         if initial_message:
             create_hash_fields["initial_message"] = initial_message
             create_hash_fields["initial_message_author"] = init_msg_author
@@ -6028,10 +7508,6 @@ class ReviewStore:
                 create_hash_fields["initial_message_target"] = explicit_init_msg_target
         create_hash = _payload_digest(create_hash_fields)
 
-        now = self._clock()
-        init_artifacts, _ = _apply_author_artifacts_update([], parsed_init_artifacts, now)
-        if raw_final_rev:
-            _ensure_no_unfinished_artifacts(init_artifacts, context="open final_review")
         init_proj_findings: list[dict[str, Any]] = []
         if parsed_initial is not None and parsed_init_findings is not None:
             init_proj_findings, _, _ = _apply_findings_patch(
@@ -6101,9 +7577,10 @@ class ReviewStore:
                         project_id, title, goal, goal_spec, current_stage, developer_client, reviewer_client,
                         status, completed_by, completion_summary,
                         done_items_json, remaining_items_json, deferred_items_json, artifacts_json,
+                        outcomes_json, steps_json,
                         review_count, active_room_id, state_version, event_seq,
                         create_request_id, create_payload_hash, created_at, updated_at, completed_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', NULL, '', ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, NULL)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', NULL, '', ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, NULL)
                     """,
                     (
                         project_id,
@@ -6117,6 +7594,8 @@ class ReviewStore:
                         json.dumps(remaining_items, ensure_ascii=False, separators=(",", ":")),
                         json.dumps(deferred_items, ensure_ascii=False, separators=(",", ":")),
                         json.dumps(init_artifacts, ensure_ascii=False, separators=(",", ":")),
+                        json.dumps(init_outcomes, ensure_ascii=False, separators=(",", ":")),
+                        json.dumps(init_steps, ensure_ascii=False, separators=(",", ":")),
                         1 if room_id is not None else 0,
                         room_id,
                         create_req_id,
@@ -6138,6 +7617,8 @@ class ReviewStore:
                             remaining_items=remaining_items,
                             deferred_items=deferred_items,
                             artifacts=init_artifacts,
+                            outcomes=init_outcomes,
+                            steps=init_steps,
                         ),
                         ensure_ascii=False,
                         separators=(",", ":"),
@@ -6535,10 +8016,24 @@ class ReviewStore:
             raise ValidationError("expected_state_version must be a non-negative integer")
         exp_state_ver = int(raw_exp_ver)
 
-        if payload.get("done_items") is None or payload.get("remaining_items") is None:
-            raise ValidationError("done_items and remaining_items are required when opening a project review")
-        done_items = _clean_map_items(payload.get("done_items"), "done_items", allow_empty=True)
-        remaining_items = _clean_map_items(payload.get("remaining_items"), "remaining_items", allow_empty=True)
+        (
+            parsed_outcomes_in,
+            parsed_steps_in,
+            parsed_step_updates_in,
+            empty_roadmap_in,
+            has_roadmap_in,
+        ) = _parse_roadmap_edit_inputs(payload)
+
+        done_items_in = (
+            _clean_map_items(payload.get("done_items"), "done_items", allow_empty=True)
+            if payload.get("done_items") is not None
+            else None
+        )
+        remaining_items_in = (
+            _clean_map_items(payload.get("remaining_items"), "remaining_items", allow_empty=True)
+            if payload.get("remaining_items") is not None
+            else None
+        )
         has_def = "deferred_items" in payload and payload.get("deferred_items") is not None
         deferred_items_in = _clean_deferred_items(payload.get("deferred_items")) if has_def else None
         goal_in: str | None = (
@@ -6560,10 +8055,6 @@ class ReviewStore:
         raw_final_rev = payload.get("final_review", False)
         if not isinstance(raw_final_rev, bool):
             raise ValidationError("final_review must be a boolean")
-        if raw_final_rev and len(remaining_items) > 0:
-            raise ValidationError(
-                "final_review requires remaining_items to be empty; move postponed tasks to deferred_items with a reason"
-            )
 
         initial_turn = payload.get("initial_turn")
         if not isinstance(initial_turn, dict):
@@ -6635,8 +8126,8 @@ class ReviewStore:
             "title": explicit_title or "",
             "subtask": cleaned_subtask,
             "current_stage": cleaned_stage,
-            "done_items": done_items,
-            "remaining_items": remaining_items,
+            "done_items": done_items_in,
+            "remaining_items": remaining_items_in,
             "deferred_items": deferred_items_in,
             "final_review": raw_final_rev,
             "initial_turn": rev_init_turn_hash,
@@ -6647,6 +8138,15 @@ class ReviewStore:
             req_hash_fields["goal_spec"] = goal_spec_in
         if parsed_artifacts_in is not None:
             req_hash_fields["artifacts"] = parsed_artifacts_in
+        if has_roadmap_in:
+            if parsed_outcomes_in is not None:
+                req_hash_fields["outcomes"] = parsed_outcomes_in
+            if parsed_steps_in is not None:
+                req_hash_fields["steps"] = parsed_steps_in
+            if parsed_step_updates_in is not None:
+                req_hash_fields["step_updates"] = parsed_step_updates_in
+            if empty_roadmap_in:
+                req_hash_fields["empty_roadmap"] = True
         req_hash = _payload_digest(req_hash_fields)
 
         now = self._clock()
@@ -6735,29 +8235,63 @@ class ReviewStore:
                     for d in _safe_json_list(p_row["deferred_items_json"])
                     if isinstance(d, dict)
                 ]
-                was_map_empty = (
-                    not cur_done_before and not cur_rem_before and not cur_def_before
-                )
-                eff_deferred = (
-                    deferred_items_in
-                    if deferred_items_in is not None
-                    else cur_def_before
-                )
-                if was_map_empty and not remaining_items:
-                    raise ValidationError(
-                        "initialize project plan (remaining_items) before opening a final or empty-remaining review"
-                    )
-                if not done_items and not remaining_items and not eff_deferred:
-                    raise ValidationError("project map must contain at least one item")
-
+                cur_outcomes_before = _load_stored_outcomes(p_row["outcomes_json"])
+                cur_steps_before = _load_stored_steps(p_row["steps_json"])
                 cur_artifacts_before = _load_stored_artifacts(p_row["artifacts_json"])
                 eff_artifacts = cur_artifacts_before
                 if parsed_artifacts_in is not None:
                     eff_artifacts, _ = _apply_author_artifacts_update(
                         cur_artifacts_before, parsed_artifacts_in, now
                     )
+
+                eff_outcomes, eff_steps, done_items, remaining_items, eff_deferred = (
+                    _resolve_project_roadmap_mutation(
+                        cur_outcomes=cur_outcomes_before,
+                        cur_steps=cur_steps_before,
+                        cur_artifacts=cur_artifacts_before,
+                        eff_artifacts=eff_artifacts,
+                        cur_done=cur_done_before,
+                        cur_rem=cur_rem_before,
+                        cur_def=cur_def_before,
+                        outcomes_in=parsed_outcomes_in,
+                        steps_in=parsed_steps_in,
+                        step_updates_in=parsed_step_updates_in,
+                        empty_roadmap=empty_roadmap_in,
+                        done_in=done_items_in,
+                        rem_in=remaining_items_in,
+                        def_in=deferred_items_in,
+                        now=now,
+                    )
+                )
+
+                if not eff_outcomes and (done_items_in is None or remaining_items_in is None):
+                    raise ValidationError(
+                        "done_items and remaining_items are required when opening a project review "
+                        "(unless the project uses a structured outcomes+steps roadmap)"
+                    )
+
+                was_map_empty = (
+                    not cur_outcomes_before
+                    and not cur_done_before
+                    and not cur_rem_before
+                    and not cur_def_before
+                )
+                if was_map_empty and not eff_outcomes and not remaining_items:
+                    raise ValidationError(
+                        "initialize project plan (remaining_items) before opening a final or empty-remaining review"
+                    )
+                if not eff_outcomes and not done_items and not remaining_items and not eff_deferred:
+                    raise ValidationError("project map must contain at least one item")
                 if raw_final_rev:
-                    _ensure_no_unfinished_artifacts(eff_artifacts, context="open final_review")
+                    _ensure_project_ready_for_closure(
+                        outcomes=eff_outcomes,
+                        steps=eff_steps,
+                        artifacts=eff_artifacts,
+                        done_items=done_items,
+                        remaining_items=remaining_items,
+                        deferred_items=eff_deferred,
+                        context="open final_review",
+                    )
 
                 if explicit_rid is not None:
                     exists_r = conn.execute(
@@ -6777,9 +8311,12 @@ class ReviewStore:
                 eff_goal_spec = (
                     goal_spec_in if goal_spec_in is not None else str(p_row["goal_spec"] or "")
                 )
-                eff_stage = cleaned_stage or cleaned_subtask or (
-                    remaining_items[0] if remaining_items else (p_row["current_stage"] or "")
+                default_stage = (
+                    _default_stage_from_steps(eff_steps, remaining_items)
+                    if eff_steps
+                    else (remaining_items[0] if remaining_items else "")
                 )
+                eff_stage = cleaned_stage or cleaned_subtask or default_stage or (p_row["current_stage"] or "")
                 eff_subtask = cleaned_subtask or eff_stage
                 room_title = explicit_title or f"{p_row['title']} · Ревью № {next_rev_num}"
                 initial_ball = "reviewer" if act == "review" else "operator_dev"
@@ -6792,6 +8329,8 @@ class ReviewStore:
                         remaining_items=remaining_items,
                         deferred_items=eff_deferred,
                         artifacts=eff_artifacts,
+                        outcomes=eff_outcomes,
+                        steps=eff_steps,
                     ),
                     ensure_ascii=False,
                     separators=(",", ":"),
@@ -6877,7 +8416,8 @@ class ReviewStore:
                     UPDATE projects
                     SET developer_client = ?, goal = ?, goal_spec = ?, current_stage = ?,
                         done_items_json = ?, remaining_items_json = ?, deferred_items_json = ?,
-                        artifacts_json = ?, review_count = ?, active_room_id = ?,
+                        artifacts_json = ?, outcomes_json = ?, steps_json = ?,
+                        review_count = ?, active_room_id = ?,
                         state_version = state_version + 1, updated_at = ?
                     WHERE project_id = ?
                     """,
@@ -6890,6 +8430,8 @@ class ReviewStore:
                         json.dumps(remaining_items, ensure_ascii=False, separators=(",", ":")),
                         json.dumps(eff_deferred, ensure_ascii=False, separators=(",", ":")),
                         json.dumps(eff_artifacts, ensure_ascii=False, separators=(",", ":")),
+                        json.dumps(eff_outcomes, ensure_ascii=False, separators=(",", ":")),
+                        json.dumps(eff_steps, ensure_ascii=False, separators=(",", ":")),
                         next_rev_num,
                         room_id,
                         now,
@@ -7016,6 +8558,13 @@ class ReviewStore:
             if "artifacts" in payload and payload.get("artifacts") is not None
             else None
         )
+        (
+            parsed_outcomes_in,
+            parsed_steps_in,
+            parsed_step_updates_in,
+            empty_roadmap_in,
+            _,
+        ) = _parse_roadmap_edit_inputs(payload)
         explicit_client = _clean_optional_text(
             payload.get("client_name"),
             "client_name",
@@ -7073,7 +8622,11 @@ class ReviewStore:
                     if isinstance(d, dict)
                 ]
                 cur_artifacts = _load_stored_artifacts(p_row["artifacts_json"])
-                was_map_empty = not cur_done and not cur_rem and not cur_def
+                cur_outcomes = _load_stored_outcomes(p_row["outcomes_json"])
+                cur_steps = _load_stored_steps(p_row["steps_json"])
+                was_map_empty = (
+                    not cur_outcomes and not cur_done and not cur_rem and not cur_def
+                )
                 touched_map_lists = (
                     done_in is not None or rem_in is not None or def_in is not None
                 )
@@ -7081,9 +8634,6 @@ class ReviewStore:
                 eff_goal_spec = (
                     goal_spec_in if goal_spec_in is not None else str(p_row["goal_spec"] or "")
                 )
-                eff_done = done_in if done_in is not None else cur_done
-                eff_rem = rem_in if rem_in is not None else cur_rem
-                eff_def = def_in if def_in is not None else cur_def
                 eff_stage = cleaned_stage if has_stage else (p_row["current_stage"] or "")
                 eff_dev = explicit_client or p_row["developer_client"]
                 eff_artifacts = cur_artifacts
@@ -7092,23 +8642,54 @@ class ReviewStore:
                     eff_artifacts, artifacts_changed = _apply_author_artifacts_update(
                         cur_artifacts, parsed_artifacts_in, now
                     )
+                eff_outcomes, eff_steps, eff_done, eff_rem, eff_def = (
+                    _resolve_project_roadmap_mutation(
+                        cur_outcomes=cur_outcomes,
+                        cur_steps=cur_steps,
+                        cur_artifacts=cur_artifacts,
+                        eff_artifacts=eff_artifacts,
+                        cur_done=cur_done,
+                        cur_rem=cur_rem,
+                        cur_def=cur_def,
+                        outcomes_in=parsed_outcomes_in,
+                        steps_in=parsed_steps_in,
+                        step_updates_in=parsed_step_updates_in,
+                        empty_roadmap=empty_roadmap_in,
+                        done_in=done_in,
+                        rem_in=rem_in,
+                        def_in=def_in,
+                        now=now,
+                    )
+                )
 
-                if was_map_empty:
-                    if touched_map_lists and not eff_rem:
-                        raise ValidationError(
-                            "initial project plan must include at least one item in remaining_items"
-                        )
-                elif not eff_done and not eff_rem and not eff_def:
-                    raise ValidationError("project map cannot have empty done_items and remaining_items")
-                if ar_row is not None and bool(ar_row["is_final_review"]) and len(eff_rem) > 0:
-                    raise ValidationError(
-                        "final_review requires remaining_items to be empty; move postponed tasks to deferred_items with a reason"
+                if not has_stage and not eff_stage and eff_steps:
+                    eff_stage = _default_stage_from_steps(eff_steps, eff_rem)
+
+                if not eff_outcomes:
+                    if was_map_empty:
+                        if touched_map_lists and not eff_rem:
+                            raise ValidationError(
+                                "initial project plan must include at least one item in remaining_items"
+                            )
+                    elif not eff_done and not eff_rem and not eff_def:
+                        raise ValidationError("project map cannot have empty done_items and remaining_items")
+                if ar_row is not None and bool(ar_row["is_final_review"]):
+                    _ensure_project_ready_for_closure(
+                        outcomes=eff_outcomes,
+                        steps=eff_steps,
+                        artifacts=eff_artifacts,
+                        done_items=eff_done,
+                        remaining_items=eff_rem,
+                        deferred_items=eff_def,
+                        context="update final_review project map",
                     )
 
+                roadmap_changed = (eff_outcomes != cur_outcomes) or (eff_steps != cur_steps)
                 changed = (
                     eff_goal != str(p_row["goal"] or "")
                     or eff_goal_spec != str(p_row["goal_spec"] or "")
                     or artifacts_changed
+                    or roadmap_changed
                     or eff_done != cur_done
                     or eff_rem != cur_rem
                     or eff_def != cur_def
@@ -7121,7 +8702,8 @@ class ReviewStore:
                         UPDATE projects
                         SET developer_client = ?, goal = ?, goal_spec = ?, current_stage = ?,
                             done_items_json = ?, remaining_items_json = ?, deferred_items_json = ?,
-                            artifacts_json = ?, state_version = state_version + 1, updated_at = ?
+                            artifacts_json = ?, outcomes_json = ?, steps_json = ?,
+                            state_version = state_version + 1, updated_at = ?
                         WHERE project_id = ?
                         """,
                         (
@@ -7133,6 +8715,8 @@ class ReviewStore:
                             json.dumps(eff_rem, ensure_ascii=False, separators=(",", ":")),
                             json.dumps(eff_def, ensure_ascii=False, separators=(",", ":")),
                             json.dumps(eff_artifacts, ensure_ascii=False, separators=(",", ":")),
+                            json.dumps(eff_outcomes, ensure_ascii=False, separators=(",", ":")),
+                            json.dumps(eff_steps, ensure_ascii=False, separators=(",", ":")),
                             now,
                             project_id,
                         ),
@@ -7147,6 +8731,8 @@ class ReviewStore:
                                 remaining_items=eff_rem,
                                 deferred_items=eff_def,
                                 artifacts=eff_artifacts,
+                                outcomes=eff_outcomes,
+                                steps=eff_steps,
                             ),
                             ensure_ascii=False,
                             separators=(",", ":"),
@@ -7200,6 +8786,11 @@ class ReviewStore:
                 "goal_spec",
                 "artifacts",
                 "verified_artifact_keys",
+                "roadmap",
+                "outcomes",
+                "steps",
+                "step_updates",
+                "empty_roadmap",
                 "findings",
                 "base_commit",
                 "head_commit",
@@ -7339,22 +8930,38 @@ class ReviewStore:
                     for d in _safe_json_list(p_row["deferred_items_json"])
                     if isinstance(d, dict)
                 ]
-                if not cur_done and not cur_rem and not cur_def:
-                    raise ValidationError(
-                        "cannot complete project before project plan (remaining_items) has been initialized"
-                    )
-                eff_done = done_in if done_in is not None else cur_done
-                eff_rem = rem_in if rem_in is not None else cur_rem
-                eff_def = def_in if def_in is not None else cur_def
-                if len(eff_rem) > 0:
-                    raise ValidationError(
-                        "remaining_items must be empty to complete project; move unfinished tasks to deferred_items with a reason"
-                    )
-                if not eff_done and not eff_def:
-                    raise ValidationError("project map must have at least one completed or deferred item")
-
+                cur_outcomes = _load_stored_outcomes(p_row["outcomes_json"])
+                cur_steps = _load_stored_steps(p_row["steps_json"])
                 cur_artifacts = _load_stored_artifacts(p_row["artifacts_json"])
-                _ensure_no_unfinished_artifacts(cur_artifacts, context="complete project")
+                if cur_outcomes or cur_steps:
+                    if done_in is not None or rem_in is not None or def_in is not None:
+                        raise ConflictError(
+                            "structured_plan_active",
+                            (
+                                f"project /p/{project_id} uses a structured roadmap (outcomes + steps); "
+                                "done_items, remaining_items, and deferred_items are derived automatically "
+                                "from steps — omit manual map lists when completing the project"
+                            ),
+                        )
+                    eff_done, eff_rem, eff_def = _derive_legacy_map_from_steps(cur_steps)
+                else:
+                    if not cur_done and not cur_rem and not cur_def:
+                        raise ValidationError(
+                            "cannot complete project before project plan (remaining_items) has been initialized"
+                        )
+                    eff_done = done_in if done_in is not None else cur_done
+                    eff_rem = rem_in if rem_in is not None else cur_rem
+                    eff_def = def_in if def_in is not None else cur_def
+
+                _ensure_project_ready_for_closure(
+                    outcomes=cur_outcomes,
+                    steps=cur_steps,
+                    artifacts=cur_artifacts,
+                    done_items=eff_done,
+                    remaining_items=eff_rem,
+                    deferred_items=eff_def,
+                    context="complete project",
+                )
                 if actor == "reviewer":
                     cur_artifacts, _ = _apply_reviewer_artifact_verification(
                         cur_artifacts,

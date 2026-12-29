@@ -667,6 +667,12 @@ class ReviewClient:
             missing.append("artifacts")
         if "project_pause" in required_features and "operator_paused" not in pdict and "project_pause" not in missing:
             missing.append("project_pause")
+        if (
+            "project_roadmap" in required_features
+            and ("outcomes" not in pdict or "steps" not in pdict or "roadmap_summary" not in pdict)
+            and "project_roadmap" not in missing
+        ):
+            missing.append("project_roadmap")
         if "room_findings" in required_features and cand_r and "findings" not in cand_r and "room_findings" not in missing:
             missing.append("room_findings")
         if "version_binding" in required_features and cand_r and "version_binding" not in cand_r and "version_binding" not in missing:
@@ -854,6 +860,10 @@ class ReviewClient:
         goal: str | None = None,
         goal_spec: str | None = None,
         artifacts: list[dict[str, Any]] | None = None,
+        outcomes: list[dict[str, Any]] | None = None,
+        steps: list[dict[str, Any]] | None = None,
+        step_updates: list[dict[str, Any]] | None = None,
+        empty_roadmap: bool = False,
         done_items: list[str] | None = None,
         remaining_items: list[str] | None = None,
         deferred_items: list[dict[str, str]] | None = None,
@@ -866,6 +876,13 @@ class ReviewClient:
             req_caps.add("goal_spec")
         if artifacts is not None:
             req_caps.add("artifacts")
+        if (
+            outcomes is not None
+            or steps is not None
+            or step_updates is not None
+            or bool(empty_roadmap)
+        ):
+            req_caps.add("project_roadmap")
         if findings is not None:
             req_caps.add("room_findings")
         self.ensure_server_supports_features(req_caps, timeout=min(10.0, timeout))
@@ -887,6 +904,14 @@ class ReviewClient:
             payload["goal_spec"] = goal_spec
         if artifacts is not None:
             payload["artifacts"] = artifacts
+        if outcomes is not None:
+            payload["outcomes"] = outcomes
+        if steps is not None:
+            payload["steps"] = steps
+        if step_updates is not None:
+            payload["step_updates"] = step_updates
+        if empty_roadmap:
+            payload["empty_roadmap"] = True
         if findings is not None:
             payload["findings"] = findings
         if done_items is not None:
@@ -927,6 +952,10 @@ class ReviewClient:
         goal_spec: str | None = None,
         artifacts: list[dict[str, Any]] | None = None,
         verified_artifact_keys: list[str] | None = None,
+        outcomes: list[dict[str, Any]] | None = None,
+        steps: list[dict[str, Any]] | None = None,
+        step_updates: list[dict[str, Any]] | None = None,
+        empty_roadmap: bool = False,
         done_items: list[str] | None = None,
         remaining_items: list[str] | None = None,
         deferred_items: list[dict[str, str]] | None = None,
@@ -943,6 +972,13 @@ class ReviewClient:
             req_caps.add("goal_spec")
         if artifacts is not None or verified_artifact_keys is not None:
             req_caps.add("artifacts")
+        if (
+            outcomes is not None
+            or steps is not None
+            or step_updates is not None
+            or bool(empty_roadmap)
+        ):
+            req_caps.add("project_roadmap")
         if findings is not None:
             req_caps.add("room_findings")
         if any(
@@ -978,6 +1014,14 @@ class ReviewClient:
             payload["artifacts"] = artifacts
         if verified_artifact_keys is not None:
             payload["verified_artifact_keys"] = verified_artifact_keys
+        if outcomes is not None:
+            payload["outcomes"] = outcomes
+        if steps is not None:
+            payload["steps"] = steps
+        if step_updates is not None:
+            payload["step_updates"] = step_updates
+        if empty_roadmap:
+            payload["empty_roadmap"] = True
         if findings is not None:
             payload["findings"] = findings
         if base_commit is not None:
@@ -1029,7 +1073,7 @@ class ReviewClient:
         self,
         title: str,
         goal: str,
-        remaining_items: list[str],
+        remaining_items: list[str] | None = None,
         done_items: list[str] | None = None,
         deferred_items: list[dict[str, str]] | None = None,
         current_stage: str | None = None,
@@ -1045,6 +1089,8 @@ class ReviewClient:
         *,
         goal_spec: str | None = None,
         artifacts: list[dict[str, Any]] | None = None,
+        outcomes: list[dict[str, Any]] | None = None,
+        steps: list[dict[str, Any]] | None = None,
         findings: list[dict[str, Any]] | None = None,
         base_commit: str | None = None,
         head_commit: str | None = None,
@@ -1056,6 +1102,8 @@ class ReviewClient:
             req_caps.add("goal_spec")
         if artifacts is not None:
             req_caps.add("artifacts")
+        if outcomes is not None or steps is not None:
+            req_caps.add("project_roadmap")
         if findings is not None or (init_p_is_dict and initial_turn.get("findings") is not None):
             req_caps.add("room_findings")
         if any(
@@ -1076,14 +1124,19 @@ class ReviewClient:
         payload: dict[str, Any] = {
             "title": title,
             "goal": goal,
-            "remaining_items": remaining_items,
             "developer_client": developer_client,
             "final_review": final_review,
         }
+        if remaining_items is not None:
+            payload["remaining_items"] = remaining_items
         if goal_spec is not None:
             payload["goal_spec"] = goal_spec
         if artifacts is not None:
             payload["artifacts"] = artifacts
+        if outcomes is not None:
+            payload["outcomes"] = outcomes
+        if steps is not None:
+            payload["steps"] = steps
         if done_items is not None:
             payload["done_items"] = done_items
         if deferred_items is not None:
@@ -1137,10 +1190,10 @@ class ReviewClient:
         self,
         project_id: str,
         expected_state_version: int,
-        done_items: list[str],
-        remaining_items: list[str],
-        summary_primary: str,
-        summary_next: str,
+        done_items: list[str] | None = None,
+        remaining_items: list[str] | None = None,
+        summary_primary: str = "",
+        summary_next: str = "",
         details: str = "",
         action: str = "review",
         deferred_items: list[dict[str, str]] | None = None,
@@ -1155,6 +1208,10 @@ class ReviewClient:
         goal: str | None = None,
         goal_spec: str | None = None,
         artifacts: list[dict[str, Any]] | None = None,
+        outcomes: list[dict[str, Any]] | None = None,
+        steps: list[dict[str, Any]] | None = None,
+        step_updates: list[dict[str, Any]] | None = None,
+        empty_roadmap: bool = False,
         findings: list[dict[str, Any]] | None = None,
         base_commit: str | None = None,
         head_commit: str | None = None,
@@ -1165,6 +1222,13 @@ class ReviewClient:
             req_caps.add("goal_spec")
         if artifacts is not None:
             req_caps.add("artifacts")
+        if (
+            outcomes is not None
+            or steps is not None
+            or step_updates is not None
+            or bool(empty_roadmap)
+        ):
+            req_caps.add("project_roadmap")
         if findings is not None:
             req_caps.add("room_findings")
         if any(val is not None for val in (base_commit, head_commit, verification)):
@@ -1189,18 +1253,28 @@ class ReviewClient:
             init_turn_dict["findings"] = findings
         payload: dict[str, Any] = {
             "expected_state_version": expected_state_version,
-            "done_items": done_items,
-            "remaining_items": remaining_items,
             "final_review": final_review,
             "request_id": req_id,
             "initial_turn": init_turn_dict,
         }
+        if done_items is not None:
+            payload["done_items"] = done_items
+        if remaining_items is not None:
+            payload["remaining_items"] = remaining_items
         if goal is not None:
             payload["goal"] = goal
         if goal_spec is not None:
             payload["goal_spec"] = goal_spec
         if artifacts is not None:
             payload["artifacts"] = artifacts
+        if outcomes is not None:
+            payload["outcomes"] = outcomes
+        if steps is not None:
+            payload["steps"] = steps
+        if step_updates is not None:
+            payload["step_updates"] = step_updates
+        if empty_roadmap:
+            payload["empty_roadmap"] = True
         if deferred_items is not None:
             payload["deferred_items"] = deferred_items
         if current_stage is not None:
@@ -1237,6 +1311,10 @@ class ReviewClient:
         goal: str | None = None,
         goal_spec: str | None = None,
         artifacts: list[dict[str, Any]] | None = None,
+        outcomes: list[dict[str, Any]] | None = None,
+        steps: list[dict[str, Any]] | None = None,
+        step_updates: list[dict[str, Any]] | None = None,
+        empty_roadmap: bool = False,
         findings: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         req_caps: set[str] = set()
@@ -1244,6 +1322,13 @@ class ReviewClient:
             req_caps.add("goal_spec")
         if artifacts is not None:
             req_caps.add("artifacts")
+        if (
+            outcomes is not None
+            or steps is not None
+            or step_updates is not None
+            or bool(empty_roadmap)
+        ):
+            req_caps.add("project_roadmap")
         if findings is not None:
             req_caps.add("room_findings")
         self.ensure_server_supports_features(req_caps, timeout=min(10.0, timeout))
@@ -1268,6 +1353,14 @@ class ReviewClient:
             payload["goal_spec"] = goal_spec
         if artifacts is not None:
             payload["artifacts"] = artifacts
+        if outcomes is not None:
+            payload["outcomes"] = outcomes
+        if steps is not None:
+            payload["steps"] = steps
+        if step_updates is not None:
+            payload["step_updates"] = step_updates
+        if empty_roadmap:
+            payload["empty_roadmap"] = True
         if findings is not None:
             payload["findings"] = findings
         if done_items is not None:
@@ -1314,6 +1407,10 @@ class ReviewClient:
         goal_spec: str | None = None,
         artifacts: list[dict[str, Any]] | None = None,
         verified_artifact_keys: list[str] | None = None,
+        outcomes: list[dict[str, Any]] | None = None,
+        steps: list[dict[str, Any]] | None = None,
+        step_updates: list[dict[str, Any]] | None = None,
+        empty_roadmap: bool = False,
         findings: list[dict[str, Any]] | None = None,
         base_commit: str | None = None,
         head_commit: str | None = None,
@@ -1325,6 +1422,13 @@ class ReviewClient:
             req_caps.add("goal_spec")
         if artifacts is not None or verified_artifact_keys is not None:
             req_caps.add("artifacts")
+        if (
+            outcomes is not None
+            or steps is not None
+            or step_updates is not None
+            or bool(empty_roadmap)
+        ):
+            req_caps.add("project_roadmap")
         if findings is not None:
             req_caps.add("room_findings")
         if any(
@@ -1361,6 +1465,14 @@ class ReviewClient:
             payload["artifacts"] = artifacts
         if verified_artifact_keys is not None:
             payload["verified_artifact_keys"] = verified_artifact_keys
+        if outcomes is not None:
+            payload["outcomes"] = outcomes
+        if steps is not None:
+            payload["steps"] = steps
+        if step_updates is not None:
+            payload["step_updates"] = step_updates
+        if empty_roadmap:
+            payload["empty_roadmap"] = True
         if findings is not None:
             payload["findings"] = findings
         if base_commit is not None:

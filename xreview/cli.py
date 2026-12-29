@@ -282,6 +282,15 @@ START_PAYLOAD_KEYS = frozenset(
         "artifacts",
         "artifacts_file",
         "empty_artifacts",
+        "roadmap",
+        "roadmap_file",
+        "outcomes",
+        "outcomes_file",
+        "steps",
+        "steps_file",
+        "step_updates",
+        "step_updates_file",
+        "empty_roadmap",
         "findings",
         "findings_file",
         "base_commit",
@@ -344,6 +353,15 @@ PROGRESS_PAYLOAD_KEYS = frozenset(
         "artifacts",
         "artifacts_file",
         "empty_artifacts",
+        "roadmap",
+        "roadmap_file",
+        "outcomes",
+        "outcomes_file",
+        "steps",
+        "steps_file",
+        "step_updates",
+        "step_updates_file",
+        "empty_roadmap",
         "findings",
         "findings_file",
         "subtask",
@@ -377,6 +395,15 @@ SEND_PAYLOAD_KEYS = frozenset(
         "artifacts_file",
         "empty_artifacts",
         "verified_artifact_keys",
+        "roadmap",
+        "roadmap_file",
+        "outcomes",
+        "outcomes_file",
+        "steps",
+        "steps_file",
+        "step_updates",
+        "step_updates_file",
+        "empty_roadmap",
         "findings",
         "findings_file",
         "base_commit",
@@ -1123,6 +1150,269 @@ def _pick_opt_artifacts_list(
     return [dict(item) for item in raw_val]
 
 
+def _parse_step_status_flag(raw: str) -> dict[str, Any]:
+    if "=" not in raw:
+        raise ValueError(
+            f"--step-status must have format 'key=(planned|in_progress)', got {raw!r}"
+        )
+    key_part, st_part = raw.split("=", 1)
+    key = key_part.strip()
+    st = st_part.strip()
+    if not key or not st:
+        raise ValueError(
+            f"--step-status requires non-empty key and status, got {raw!r}"
+        )
+    if st == "done":
+        raise ValueError(
+            f"use --step-done '{key}::<evidence>' when marking step {key!r} as 'done'"
+        )
+    if st == "deferred":
+        raise ValueError(
+            f"use --step-defer '{key}::<reason>' when marking step {key!r} as 'deferred'"
+        )
+    if st not in ("planned", "in_progress"):
+        raise ValueError(
+            f"--step-status status must be 'planned' or 'in_progress' "
+            f"(use --step-done / --step-defer for done/deferred), got {st!r}"
+        )
+    return {"key": key, "status": st}
+
+
+def _parse_step_done_flag(raw: str) -> dict[str, Any]:
+    if "::" not in raw:
+        raise ValueError(f"--step-done must have format 'key::evidence', got {raw!r}")
+    key_part, ev_part = raw.split("::", 1)
+    key = key_part.strip()
+    ev = ev_part.strip()
+    if not key or not ev:
+        raise ValueError(f"--step-done requires non-empty key and evidence, got {raw!r}")
+    return {"key": key, "status": "done", "evidence": ev}
+
+
+def _parse_step_defer_flag(raw: str) -> dict[str, Any]:
+    if "::" not in raw:
+        raise ValueError(f"--step-defer must have format 'key::reason', got {raw!r}")
+    key_part, reason_part = raw.split("::", 1)
+    key = key_part.strip()
+    reason = reason_part.strip()
+    if not key or not reason:
+        raise ValueError(f"--step-defer requires non-empty key and reason, got {raw!r}")
+    return {"key": key, "status": "deferred", "defer_reason": reason}
+
+
+def _unwrap_single_cli_file_arg(raw_arg: Any, flag_name: str) -> str | None:
+    if isinstance(raw_arg, list):
+        if len(raw_arg) > 1:
+            raise ValueError(f"{flag_name} cannot be specified more than once")
+        return raw_arg[0] if raw_arg else None
+    return raw_arg
+
+
+def _load_json_dict_list(file_path: str, source_label: str, item_noun: str) -> list[dict[str, Any]]:
+    if not isinstance(file_path, str) or not file_path.strip():
+        raise ValueError(f"{source_label} must be a non-empty file path")
+    try:
+        parsed = json.loads(Path(file_path).expanduser().read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid JSON in {source_label}: {exc}") from exc
+    if not isinstance(parsed, list) or any(not isinstance(x, dict) for x in parsed):
+        raise ValueError(f"{source_label} must be a JSON array of {item_noun} objects")
+    return [dict(x) for x in parsed]
+
+
+def _pick_opt_roadmap_fields(
+    args: argparse.Namespace,
+    payload: dict[str, Any],
+) -> tuple[
+    list[dict[str, Any]] | None,
+    list[dict[str, Any]] | None,
+    list[dict[str, Any]] | None,
+    bool,
+]:
+    cli_empty = bool(getattr(args, "empty_roadmap", False))
+    pl_empty_raw = payload.get("empty_roadmap")
+    if pl_empty_raw is not None and not isinstance(pl_empty_raw, bool):
+        raise ValueError("payload field 'empty_roadmap' must be a boolean")
+    empty_roadmap = cli_empty or (pl_empty_raw is True)
+
+    cli_rm_file = _unwrap_single_cli_file_arg(getattr(args, "roadmap_file", None), "--roadmap-file")
+    cli_out_file = _unwrap_single_cli_file_arg(getattr(args, "outcomes_file", None), "--outcomes-file")
+    cli_steps_file = _unwrap_single_cli_file_arg(getattr(args, "steps_file", None), "--steps-file")
+    cli_sup_file = _unwrap_single_cli_file_arg(
+        getattr(args, "step_updates_file", None), "--step-updates-file"
+    )
+
+    rm_sources: list[str] = []
+    if cli_rm_file is not None:
+        rm_sources.append("--roadmap-file")
+    if "roadmap" in payload and payload["roadmap"] is not None:
+        rm_sources.append("payload 'roadmap'")
+    if "roadmap_file" in payload and payload["roadmap_file"] is not None:
+        rm_sources.append("payload 'roadmap_file'")
+    if len(rm_sources) > 1:
+        raise ValueError(
+            f"conflicting roadmap sources ({', '.join(rm_sources)}); "
+            "specify at most one of --roadmap-file, 'roadmap', or 'roadmap_file'"
+        )
+
+    out_sources = list(rm_sources)
+    if cli_out_file is not None:
+        out_sources.append("--outcomes-file")
+    if "outcomes" in payload and payload["outcomes"] is not None:
+        out_sources.append("payload 'outcomes'")
+    if "outcomes_file" in payload and payload["outcomes_file"] is not None:
+        out_sources.append("payload 'outcomes_file'")
+    if len(out_sources) > 1:
+        raise ValueError(
+            f"conflicting outcomes sources ({', '.join(out_sources)}); "
+            "specify at most one source for outcomes"
+        )
+
+    steps_sources = list(rm_sources)
+    if cli_steps_file is not None:
+        steps_sources.append("--steps-file")
+    if "steps" in payload and payload["steps"] is not None:
+        steps_sources.append("payload 'steps'")
+    if "steps_file" in payload and payload["steps_file"] is not None:
+        steps_sources.append("payload 'steps_file'")
+    if len(steps_sources) > 1:
+        raise ValueError(
+            f"conflicting steps sources ({', '.join(steps_sources)}); "
+            "specify at most one source for steps"
+        )
+
+    outcomes: list[dict[str, Any]] | None = None
+    steps: list[dict[str, Any]] | None = None
+    if rm_sources:
+        rm_obj: Any
+        rm_label: str
+        if cli_rm_file is not None:
+            if not isinstance(cli_rm_file, str) or not cli_rm_file.strip():
+                raise ValueError("--roadmap-file must be a non-empty file path")
+            rm_label = f"--roadmap-file {cli_rm_file!r}"
+            try:
+                rm_obj = json.loads(Path(cli_rm_file).expanduser().read_text(encoding="utf-8"))
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"invalid JSON in {rm_label}: {exc}") from exc
+        elif "roadmap" in payload and payload["roadmap"] is not None:
+            rm_label = "payload 'roadmap'"
+            rm_obj = payload["roadmap"]
+        else:
+            fval = payload["roadmap_file"]
+            if not isinstance(fval, str) or not fval.strip():
+                raise ValueError("payload field 'roadmap_file' must be a file path string")
+            rm_label = f"roadmap_file {fval!r}"
+            try:
+                rm_obj = json.loads(Path(fval).expanduser().read_text(encoding="utf-8"))
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"invalid JSON in {rm_label}: {exc}") from exc
+
+        if not isinstance(rm_obj, dict):
+            raise ValueError(f"{rm_label} must be a JSON object with 'outcomes' and 'steps'")
+        unknown_rm = sorted(set(rm_obj.keys()) - {"outcomes", "steps"})
+        if unknown_rm:
+            raise ValueError(f"unknown field(s) in {rm_label}: {', '.join(unknown_rm)}")
+        raw_out = rm_obj.get("outcomes")
+        raw_st = rm_obj.get("steps")
+        if not isinstance(raw_out, list) or any(not isinstance(x, dict) for x in raw_out):
+            raise ValueError(f"{rm_label} 'outcomes' must be a JSON array of outcome objects")
+        if not isinstance(raw_st, list) or any(not isinstance(x, dict) for x in raw_st):
+            raise ValueError(f"{rm_label} 'steps' must be a JSON array of step objects")
+        outcomes = [dict(x) for x in raw_out]
+        steps = [dict(x) for x in raw_st]
+    else:
+        if cli_out_file is not None:
+            outcomes = _load_json_dict_list(
+                cli_out_file, f"--outcomes-file {cli_out_file!r}", "outcome"
+            )
+        elif "outcomes" in payload and payload["outcomes"] is not None:
+            raw_o = payload["outcomes"]
+            if not isinstance(raw_o, list) or any(not isinstance(x, dict) for x in raw_o):
+                raise ValueError("outcomes must be a JSON array of outcome objects")
+            outcomes = [dict(x) for x in raw_o]
+        elif "outcomes_file" in payload and payload["outcomes_file"] is not None:
+            fo = payload["outcomes_file"]
+            outcomes = _load_json_dict_list(fo, f"outcomes_file {fo!r}", "outcome")
+
+        if cli_steps_file is not None:
+            steps = _load_json_dict_list(
+                cli_steps_file, f"--steps-file {cli_steps_file!r}", "step"
+            )
+        elif "steps" in payload and payload["steps"] is not None:
+            raw_s = payload["steps"]
+            if not isinstance(raw_s, list) or any(not isinstance(x, dict) for x in raw_s):
+                raise ValueError("steps must be a JSON array of step objects")
+            steps = [dict(x) for x in raw_s]
+        elif "steps_file" in payload and payload["steps_file"] is not None:
+            fs = payload["steps_file"]
+            steps = _load_json_dict_list(fs, f"steps_file {fs!r}", "step")
+
+    sup_sources: list[str] = []
+    if cli_sup_file is not None:
+        sup_sources.append("--step-updates-file")
+    if "step_updates" in payload and payload["step_updates"] is not None:
+        sup_sources.append("payload 'step_updates'")
+    if "step_updates_file" in payload and payload["step_updates_file"] is not None:
+        sup_sources.append("payload 'step_updates_file'")
+    if len(sup_sources) > 1:
+        raise ValueError(
+            f"conflicting step_updates sources ({', '.join(sup_sources)}); "
+            "specify at most one of --step-updates-file, 'step_updates', or 'step_updates_file'"
+        )
+
+    sup_items: list[dict[str, Any]] = []
+    has_sup = False
+    if cli_sup_file is not None:
+        has_sup = True
+        sup_items.extend(
+            _load_json_dict_list(
+                cli_sup_file, f"--step-updates-file {cli_sup_file!r}", "step patch"
+            )
+        )
+    elif "step_updates" in payload and payload["step_updates"] is not None:
+        has_sup = True
+        raw_su = payload["step_updates"]
+        if not isinstance(raw_su, list) or any(not isinstance(x, dict) for x in raw_su):
+            raise ValueError("step_updates must be a JSON array of step patch objects")
+        sup_items.extend(dict(x) for x in raw_su)
+    elif "step_updates_file" in payload and payload["step_updates_file"] is not None:
+        has_sup = True
+        fsu = payload["step_updates_file"]
+        sup_items.extend(_load_json_dict_list(fsu, f"step_updates_file {fsu!r}", "step patch"))
+
+    for raw_ss in getattr(args, "step_statuses", None) or []:
+        has_sup = True
+        sup_items.append(_parse_step_status_flag(raw_ss))
+    for raw_sd in getattr(args, "done_steps", None) or []:
+        has_sup = True
+        sup_items.append(_parse_step_done_flag(raw_sd))
+    for raw_sdf in getattr(args, "deferred_steps", None) or []:
+        has_sup = True
+        sup_items.append(_parse_step_defer_flag(raw_sdf))
+
+    step_updates: list[dict[str, Any]] | None = None
+    if has_sup:
+        seen_sup: set[str] = set()
+        for item in sup_items:
+            k = str(item.get("key") or "").strip()
+            if k:
+                if k in seen_sup:
+                    raise ValueError(f"duplicate step key in step_updates: {k!r}")
+                seen_sup.add(k)
+        step_updates = sup_items
+
+    if steps is not None and step_updates is not None:
+        raise ValueError(
+            "cannot combine full steps/roadmap replacement with incremental step_updates "
+            "(--step-status / --step-done / --step-defer)"
+        )
+    if empty_roadmap and (outcomes is not None or steps is not None or step_updates is not None):
+        raise ValueError(
+            "cannot combine --empty-roadmap (empty_roadmap=true) with outcomes, steps, or step_updates"
+        )
+    return outcomes, steps, step_updates, empty_roadmap
+
+
 def _parse_open_finding_flag(raw: str) -> dict[str, Any]:
     if "::" not in raw:
         raise ValueError(
@@ -1630,6 +1920,7 @@ def cmd_start(args: argparse.Namespace) -> int:
         bool(getattr(args, "empty_artifacts", False)),
         payload,
     )
+    outcomes, steps, step_updates, empty_roadmap = _pick_opt_roadmap_fields(args, payload)
     findings = _pick_opt_findings_patch(args, payload)
     base_commit = _pick_opt_str(getattr(args, "base_commit", None), payload, ("base_commit",))
     head_commit = _pick_opt_str(getattr(args, "head_commit", None), payload, ("head_commit",))
@@ -1696,10 +1987,6 @@ def cmd_start(args: argparse.Namespace) -> int:
             raise ValueError(
                 "--expected-state-version (expected_state_version) is required when opening a review in a project"
             )
-        if done_items is None or remaining_items is None:
-            raise ValueError(
-                "done_items and remaining_items are required when opening a review in a project"
-            )
         if not (summary and next_step):
             raise ValueError(
                 "--summary and --next are required when opening a review in a project"
@@ -1738,6 +2025,14 @@ def cmd_start(args: argparse.Namespace) -> int:
             rev_intent["goal_spec"] = goal_spec
         if artifacts is not None:
             rev_intent["artifacts"] = artifacts
+        if outcomes is not None:
+            rev_intent["outcomes"] = outcomes
+        if steps is not None:
+            rev_intent["steps"] = steps
+        if step_updates is not None:
+            rev_intent["step_updates"] = step_updates
+        if empty_roadmap:
+            rev_intent["empty_roadmap"] = True
         if findings is not None:
             rev_intent["findings"] = findings
         if base_commit is not None:
@@ -1771,6 +2066,10 @@ def cmd_start(args: argparse.Namespace) -> int:
                 goal=goal,
                 goal_spec=goal_spec,
                 artifacts=artifacts,
+                outcomes=outcomes,
+                steps=steps,
+                step_updates=step_updates,
+                empty_roadmap=empty_roadmap,
                 findings=findings,
                 base_commit=base_commit,
                 head_commit=head_commit,
@@ -1855,8 +2154,17 @@ def cmd_start(args: argparse.Namespace) -> int:
     # Branch 2: Create a new project (`--goal` / `"goal"` provided).
     if goal is not None:
         title = _pick_req_str(args.title, payload, ("title",), "--title")
-        if remaining_items is None:
-            raise ValueError("--remaining-item (remaining_items) is required when starting a project")
+        if empty_roadmap:
+            raise ValueError("--empty-roadmap cannot be used when starting a new project")
+        if step_updates is not None:
+            raise ValueError(
+                "step_updates (--step-status / --step-done / --step-defer) cannot be used when creating a new project; pass full outcomes and steps"
+            )
+        has_new_proj_roadmap = outcomes is not None or steps is not None
+        if not has_new_proj_roadmap and remaining_items is None:
+            raise ValueError(
+                "--remaining-item (remaining_items) or --roadmap-file (outcomes + steps) is required when starting a project"
+            )
         if action == "done":
             raise ValueError("starting a project only accepts action 'review' or 'ask_operator'")
         eff_client = client_name or "Antigravity"
@@ -1892,9 +2200,9 @@ def cmd_start(args: argparse.Namespace) -> int:
             "subtask": subtask or "",
             "client": eff_client,
             "reviewer": reviewer_name,
-            "done_items": done_items or [],
+            "done_items": done_items if has_new_proj_roadmap else (done_items or []),
             "remaining_items": remaining_items,
-            "deferred_items": deferred_items or [],
+            "deferred_items": deferred_items if has_new_proj_roadmap else (deferred_items or []),
             "final_review": final_review,
             "initial_turn": initial_turn_proj,
             "session": session_id,
@@ -1903,6 +2211,10 @@ def cmd_start(args: argparse.Namespace) -> int:
             proj_intent["goal_spec"] = goal_spec
         if artifacts is not None:
             proj_intent["artifacts"] = artifacts
+        if outcomes is not None:
+            proj_intent["outcomes"] = outcomes
+        if steps is not None:
+            proj_intent["steps"] = steps
         if findings is not None:
             proj_intent["findings"] = findings
         if base_commit is not None:
@@ -1934,6 +2246,8 @@ def cmd_start(args: argparse.Namespace) -> int:
                 deferred_items=deferred_items,
                 goal_spec=goal_spec,
                 artifacts=artifacts,
+                outcomes=outcomes,
+                steps=steps,
                 findings=findings,
                 base_commit=base_commit,
                 head_commit=head_commit,
@@ -2035,20 +2349,27 @@ def cmd_start(args: argparse.Namespace) -> int:
         getattr(args, "final_review", None) is not None
         or ("final_review" in payload and payload["final_review"] is not None)
     )
-    has_project_only_fields = any(
-        val is not None
-        for val in (
-            project_id_opt,
-            goal_spec,
-            artifacts,
-            current_stage,
-            review_title,
-            done_items,
-            remaining_items,
-            deferred_items,
-            expected_state_ver,
+    has_project_only_fields = (
+        empty_roadmap
+        or has_explicit_final_rev
+        or any(
+            val is not None
+            for val in (
+                project_id_opt,
+                goal_spec,
+                artifacts,
+                outcomes,
+                steps,
+                step_updates,
+                current_stage,
+                review_title,
+                done_items,
+                remaining_items,
+                deferred_items,
+                expected_state_ver,
+            )
         )
-    ) or has_explicit_final_rev
+    )
     if has_project_only_fields:
         if expected_state_ver is not None:
             raise ValueError(
@@ -2534,6 +2855,7 @@ def cmd_progress(args: argparse.Namespace) -> int:
         bool(getattr(args, "empty_artifacts", False)),
         payload,
     )
+    outcomes, steps, step_updates, empty_roadmap = _pick_opt_roadmap_fields(args, payload)
     findings_prog = _pick_opt_findings_patch(args, payload)
     explicit_room_id = _pick_opt_str(getattr(args, "room_id", None), payload, ("room_id",))
     expected_state_ver = _pick_opt_int(
@@ -2610,6 +2932,10 @@ def cmd_progress(args: argparse.Namespace) -> int:
             goal=goal,
             goal_spec=goal_spec,
             artifacts=artifacts,
+            outcomes=outcomes,
+            steps=steps,
+            step_updates=step_updates,
+            empty_roadmap=empty_roadmap,
             findings=findings_prog,
             done_items=done_items,
             remaining_items=remaining_items,
@@ -2669,6 +2995,10 @@ def cmd_progress(args: argparse.Namespace) -> int:
         goal=goal,
         goal_spec=goal_spec,
         artifacts=artifacts,
+        outcomes=outcomes,
+        steps=steps,
+        step_updates=step_updates,
+        empty_roadmap=empty_roadmap,
         findings=findings_prog,
         done_items=done_items,
         remaining_items=remaining_items,
@@ -2757,6 +3087,7 @@ def cmd_send(args: argparse.Namespace) -> int:
         payload,
         "verified_artifact_keys",
     )
+    outcomes, steps, step_updates, empty_roadmap = _pick_opt_roadmap_fields(args, payload)
     findings = _pick_opt_findings_patch(args, payload)
     base_commit = _pick_opt_str(getattr(args, "base_commit", None), payload, ("base_commit",))
     head_commit = _pick_opt_str(getattr(args, "head_commit", None), payload, ("head_commit",))
@@ -2834,6 +3165,10 @@ def cmd_send(args: argparse.Namespace) -> int:
                 ("goal_spec", goal_spec),
                 ("artifacts", artifacts),
                 ("verified_artifact_keys", verified_artifact_keys),
+                ("outcomes", outcomes),
+                ("steps", steps),
+                ("step_updates", step_updates),
+                ("empty_roadmap", True if empty_roadmap else None),
                 ("findings", findings),
                 ("base_commit", base_commit),
                 ("head_commit", head_commit),
@@ -2944,7 +3279,7 @@ def cmd_send(args: argparse.Namespace) -> int:
         )
     )
 
-    has_map_fields = any(
+    has_map_fields = empty_roadmap or any(
         val is not None
         for val in (
             expected_state_ver,
@@ -2952,6 +3287,9 @@ def cmd_send(args: argparse.Namespace) -> int:
             goal_spec,
             artifacts,
             verified_artifact_keys,
+            outcomes,
+            steps,
+            step_updates,
             done_items,
             remaining_items,
             deferred_items,
@@ -3021,6 +3359,14 @@ def cmd_send(args: argparse.Namespace) -> int:
                 map_edit_intent["artifacts"] = artifacts
             if verified_artifact_keys is not None:
                 map_edit_intent["verified_artifact_keys"] = verified_artifact_keys
+            if outcomes is not None:
+                map_edit_intent["outcomes"] = outcomes
+            if steps is not None:
+                map_edit_intent["steps"] = steps
+            if step_updates is not None:
+                map_edit_intent["step_updates"] = step_updates
+            if empty_roadmap:
+                map_edit_intent["empty_roadmap"] = True
             intent["map_edit"] = map_edit_intent
         intent["session"] = session_id
 
@@ -3057,6 +3403,10 @@ def cmd_send(args: argparse.Namespace) -> int:
                 goal_spec=goal_spec,
                 artifacts=artifacts,
                 verified_artifact_keys=verified_artifact_keys,
+                outcomes=outcomes,
+                steps=steps,
+                step_updates=step_updates,
+                empty_roadmap=empty_roadmap,
                 findings=findings,
                 base_commit=base_commit,
                 head_commit=head_commit,
@@ -3086,6 +3436,10 @@ def cmd_send(args: argparse.Namespace) -> int:
                 goal_spec=goal_spec,
                 artifacts=artifacts,
                 verified_artifact_keys=verified_artifact_keys,
+                outcomes=outcomes,
+                steps=steps,
+                step_updates=step_updates,
+                empty_roadmap=empty_roadmap,
                 findings=findings,
                 base_commit=base_commit,
                 head_commit=head_commit,
@@ -3806,6 +4160,14 @@ def main(argv: list[str] | None = None) -> int:
     p_start.add_argument("--goal-spec-file", default=None, help="Read formal goal specification from file")
     p_start.add_argument("--artifacts-file", default=None, help="Read JSON list of project artifacts from file")
     p_start.add_argument("--empty-artifacts", action="store_true", default=False)
+    p_start.add_argument("--roadmap-file", action="append", default=None, help="Read JSON object {'outcomes': [...], 'steps': [...]} from file")
+    p_start.add_argument("--outcomes-file", action="append", default=None, help="Read JSON list of project outcomes from file")
+    p_start.add_argument("--steps-file", action="append", default=None, help="Read JSON list of project steps from file")
+    p_start.add_argument("--step-updates-file", action="append", default=None, help="Read JSON list of partial step updates from file")
+    p_start.add_argument("--step-status", dest="step_statuses", action="append", default=None, help="Set step status as 'key=(planned|in_progress)' (repeatable)")
+    p_start.add_argument("--step-done", dest="done_steps", action="append", default=None, help="Mark step done as 'key::evidence' (repeatable)")
+    p_start.add_argument("--step-defer", dest="deferred_steps", action="append", default=None, help="Defer step as 'key::reason' (repeatable)")
+    p_start.add_argument("--empty-roadmap", action="store_true", default=False, help="Clear structured outcomes+steps roadmap (requires replacement map items)")
     p_start.add_argument("--findings-file", action="append", default=None, help="Read JSON list of initial room findings from file")
     p_start.add_argument("--finding", dest="open_findings", action="append", default=None, help="Open room finding as 'key::title' or 'key::(blocking|non_blocking)::title' (repeatable)")
     p_start.add_argument("--base-commit", default=None, help="Base Git commit hex SHA (7..64 hex chars) for this review")
@@ -3868,6 +4230,14 @@ def main(argv: list[str] | None = None) -> int:
     p_prog.add_argument("--goal-spec-file", default=None, help="Read formal goal specification from file")
     p_prog.add_argument("--artifacts-file", default=None, help="Read JSON list of project artifacts from file")
     p_prog.add_argument("--empty-artifacts", action="store_true", default=False)
+    p_prog.add_argument("--roadmap-file", action="append", default=None, help="Read JSON object {'outcomes': [...], 'steps': [...]} from file")
+    p_prog.add_argument("--outcomes-file", action="append", default=None, help="Read JSON list of project outcomes from file")
+    p_prog.add_argument("--steps-file", action="append", default=None, help="Read JSON list of project steps from file")
+    p_prog.add_argument("--step-updates-file", action="append", default=None, help="Read JSON list of partial step updates from file")
+    p_prog.add_argument("--step-status", dest="step_statuses", action="append", default=None, help="Set step status as 'key=(planned|in_progress)' (repeatable)")
+    p_prog.add_argument("--step-done", dest="done_steps", action="append", default=None, help="Mark step done as 'key::evidence' (repeatable)")
+    p_prog.add_argument("--step-defer", dest="deferred_steps", action="append", default=None, help="Defer step as 'key::reason' (repeatable)")
+    p_prog.add_argument("--empty-roadmap", action="store_true", default=False, help="Clear structured outcomes+steps roadmap (requires replacement map items)")
     p_prog.add_argument("--findings-file", action="append", default=None, help="Read JSON list of room finding updates from file")
     p_prog.add_argument("--finding", dest="open_findings", action="append", default=None, help="Open room finding as 'key::title' or 'key::(blocking|non_blocking)::title'")
     p_prog.add_argument("--address-finding", dest="addressed_findings", action="append", default=None, help="Mark finding addressed by author as 'key::resolution'")
@@ -3901,6 +4271,14 @@ def main(argv: list[str] | None = None) -> int:
     p_send.add_argument("--goal-spec-file", default=None, help="Read formal goal specification from file")
     p_send.add_argument("--artifacts-file", default=None, help="Read JSON list of project artifacts from file")
     p_send.add_argument("--empty-artifacts", action="store_true", default=False)
+    p_send.add_argument("--roadmap-file", action="append", default=None, help="Read JSON object {'outcomes': [...], 'steps': [...]} from file")
+    p_send.add_argument("--outcomes-file", action="append", default=None, help="Read JSON list of project outcomes from file")
+    p_send.add_argument("--steps-file", action="append", default=None, help="Read JSON list of project steps from file")
+    p_send.add_argument("--step-updates-file", action="append", default=None, help="Read JSON list of partial step updates from file")
+    p_send.add_argument("--step-status", dest="step_statuses", action="append", default=None, help="Set step status as 'key=(planned|in_progress)' (repeatable)")
+    p_send.add_argument("--step-done", dest="done_steps", action="append", default=None, help="Mark step done as 'key::evidence' (repeatable)")
+    p_send.add_argument("--step-defer", dest="deferred_steps", action="append", default=None, help="Defer step as 'key::reason' (repeatable)")
+    p_send.add_argument("--empty-roadmap", action="store_true", default=False, help="Clear structured outcomes+steps roadmap (requires replacement map items)")
     p_send.add_argument(
         "--verify-artifact",
         dest="verified_artifact_keys",
