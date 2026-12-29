@@ -17,7 +17,21 @@ REQUIRE_AUTH="${XREVIEW_REQUIRE_AUTH:-false}"
 REQUIRE_READ_AUTH="${XREVIEW_REQUIRE_READ_AUTH:-false}"
 SKIP_CI_BOOTSTRAP="${XREVIEW_SKIP_CI_BOOTSTRAP:-false}"
 NOTIFY_WEBHOOK_URL="${XREVIEW_NOTIFY_WEBHOOK_URL:-}"
+NOTIFY_WEBHOOK_TIMEOUT="${XREVIEW_NOTIFY_WEBHOOK_TIMEOUT:-}"
+NOTIFY_WEBHOOK_MAX_ATTEMPTS="${XREVIEW_NOTIFY_WEBHOOK_MAX_ATTEMPTS:-}"
 PUBLIC_BASE_URL="${XREVIEW_PUBLIC_BASE_URL:-}"
+
+append_quoted_env_kv() {
+    local file_path="$1"
+    local key="$2"
+    local raw_val="$3"
+    local escaped="$raw_val"
+    escaped="${escaped//\\/\\\\}"
+    escaped="${escaped//\"/\\\"}"
+    escaped="${escaped//\$/\\\$}"
+    escaped="${escaped//\`/\\\`}"
+    printf '%s="%s"\n' "$key" "$escaped" >> "$file_path"
+}
 
 if ! id -u xreview >/dev/null 2>&1; then
     useradd --system --home-dir "$DATA_DIR" --no-create-home --shell /usr/sbin/nologin xreview
@@ -47,10 +61,16 @@ XREVIEW_GITHUB_BRANCH=$GITHUB_BRANCH
 XREVIEW_HEALTH_URL=http://127.0.0.1:$BIND_PORT/api/health
 EOF
     if [ -n "$NOTIFY_WEBHOOK_URL" ]; then
-        printf 'XREVIEW_NOTIFY_WEBHOOK_URL=%s\n' "$NOTIFY_WEBHOOK_URL" >> "$ETC_DIR/env"
+        append_quoted_env_kv "$ETC_DIR/env" "XREVIEW_NOTIFY_WEBHOOK_URL" "$NOTIFY_WEBHOOK_URL"
+    fi
+    if [ -n "$NOTIFY_WEBHOOK_TIMEOUT" ]; then
+        append_quoted_env_kv "$ETC_DIR/env" "XREVIEW_NOTIFY_WEBHOOK_TIMEOUT" "$NOTIFY_WEBHOOK_TIMEOUT"
+    fi
+    if [ -n "$NOTIFY_WEBHOOK_MAX_ATTEMPTS" ]; then
+        append_quoted_env_kv "$ETC_DIR/env" "XREVIEW_NOTIFY_WEBHOOK_MAX_ATTEMPTS" "$NOTIFY_WEBHOOK_MAX_ATTEMPTS"
     fi
     if [ -n "$PUBLIC_BASE_URL" ]; then
-        printf 'XREVIEW_PUBLIC_BASE_URL=%s\n' "$PUBLIC_BASE_URL" >> "$ETC_DIR/env"
+        append_quoted_env_kv "$ETC_DIR/env" "XREVIEW_PUBLIC_BASE_URL" "$PUBLIC_BASE_URL"
     fi
 elif grep -q '^XREVIEW_APP_ROOT=' "$ETC_DIR/env"; then
     sed -i "s|^XREVIEW_APP_ROOT=.*|XREVIEW_APP_ROOT=$APP_ROOT|" "$ETC_DIR/env"

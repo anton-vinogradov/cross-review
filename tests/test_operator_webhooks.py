@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import socket
 import sqlite3
+import subprocess
 import tempfile
 import threading
 import time
@@ -18,7 +19,7 @@ import unittest
 from tests.helpers import SwappableServerHarness
 from xreview import server as xreview_server
 from xreview.client import RemoteAPIError
-from xreview.store import _default_webhook_sender
+from xreview.store import ReviewStore, _default_webhook_sender
 
 
 class OperatorWebhookNotificationsTest(unittest.TestCase):
@@ -626,10 +627,10 @@ class OperatorWebhookNotificationsTest(unittest.TestCase):
                 srv.close()
 
         st_ok, snip_ok = run_wire_case(handle_200)
-        self.assertEqual((st_ok, snip_ok), (200, "ok"))
+        self.assertEqual((st_ok, snip_ok), (200, ""))
         raw_req_str = captured_req_bytes[0].decode("utf-8", errors="replace")
         self.assertIn("POST /notify HTTP/1.1\r\n", raw_req_str)
-        self.assertIn("X-Xreview-Event: ask_operator", raw_req_str)
+        self.assertIn("X-XReview-Event: ask_operator", raw_req_str)
         self.assertIn('{"event_seq":7}', raw_req_str)
 
         # 2. 302 redirect MUST NOT be followed (returns status 302 directly):
@@ -709,6 +710,563 @@ class OperatorWebhookNotificationsTest(unittest.TestCase):
                 )
             self.assertEqual(ctx_bad_url.exception.code, 2)
             self.assertIn("notify_webhook_url", err_buf.getvalue())
+
+    def test_stale_lease_holder_cannot_overwrite_delivered_or_trigger_third_post(self) -> None:
+        """Review #7 P1 #1: late 503 from expired attempt #1 must not revert attempt #2's 204 delivered state or fire #3."""
+        now_box = [3_000_000.0]
+        tmp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp_dir.cleanup)
+        db_path = Path(tmp_dir.name) / "lease_race.db"
+
+        s1_in_flight = threading.Event()
+        s1_release = threading.Event()
+        posts_by_store: list[str] = []
+
+        def sender_store1(
+            url: str,
+            headers: dict[str, str],
+            body: bytes,
+            timeout: float,
+        ) -> tuple[int, str]:
+            posts_by_store.append("store1")
+            s1_in_flight.set()
+            s1_release.wait(timeout=3.0)
+            return 503, "late failure from expired lease"
+
+        def sender_store2(
+            url: str,
+            headers: dict[str, str],
+            body: bytes,
+            timeout: float,
+        ) -> tuple[int, str]:
+            posts_by_store.append("store2")
+            return 204, ""
+
+        store1 = ReviewStore(
+            db_path,
+            clock=lambda: now_box[0],
+            notify_webhook_url="http://127.0.0.1:9100/hook",
+            notify_webhook_timeout_sec=1.0,
+            notify_webhook_max_attempts=2,
+            notify_webhook_retry_base_sec=1.0,
+            webhook_sender=sender_store1,
+            start_webhook_worker=False,
+        )
+        store2 = ReviewStore(
+            db_path,
+            clock=lambda: now_box[0],
+            notify_webhook_url="http://127.0.0.1:9100/hook",
+            notify_webhook_timeout_sec=1.0,
+            notify_webhook_max_attempts=2,
+            notify_webhook_retry_base_sec=1.0,
+            webhook_sender=sender_store2,
+            start_webhook_worker=False,
+        )
+        self.addCleanup(store1.close)
+        self.addCleanup(store2.close)
+
+        store1.create_room(
+            {
+                "title": "Lease race room",
+                "room_id": "r-lease",
+                "initial_turn": {
+                    "action": "ask_operator",
+                    "summary_primary": "Need input",
+                    "summary_next": "Reply",
+                },
+            }
+        )
+        t1 = threading.Thread(target=store1.flush_webhook_notifications, daemon=True)
+        t1.start()
+        self.assertTrue(s1_in_flight.wait(timeout=2.0))
+
+        # Expire store1's lease (`lease_duration = max(5.0, 1.0 + 5.0) = 6.0`), let store2 reclaim and deliver 204:
+        now_box[0] += 10.0
+        self.assertEqual(store2.flush_webhook_notifications(), 1)
+        row_after_s2 = store2.list_webhook_notifications()[0]
+        self.assertEqual(row_after_s2["status"], "delivered")
+        self.assertEqual(row_after_s2["attempts"], 2)
+        delivered_ts = row_after_s2["delivered_at"]
+        self.assertIsNotNone(delivered_ts)
+
+        # Now release store1's late 503 response -> MUST NOT overwrite `delivered` or trigger a 3rd POST!
+        s1_release.set()
+        t1.join(timeout=2.0)
+        now_box[0] += 30.0
+        self.assertEqual(store1.flush_webhook_notifications(), 0)
+        self.assertEqual(store2.flush_webhook_notifications(), 0)
+
+        final_row = store2.list_webhook_notifications()[0]
+        self.assertEqual(final_row["status"], "delivered")
+        self.assertEqual(final_row["attempts"], 2)
+        self.assertEqual(final_row["delivered_at"], delivered_ts)
+        self.assertEqual(posts_by_store, ["store1", "store2"])
+
+    def test_trickle_headers_and_body_obey_total_timeout_and_202_with_hanging_body_succeeds(self) -> None:
+        """Review #7 P1 #2: trickling headers/body obey total 120ms deadline; timely 202 with stalled body succeeds without retry."""
+
+        def call_wire(
+            server_fn: Any,
+            timeout: float = 0.12,
+            url: str = "http://wh.local:9000/h?a=1&b=2",
+            stop_server: threading.Event | None = None,
+        ) -> tuple[int, str]:
+            client_sock, server_sock = socket.socketpair()
+            th = threading.Thread(target=server_fn, args=(server_sock,), daemon=True)
+            th.start()
+
+            def fake_connect(conn_self: http.client.HTTPConnection) -> None:
+                conn_self.sock = client_sock
+
+            try:
+                with patch.object(http.client.HTTPConnection, "connect", fake_connect):
+                    return _default_webhook_sender(
+                        url,
+                        {"Content-Type": "application/json", "Connection": "close"},
+                        b'{"ok":true}',
+                        timeout=timeout,
+                    )
+            finally:
+                if stop_server is not None:
+                    stop_server.set()
+                try:
+                    client_sock.close()
+                except OSError:
+                    pass
+                th.join(timeout=1.0)
+
+        # 1. Server trickles 10 header lines every 35ms (350ms total) against 120ms limit -> MUST time out in < 260ms!
+        stop_ev = threading.Event()
+
+        def trickle_headers(srv: socket.socket) -> None:
+            try:
+                srv.settimeout(1.0)
+                srv.recv(4096)
+                srv.sendall(b"HTTP/1.1 200 OK\r\n")
+                for idx in range(10):
+                    if stop_ev.wait(0.035):
+                        break
+                    srv.sendall(f"X-Pad-{idx}: slow\r\n".encode("ascii"))
+            except OSError:
+                pass
+            finally:
+                srv.close()
+
+        t0 = time.monotonic()
+        with self.assertRaises((TimeoutError, OSError)):
+            call_wire(trickle_headers, timeout=0.12, stop_server=stop_ev)
+        self.assertLess(time.monotonic() - t0, 0.25)
+
+        # 2. Timely 202 Accepted status + headers whose body hangs for 400ms -> MUST succeed immediately in < 100ms!
+        stop_202 = threading.Event()
+        seen_uri: list[str] = []
+
+        def fast_202_stalled_body(srv: socket.socket) -> None:
+            try:
+                srv.settimeout(1.0)
+                req_raw = srv.recv(4096).decode("iso-8859-1", errors="replace")
+                seen_uri.append(req_raw.splitlines()[0] if req_raw else "")
+                srv.sendall(b"HTTP/1.1 202 Accepted\r\nContent-Length: 100\r\n\r\n")
+                stop_202.wait(0.4)
+            except OSError:
+                pass
+            finally:
+                srv.close()
+
+        t0_202 = time.monotonic()
+        st_202, _ = call_wire(
+            fast_202_stalled_body,
+            timeout=0.12,
+            url="http://wh.local:9000/team(ops)?a=1&b=2",
+            stop_server=stop_202,
+        )
+        self.assertEqual(st_202, 202)
+        self.assertLess(time.monotonic() - t0_202, 0.10)
+        self.assertEqual(seen_uri, ["POST /team(ops)?a=1&b=2 HTTP/1.1"])
+
+        # 3. 503 with trickling body every 35ms against 120ms limit -> returns 503 within < 250ms, and next event delivers!
+        stop_503 = threading.Event()
+
+        def trickle_503_body(srv: socket.socket) -> None:
+            try:
+                srv.settimeout(1.0)
+                srv.recv(4096)
+                srv.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 200\r\n\r\n")
+                for _ in range(10):
+                    if stop_503.wait(0.035):
+                        break
+                    srv.sendall(b"slow-chunk-")
+            except OSError:
+                pass
+            finally:
+                srv.close()
+
+        t0_503 = time.monotonic()
+        st_503, _ = call_wire(trickle_503_body, timeout=0.12, stop_server=stop_503)
+        self.assertEqual(st_503, 503)
+        self.assertLess(time.monotonic() - t0_503, 0.25)
+
+        # 4. End-to-end queue: after event #1 times out on a trickling peer, event #2 delivers immediately without a stuck worker:
+        with tempfile.TemporaryDirectory() as tmp_q:
+            delivered_seqs: list[int] = []
+            req_idx = [0]
+
+            def slow_then_fast_wire_sender(
+                url: str,
+                headers: dict[str, str],
+                body: bytes,
+                timeout: float,
+            ) -> tuple[int, str]:
+                req_idx[0] += 1
+                if req_idx[0] == 1:
+                    se = threading.Event()
+                    return call_wire(trickle_headers, timeout=timeout, stop_server=se)
+                delivered_seqs.append(int(json.loads(body.decode("utf-8"))["event_seq"]))
+                return 204, ""
+
+            st_q = ReviewStore(
+                Path(tmp_q) / "q.db",
+                notify_webhook_url="http://wh.local:9000/h",
+                notify_webhook_timeout_sec=0.10,
+                notify_webhook_retry_base_sec=30.0,
+                webhook_sender=slow_then_fast_wire_sender,
+                start_webhook_worker=False,
+            )
+            try:
+                st_q.create_room(
+                    {
+                        "title": "Slow event 1",
+                        "room_id": "r-q1",
+                        "initial_turn": {"action": "ask_operator", "summary_primary": "Q1", "summary_next": "A1"},
+                    }
+                )
+                r2 = st_q.create_room(
+                    {
+                        "title": "Fast event 2",
+                        "room_id": "r-q2",
+                        "initial_turn": {"action": "ask_operator", "summary_primary": "Q2", "summary_next": "A2"},
+                    }
+                )
+                t0_q = time.monotonic()
+                st_q.flush_webhook_notifications()
+                self.assertLess(time.monotonic() - t0_q, 0.35)
+                self.assertEqual(delivered_seqs, [int(r2["event_seq"])])
+            finally:
+                st_q.close()
+
+    def test_reduced_max_attempts_on_restart_and_expired_final_lease_transition_to_failed_with_error_log(
+        self,
+    ) -> None:
+        """Review #7 P2 #3: lowering max_attempts prevents extra retry on pending rows; expired final sending logs error."""
+        now_box = [4_000_000.0]
+        tmp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp_dir.cleanup)
+        db_path = Path(tmp_dir.name) / "max_att.db"
+
+        calls = [0]
+
+        def fail_sender(url: str, headers: dict[str, str], body: bytes, timeout: float) -> tuple[int, str]:
+            calls[0] += 1
+            return 503, "down"
+
+        store_a = ReviewStore(
+            db_path,
+            clock=lambda: now_box[0],
+            notify_webhook_url="http://127.0.0.1:9200/hook",
+            notify_webhook_max_attempts=3,
+            notify_webhook_retry_base_sec=5.0,
+            webhook_sender=fail_sender,
+            start_webhook_worker=False,
+        )
+        store_a.create_room(
+            {
+                "title": "Max attempts room",
+                "room_id": "r-max1",
+                "initial_turn": {"action": "ask_operator", "summary_primary": "Q", "summary_next": "A"},
+            }
+        )
+        store_a.flush_webhook_notifications()
+        self.assertEqual(calls[0], 1)
+        self.assertEqual(store_a.list_webhook_notifications()[0]["status"], "pending")
+        store_a.close()
+
+        # Restart with `notify_webhook_max_attempts=1`: MUST NOT send a 2nd POST, MUST mark `failed` and log error!
+        now_box[0] += 20.0
+        store_b = ReviewStore(
+            db_path,
+            clock=lambda: now_box[0],
+            notify_webhook_url="http://127.0.0.1:9200/hook",
+            notify_webhook_max_attempts=1,
+            webhook_sender=fail_sender,
+            start_webhook_worker=False,
+        )
+        self.addCleanup(store_b.close)
+        with self.assertLogs("xreview.store", level="ERROR") as cm_pending:
+            store_b.flush_webhook_notifications()
+        self.assertEqual(calls[0], 1)
+        self.assertEqual(store_b.list_webhook_notifications()[0]["status"], "failed")
+        self.assertTrue(any("webhook_delivery_failed" in line for line in cm_pending.output))
+
+        # Simulate crash during final attempt (`status='sending'`, `attempts=1 == max_attempts`, expired `claiming_until`):
+        store_b.create_room(
+            {
+                "title": "Crashed sending room",
+                "room_id": "r-crash-send",
+                "initial_turn": {"action": "ask_operator", "summary_primary": "Q2", "summary_next": "A2"},
+            }
+        )
+        raw_conn = sqlite3.connect(str(db_path))
+        raw_conn.execute(
+            """
+            UPDATE webhook_notifications
+            SET status = 'sending', attempts = 1, claiming_until = ?, last_error = ''
+            WHERE room_id = 'r-crash-send'
+            """,
+            (now_box[0] - 1.0,),
+        )
+        raw_conn.commit()
+        raw_conn.close()
+
+        with self.assertLogs("xreview.store", level="ERROR") as cm_sending:
+            store_b.flush_webhook_notifications()
+        self.assertEqual(calls[0], 1)
+        crashed_row = [r for r in store_b.list_webhook_notifications() if r["room_id"] == "r-crash-send"][0]
+        self.assertEqual(crashed_row["status"], "failed")
+        self.assertIn("interrupted before delivery confirmation", crashed_row["last_error"])
+        self.assertTrue(
+            any(
+                "webhook_delivery_failed" in line and "attempts=1" in line
+                for line in cm_sending.output
+            )
+        )
+
+    def test_failed_server_bind_does_not_drain_queue_and_close_while_db_locked_consumes_zero_attempts(
+        self,
+    ) -> None:
+        """Review #7 P2 #4: failed port bind sends 0 queued webhooks; close() while BEGIN IMMEDIATE blocked sends 0 POSTs."""
+        tmp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp_dir.cleanup)
+        db_path = Path(tmp_dir.name) / "lifecycle.db"
+
+        # Seed 1 pending webhook row without starting worker:
+        seed = ReviewStore(
+            db_path,
+            notify_webhook_url="http://127.0.0.1:9300/old-hook",
+            start_webhook_worker=False,
+        )
+        seed.create_room(
+            {
+                "title": "Queued before failed startup",
+                "room_id": "r-pre",
+                "initial_turn": {"action": "ask_operator", "summary_primary": "Q", "summary_next": "A"},
+            }
+        )
+        seed.close()
+
+        # 1. `xreview.server.main` fails in `create_http_server` (`Address already in use`) -> 0 HTTP sends!
+        sent_on_failed_bind: list[str] = []
+
+        def spy_sender(url: str, headers: dict[str, str], body: bytes, timeout: float) -> tuple[int, str]:
+            sent_on_failed_bind.append(url)
+            return 200, ""
+
+        with (
+            patch("xreview.store._default_webhook_sender", spy_sender),
+            patch(
+                "xreview.server.create_http_server",
+                side_effect=OSError(48, "Address already in use"),
+            ),
+            self.assertRaises(OSError),
+        ):
+            xreview_server.main(
+                [
+                    "--db",
+                    str(db_path),
+                    "--notify-webhook-url",
+                    "http://127.0.0.1:9301/aborted-startup-hook",
+                ]
+            )
+        time.sleep(0.08)
+        self.assertEqual(sent_on_failed_bind, [])
+
+        # 2. Hold SQLite write lock (`BEGIN IMMEDIATE`), trigger drain + `store.close()`, then release DB lock -> 0 POSTs, 0 attempts!
+        post_after_close: list[str] = []
+        entered_sender_lock_test = threading.Event()
+
+        def spy_after_close(url: str, headers: dict[str, str], body: bytes, timeout: float) -> tuple[int, str]:
+            post_after_close.append(url)
+            entered_sender_lock_test.set()
+            return 200, ""
+
+        store_lock_test = ReviewStore(
+            db_path,
+            notify_webhook_url="http://127.0.0.1:9302/live-hook",
+            webhook_sender=spy_after_close,
+            start_webhook_worker=False,
+        )
+        blocker_conn = sqlite3.connect(str(db_path), timeout=30.0, isolation_level=None)
+        blocker_conn.execute("BEGIN IMMEDIATE")
+        try:
+            drain_th = threading.Thread(target=store_lock_test.flush_webhook_notifications, daemon=True)
+            drain_th.start()
+            time.sleep(0.08)
+            store_lock_test.close()
+        finally:
+            blocker_conn.execute("ROLLBACK")
+            blocker_conn.close()
+        drain_th.join(timeout=2.0)
+        self.assertFalse(entered_sender_lock_test.is_set())
+        self.assertEqual(post_after_close, [])
+
+        verify_store = ReviewStore(db_path, start_webhook_worker=False)
+        self.addCleanup(verify_store.close)
+        row_preserved = verify_store.list_webhook_notifications()[0]
+        self.assertEqual(row_preserved["status"], "pending")
+        self.assertEqual(row_preserved["attempts"], 0)
+
+    def test_removing_public_base_url_clears_urls_on_retry_and_query_or_fragment_in_public_base_rejected(
+        self,
+    ) -> None:
+        """Review #7 P2 #5: clearing public_base_url on restart sets *_url to None on retry; ?/# rejected in public_base_url."""
+        now_box = [5_000_000.0]
+        tmp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp_dir.cleanup)
+        db_path = Path(tmp_dir.name) / "pub_base.db"
+
+        for bad_base in (
+            "https://example.test/xreview?lang=ru",
+            "https://example.test/xreview#section",
+            "https://example.test/xreview;param=1",
+        ):
+            with self.assertRaises(ValueError):
+                ReviewStore(db_path, public_base_url=bad_base, start_webhook_worker=False)
+
+        deliveries: list[dict[str, Any]] = []
+        should_fail = [True]
+
+        def toggle_sender(url: str, headers: dict[str, str], body: bytes, timeout: float) -> tuple[int, str]:
+            payload = json.loads(body.decode("utf-8"))
+            deliveries.append(payload)
+            if should_fail[0]:
+                return 503, "retry later"
+            return 200, ""
+
+        st1 = ReviewStore(
+            db_path,
+            clock=lambda: now_box[0],
+            notify_webhook_url="https://alerts.example.test/team(ops)?token=1&chan=2",
+            public_base_url="https://old-public.example.test/prefix/",
+            notify_webhook_retry_base_sec=5.0,
+            webhook_sender=toggle_sender,
+            start_webhook_worker=False,
+        )
+        st1.create_project(
+            {
+                "title": "Public Base Removal",
+                "goal": "Check URL clearing on retry",
+                "remaining_items": ["S1"],
+                "project_id": "p-url",
+                "room_id": "r-url",
+                "initial_turn": {"action": "ask_operator", "summary_primary": "Q", "summary_next": "A"},
+            }
+        )
+        st1.flush_webhook_notifications()
+        self.assertEqual(len(deliveries), 1)
+        self.assertEqual(deliveries[0]["target_url"], "https://old-public.example.test/prefix/p/p-url")
+        self.assertEqual(deliveries[0]["room_url"], "https://old-public.example.test/prefix/r/r-url")
+        st1.close()
+
+        # Remove `public_base_url` (`None`) and retry -> `target_url`, `project_url`, `room_url` MUST all become `None`!
+        now_box[0] += 10.0
+        should_fail[0] = False
+        st2 = ReviewStore(
+            db_path,
+            clock=lambda: now_box[0],
+            notify_webhook_url="https://alerts.example.test/team(ops)?token=1&chan=2",
+            public_base_url=None,
+            webhook_sender=toggle_sender,
+            start_webhook_worker=False,
+        )
+        self.addCleanup(st2.close)
+        st2.flush_webhook_notifications()
+        self.assertEqual(len(deliveries), 2)
+        self.assertIsNone(deliveries[1]["target_url"])
+        self.assertIsNone(deliveries[1]["project_url"])
+        self.assertIsNone(deliveries[1]["room_url"])
+        self.assertEqual(deliveries[1]["target_path"], "/p/p-url")
+        self.assertEqual(deliveries[1]["project_path"], "/p/p-url")
+        self.assertEqual(deliveries[1]["room_path"], "/r/r-url")
+
+    def test_installer_env_quoting_preserves_parentheses_and_ampersands_for_bash_and_systemd(self) -> None:
+        """Review #7 P2 #6: install-server.sh quotes webhook URL with () and ?a=1&b=2 safely for both Bash and systemd."""
+        repo_root = Path(__file__).resolve().parent.parent
+        installer = (repo_root / "ops" / "install-server.sh").read_text(encoding="utf-8")
+        self.assertEqual(
+            subprocess.run(["bash", "-n", str(repo_root / "ops" / "install-server.sh")], check=False).returncode,
+            0,
+        )
+
+        fn_start = installer.index("append_quoted_env_kv()")
+        fn_end = installer.index("\n}\n", fn_start) + 3
+        helper_fn = installer[fn_start:fn_end]
+
+        tricky_url = "https://alerts.example.test/team(ops)?chan=dev&level=high"
+        with tempfile.TemporaryDirectory() as tmp_str:
+            env_file = Path(tmp_str) / "env"
+            gen_script = (
+                "set -euo pipefail\n"
+                f"{helper_fn}\n"
+                f'append_quoted_env_kv "{env_file}" "XREVIEW_NOTIFY_WEBHOOK_URL" \'{tricky_url}\'\n'
+                f'append_quoted_env_kv "{env_file}" "XREVIEW_NOTIFY_WEBHOOK_TIMEOUT" "7.5"\n'
+                f'append_quoted_env_kv "{env_file}" "XREVIEW_NOTIFY_WEBHOOK_MAX_ATTEMPTS" "4"\n'
+                f'append_quoted_env_kv "{env_file}" "XREVIEW_PUBLIC_BASE_URL" "https://review.example.test:8765"\n'
+            )
+            subprocess.run(["bash", "-c", gen_script], check=True)
+            self.assertEqual(subprocess.run(["bash", "-n", str(env_file)], check=False).returncode, 0)
+
+            # 1. Verify Bash `. env_file` sourcing preserves exact literal values:
+            probe = subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    (
+                        f'set -euo pipefail; set -a; . "{env_file}"; set +a; '
+                        'python3 -c \'import json, os; print(json.dumps({'
+                        '"url": os.environ["XREVIEW_NOTIFY_WEBHOOK_URL"], '
+                        '"tmo": os.environ["XREVIEW_NOTIFY_WEBHOOK_TIMEOUT"], '
+                        '"att": os.environ["XREVIEW_NOTIFY_WEBHOOK_MAX_ATTEMPTS"], '
+                        '"pub": os.environ["XREVIEW_PUBLIC_BASE_URL"]}))\''
+                    ),
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            loaded_bash = json.loads(probe.stdout)
+            self.assertEqual(loaded_bash["url"], tricky_url)
+            self.assertEqual(loaded_bash["tmo"], "7.5")
+            self.assertEqual(loaded_bash["att"], "4")
+            self.assertEqual(loaded_bash["pub"], "https://review.example.test:8765")
+
+            # 2. Verify systemd EnvironmentFile double-quote parser unquoting yields the exact same values:
+            parsed_systemd: dict[str, str] = {}
+            for raw_line in env_file.read_text(encoding="utf-8").splitlines():
+                key, raw_val = raw_line.split("=", 1)
+                self.assertTrue(raw_val.startswith('"') and raw_val.endswith('"'), raw_line)
+                inner = raw_val[1:-1]
+                out_chars: list[str] = []
+                idx = 0
+                while idx < len(inner):
+                    if inner[idx] == "\\" and idx + 1 < len(inner):
+                        out_chars.append(inner[idx + 1])
+                        idx += 2
+                    else:
+                        out_chars.append(inner[idx])
+                        idx += 1
+                parsed_systemd[key] = "".join(out_chars)
+            self.assertEqual(parsed_systemd["XREVIEW_NOTIFY_WEBHOOK_URL"], tricky_url)
+            self.assertEqual(parsed_systemd["XREVIEW_NOTIFY_WEBHOOK_TIMEOUT"], "7.5")
+            self.assertEqual(parsed_systemd["XREVIEW_NOTIFY_WEBHOOK_MAX_ATTEMPTS"], "4")
 
 
 if __name__ == "__main__":

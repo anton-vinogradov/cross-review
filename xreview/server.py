@@ -1170,30 +1170,40 @@ def main(argv: list[str] | None = None) -> int:
             notify_webhook_timeout_sec=args.notify_webhook_timeout,
             notify_webhook_max_attempts=args.notify_webhook_max_attempts,
             public_base_url=args.public_base_url,
+            start_webhook_worker=False,
         )
     except ValueError as exc:
         parser.error(str(exc))
-    if args.admin_token_file:
-        token_path = Path(args.admin_token_file)
-        if not token_path.exists():
-            token_path.write_text(store.admin_token + "\n", encoding="utf-8")
-            token_path.chmod(0o600)
 
-    origins: set[str] | None = set(args.allowed_origin) if args.allowed_origin else None
-    env_origins = os.environ.get("XREVIEW_ALLOWED_ORIGINS", "").strip()
-    if env_origins:
-        origins = (origins or set()) | {
-            item.strip() for item in env_origins.split(",") if item.strip()
-        }
+    httpd: DaemonThreadingHTTPServer | None = None
+    try:
+        if args.admin_token_file:
+            token_path = Path(args.admin_token_file)
+            if not token_path.exists():
+                token_path.write_text(store.admin_token + "\n", encoding="utf-8")
+                token_path.chmod(0o600)
 
-    httpd = create_http_server(
-        store,
-        host=args.host,
-        port=args.port,
-        require_write_auth=args.require_auth,
-        require_read_auth=args.require_read_auth,
-        allowed_origins=origins,
-    )
+        origins: set[str] | None = set(args.allowed_origin) if args.allowed_origin else None
+        env_origins = os.environ.get("XREVIEW_ALLOWED_ORIGINS", "").strip()
+        if env_origins:
+            origins = (origins or set()) | {
+                item.strip() for item in env_origins.split(",") if item.strip()
+            }
+
+        httpd = create_http_server(
+            store,
+            host=args.host,
+            port=args.port,
+            require_write_auth=args.require_auth,
+            require_read_auth=args.require_read_auth,
+            allowed_origins=origins,
+        )
+        store.start_webhook_worker()
+    except Exception:
+        if httpd is not None:
+            httpd.server_close()
+        store.close()
+        raise
 
     def _handle_sigterm(signum: int, frame: Any) -> None:
         threading.Thread(target=httpd.shutdown, daemon=True).start()

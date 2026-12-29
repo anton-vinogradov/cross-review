@@ -5,18 +5,19 @@ from __future__ import annotations
 from contextlib import contextmanager
 import hashlib
 import hmac
+import http.client
+import io
 import json
 import logging
 from pathlib import Path
 import re
 import secrets
 import sqlite3
+import ssl
 import threading
 import time
 from typing import Any, Callable, Iterator, Mapping
-import urllib.error
 from urllib.parse import urlparse
-import urllib.request
 import uuid
 
 LOGGER = logging.getLogger("xreview.store")
@@ -89,24 +90,6 @@ DEFAULT_WEBHOOK_MAX_ATTEMPTS = 3
 DEFAULT_WEBHOOK_RETRY_BASE_SEC = 2.0
 
 
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Reject automatic 3xx redirects on outbound webhook POST deliveries."""
-
-    def redirect_request(
-        self,
-        req: urllib.request.Request,
-        fp: Any,
-        code: int,
-        msg: str,
-        headers: Any,
-        newurl: str,
-    ) -> urllib.request.Request | None:
-        return None
-
-
-_WEBHOOK_OPENER = urllib.request.build_opener(_NoRedirectHandler())
-
-
 def _clean_webhook_url(value: str | None, field_name: str) -> str:
     if value is None:
         return ""
@@ -120,7 +103,82 @@ def _clean_webhook_url(value: str | None, field_name: str) -> str:
     parsed = urlparse(trimmed)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise ValueError(f"{field_name} must be a valid http:// or https:// URL")
+    if parsed.fragment or "#" in trimmed:
+        raise ValueError(f"{field_name} must not contain a URL fragment ('#')")
     return trimmed
+
+
+def _clean_public_base_url(value: str | None, field_name: str = "public_base_url") -> str:
+    cleaned = _clean_webhook_url(value, field_name)
+    if not cleaned:
+        return ""
+    parsed = urlparse(cleaned)
+    if parsed.query or "?" in cleaned or parsed.params or ";" in cleaned:
+        raise ValueError(
+            f"{field_name} must not contain query parameters ('?') or path parameters (';')"
+        )
+    return cleaned.rstrip("/")
+
+
+def _apply_public_base_url(payload_obj: dict[str, Any], base_url: str) -> dict[str, Any]:
+    out = dict(payload_obj)
+    for path_key, url_key in (
+        ("target_path", "target_url"),
+        ("project_path", "project_url"),
+        ("room_path", "room_url"),
+    ):
+        pval = out.get(path_key)
+        if base_url and isinstance(pval, str) and pval.startswith("/"):
+            out[url_key] = f"{base_url}{pval}"
+        else:
+            out[url_key] = None
+    return out
+
+
+class _DeadlineSocketIO(io.RawIOBase):
+    """Enforce a hard monotonic wall-clock deadline across every buffered socket read."""
+
+    def __init__(self, sock: Any, deadline: float) -> None:
+        self._sock = sock
+        self._deadline = deadline
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b: Any) -> int | None:
+        if self.closed:
+            raise ValueError("I/O operation on closed file.")
+        rem = self._deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError("webhook HTTP timeout exceeded")
+        self._sock.settimeout(rem)
+        return int(self._sock.recv_into(b))
+
+
+class _DeadlineSocketProxy:
+    """Wrap an HTTPConnection socket so both request writes and response line reads obey one deadline."""
+
+    def __init__(self, sock: Any, deadline: float) -> None:
+        self._sock = sock
+        self._deadline = deadline
+
+    def sendall(self, data: Any, *args: Any) -> Any:
+        rem = self._deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError("webhook HTTP timeout exceeded")
+        self._sock.settimeout(rem)
+        return self._sock.sendall(data, *args)
+
+    def makefile(self, mode: str = "rb", buffering: int = -1, **kwargs: Any) -> Any:
+        raw = _DeadlineSocketIO(self._sock, self._deadline)
+        buf_size = buffering if (isinstance(buffering, int) and buffering > 0) else io.DEFAULT_BUFFER_SIZE
+        return io.BufferedReader(raw, buffer_size=buf_size)
+
+    def close(self) -> None:
+        self._sock.close()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._sock, name)
 
 
 def _default_webhook_sender(
@@ -129,37 +187,74 @@ def _default_webhook_sender(
     body: bytes,
     timeout: float,
 ) -> tuple[int, str]:
-    deadline = time.monotonic() + max(0.01, float(timeout))
-    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    total_timeout = max(0.01, float(timeout))
+    deadline = time.monotonic() + total_timeout
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError(f"invalid webhook URL: {url!r}")
+    host = parsed.hostname
+    port = parsed.port
+    target_uri = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+
+    rem_conn = deadline - time.monotonic()
+    if rem_conn <= 0:
+        raise TimeoutError("webhook HTTP timeout exceeded before connect")
+
+    if parsed.scheme == "https":
+        conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+            host,
+            port,
+            timeout=rem_conn,
+            context=ssl.create_default_context(),
+        )
+    else:
+        conn = http.client.HTTPConnection(host, port, timeout=rem_conn)
+
+    raw_sock: Any = None
+    resp: http.client.HTTPResponse | None = None
     try:
-        rem = max(0.01, deadline - time.monotonic())
-        with _WEBHOOK_OPENER.open(req, timeout=rem) as resp:
-            raw_fp = getattr(resp, "fp", None)
-            raw_sock = getattr(getattr(raw_fp, "raw", None), "_sock", None)
-            if raw_sock is not None:
-                rem_read = deadline - time.monotonic()
-                if rem_read <= 0:
-                    raise TimeoutError("webhook response read timed out")
-                raw_sock.settimeout(max(0.005, rem_read))
-            snippet = resp.read(512).decode("utf-8", errors="replace").strip()
-            return int(resp.status), snippet
-    except urllib.error.HTTPError as exc:
+        conn.connect()
+        raw_sock = conn.sock
+        if raw_sock is not None:
+            conn.sock = _DeadlineSocketProxy(raw_sock, deadline)  # type: ignore[assignment]
+        conn.putrequest("POST", target_uri, skip_accept_encoding=True)
+        has_clen = False
+        for h_key, h_val in headers.items():
+            if h_key.lower() == "content-length":
+                has_clen = True
+            conn.putheader(h_key, h_val)
+        if not has_clen:
+            conn.putheader("Content-Length", str(len(body)))
+        conn.endheaders(body)
+
+        resp = conn.getresponse()
+        status = int(resp.status)
+        # Complete 2xx deliveries immediately upon receiving status + headers so a delayed optional body never triggers retries.
+        if 200 <= status < 300:
+            return status, ""
+
+        snippet = ""
+        if deadline - time.monotonic() > 0.001:
+            try:
+                snippet = resp.read(512).decode("utf-8", errors="replace").strip()
+            except (TimeoutError, OSError, http.client.HTTPException):
+                snippet = ""
+        return status, snippet
+    finally:
+        if resp is not None:
+            try:
+                resp.close()
+            except OSError:
+                pass
         try:
-            rem_err = deadline - time.monotonic()
-            err_fp = getattr(exc, "fp", None)
-            raw_sock = getattr(getattr(err_fp, "raw", None), "_sock", None)
-            if raw_sock is not None and rem_err > 0:
-                raw_sock.settimeout(max(0.005, rem_err))
-            snippet = (
-                exc.read(512).decode("utf-8", errors="replace").strip()
-                if rem_err > 0
-                else ""
-            )
-        except Exception:
-            snippet = ""
-        finally:
-            exc.close()
-        return int(exc.code), snippet
+            conn.close()
+        except OSError:
+            pass
+        if raw_sock is not None:
+            try:
+                raw_sock.close()
+            except OSError:
+                pass
 
 
 def _classify_operator_notification(
@@ -1396,6 +1491,7 @@ class ReviewStore:
         notify_webhook_retry_base_sec: float = DEFAULT_WEBHOOK_RETRY_BASE_SEC,
         public_base_url: str | None = None,
         webhook_sender: Callable[[str, dict[str, str], bytes, float], tuple[int, str]] | None = None,
+        start_webhook_worker: bool = True,
     ) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1404,8 +1500,7 @@ class ReviewStore:
         self.opponent_timeout_sec = float(opponent_timeout_sec)
         self.pickup_timeout_sec = float(pickup_timeout_sec)
         self.notify_webhook_url = _clean_webhook_url(notify_webhook_url, "notify_webhook_url")
-        cleaned_pub = _clean_webhook_url(public_base_url, "public_base_url")
-        self.public_base_url = cleaned_pub.rstrip("/") if cleaned_pub else ""
+        self.public_base_url = _clean_public_base_url(public_base_url, "public_base_url")
         if float(notify_webhook_timeout_sec) <= 0:
             raise ValueError("notify_webhook_timeout_sec must be positive")
         if int(notify_webhook_max_attempts) < 1:
@@ -1439,7 +1534,18 @@ class ReviewStore:
         self._webhook_stop = threading.Event()
         self._webhook_thread: threading.Thread | None = None
         self._init_schema()
-        if self._webhook_enabled:
+        if start_webhook_worker and self._webhook_enabled:
+            self.start_webhook_worker()
+
+    def start_webhook_worker(self) -> None:
+        """Start the background post-commit webhook delivery worker if enabled and not yet running."""
+        if not self._webhook_enabled:
+            return
+        with self._webhook_cond:
+            if self._closed or self._webhook_stop.is_set():
+                return
+            if self._webhook_thread is not None and self._webhook_thread.is_alive():
+                return
             self._webhook_thread = threading.Thread(
                 target=self._webhook_worker_loop,
                 name="xreview-webhook-notifier",
@@ -1874,6 +1980,7 @@ class ReviewStore:
                     attempts INTEGER NOT NULL DEFAULT 0,
                     next_attempt_at REAL NOT NULL,
                     claiming_until REAL,
+                    claim_token TEXT,
                     last_error TEXT NOT NULL DEFAULT '',
                     delivered_at REAL,
                     created_at REAL NOT NULL,
@@ -1884,6 +1991,12 @@ class ReviewStore:
                     ON webhook_notifications(status, next_attempt_at);
                 """
             )
+            wh_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(webhook_notifications)").fetchall()
+            }
+            if "claim_token" not in wh_cols:
+                conn.execute("ALTER TABLE webhook_notifications ADD COLUMN claim_token TEXT")
 
             proj_cols = {
                 row["name"]
@@ -2422,10 +2535,6 @@ class ReviewStore:
         project_path = f"/p/{project_id}" if project_id else None
         room_path = f"/r/{room_id}" if room_id else None
         target_path = project_path or room_path or "/"
-        base = self.public_base_url
-        project_url = f"{base}{project_path}" if (base and project_path) else None
-        room_url = f"{base}{room_path}" if (base and room_path) else None
-        target_url = f"{base}{target_path}" if base else None
 
         title = (
             str(proj_view.get("title") or "")
@@ -2523,9 +2632,9 @@ class ReviewStore:
             "target_path": target_path,
             "project_path": project_path,
             "room_path": room_path,
-            "target_url": target_url,
-            "project_url": project_url,
-            "room_url": room_url,
+            "target_url": None,
+            "project_url": None,
+            "room_url": None,
             "title": title,
             "room_title": room_title,
             "author_client": author_client,
@@ -2548,16 +2657,8 @@ class ReviewStore:
             obj = json.loads(raw_payload_json)
         except Exception:
             return raw_payload_json.encode("utf-8")
-        if isinstance(obj, dict) and self.public_base_url:
-            base = self.public_base_url
-            for path_key, url_key in (
-                ("target_path", "target_url"),
-                ("project_path", "project_url"),
-                ("room_path", "room_url"),
-            ):
-                pval = obj.get(path_key)
-                if isinstance(pval, str) and pval.startswith("/"):
-                    obj[url_key] = f"{base}{pval}"
+        if isinstance(obj, dict):
+            obj = _apply_public_base_url(obj, self.public_base_url)
         return json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
     def _webhook_worker_loop(self) -> None:
@@ -2608,7 +2709,12 @@ class ReviewStore:
         out: list[dict[str, Any]] = []
         for r in rows:
             try:
-                parsed_payload = json.loads(r["payload_json"])
+                raw_obj = json.loads(r["payload_json"])
+                parsed_payload = (
+                    _apply_public_base_url(raw_obj, self.public_base_url)
+                    if isinstance(raw_obj, dict)
+                    else raw_obj
+                )
             except Exception:
                 parsed_payload = None
             out.append(
@@ -2636,25 +2742,29 @@ class ReviewStore:
         with self._webhook_delivery_lock:
             if self._closed or self._webhook_stop.is_set() or not self.db_path.parent.exists():
                 return 0, 0, False
+            max_att = self.notify_webhook_max_attempts
             now_scan = self._clock()
             with self._read_tx() as rconn:
-                expired_row = rconn.execute(
+                exhausted_row = rconn.execute(
                     """
                     SELECT COUNT(*) AS cnt
                     FROM webhook_notifications
-                    WHERE status = 'sending'
-                      AND claiming_until IS NOT NULL
-                      AND claiming_until <= ?
-                      AND attempts >= ?
+                    WHERE (status = 'pending' AND attempts >= ?)
+                       OR (
+                           status = 'sending'
+                           AND claiming_until IS NOT NULL
+                           AND claiming_until <= ?
+                           AND attempts >= ?
+                       )
                     """,
-                    (now_scan, self.notify_webhook_max_attempts),
+                    (max_att, now_scan, max_att),
                 ).fetchone()
-                has_expired = bool(expired_row is not None and int(expired_row["cnt"]) > 0)
+                has_exhausted = bool(exhausted_row is not None and int(exhausted_row["cnt"]) > 0)
                 due_rows = rconn.execute(
                     """
                     SELECT event_seq, notification_type, payload_json
                     FROM webhook_notifications
-                    WHERE (status = 'pending' AND next_attempt_at <= ?)
+                    WHERE (status = 'pending' AND next_attempt_at <= ? AND attempts < ?)
                        OR (
                            status = 'sending'
                            AND claiming_until IS NOT NULL
@@ -2664,7 +2774,7 @@ class ReviewStore:
                     ORDER BY event_seq ASC
                     LIMIT 32
                     """,
-                    (now_scan, now_scan, self.notify_webhook_max_attempts),
+                    (now_scan, max_att, now_scan, max_att),
                 ).fetchall()
                 future_row = rconn.execute(
                     """
@@ -2675,27 +2785,68 @@ class ReviewStore:
                 ).fetchone()
                 has_any_open = bool(future_row is not None and int(future_row["cnt"]) > 0)
 
-            if has_expired:
+            newly_failed_logs: list[tuple[int, str, int, str]] = []
+            if has_exhausted:
                 conn = self._connect()
                 try:
                     conn.execute("BEGIN IMMEDIATE")
-                    conn.execute(
+                    if self._closed or self._webhook_stop.is_set() or not self.db_path.parent.exists():
+                        conn.execute("ROLLBACK")
+                        return 0, 0, False
+                    ex_now = self._clock()
+                    cand_failed = conn.execute(
                         """
-                        UPDATE webhook_notifications
-                        SET status = 'failed',
-                            claiming_until = NULL,
-                            last_error = CASE
-                                WHEN last_error != '' THEN last_error
-                                ELSE 'interrupted before delivery confirmation'
-                            END,
-                            updated_at = ?
-                        WHERE status = 'sending'
-                          AND claiming_until IS NOT NULL
-                          AND claiming_until <= ?
-                          AND attempts >= ?
+                        SELECT event_seq, notification_type, status, attempts, claiming_until, claim_token, last_error
+                        FROM webhook_notifications
+                        WHERE (status = 'pending' AND attempts >= ?)
+                           OR (
+                               status = 'sending'
+                               AND claiming_until IS NOT NULL
+                               AND claiming_until <= ?
+                               AND attempts >= ?
+                           )
+                        ORDER BY event_seq ASC
                         """,
-                        (now_scan, now_scan, self.notify_webhook_max_attempts),
-                    )
+                        (max_att, ex_now, max_att),
+                    ).fetchall()
+                    for frow in cand_failed:
+                        f_seq = int(frow["event_seq"])
+                        f_type = str(frow["notification_type"])
+                        f_st = str(frow["status"])
+                        f_att = int(frow["attempts"])
+                        f_err = str(frow["last_error"] or "") or "interrupted before delivery confirmation"
+                        if f_st == "pending":
+                            cur_ex = conn.execute(
+                                """
+                                UPDATE webhook_notifications
+                                SET status = 'failed',
+                                    claiming_until = NULL,
+                                    claim_token = NULL,
+                                    last_error = ?,
+                                    updated_at = ?
+                                WHERE event_seq = ? AND status = 'pending' AND attempts = ?
+                                """,
+                                (f_err, ex_now, f_seq, f_att),
+                            )
+                        else:
+                            cur_ex = conn.execute(
+                                """
+                                UPDATE webhook_notifications
+                                SET status = 'failed',
+                                    claiming_until = NULL,
+                                    claim_token = NULL,
+                                    last_error = ?,
+                                    updated_at = ?
+                                WHERE event_seq = ?
+                                  AND status = 'sending'
+                                  AND attempts = ?
+                                  AND claiming_until IS NOT NULL
+                                  AND claiming_until <= ?
+                                """,
+                                (f_err, ex_now, f_seq, f_att, ex_now),
+                            )
+                        if cur_ex.rowcount == 1:
+                            newly_failed_logs.append((f_seq, f_type, f_att, f_err))
                     conn.execute("COMMIT")
                 except Exception:
                     if conn.in_transaction:
@@ -2704,8 +2855,17 @@ class ReviewStore:
                 finally:
                     conn.close()
 
+                for f_seq, f_type, f_att, f_err in newly_failed_logs:
+                    LOGGER.error(
+                        "webhook_delivery_failed event_seq=%d type=%s attempts=%d error=%s",
+                        f_seq,
+                        f_type,
+                        f_att,
+                        f_err,
+                    )
+
             if not due_rows:
-                if not has_expired:
+                if not has_exhausted:
                     return 0, 0, has_any_open
                 with self._read_tx() as rconn2:
                     rem_row = rconn2.execute(
@@ -2723,55 +2883,67 @@ class ReviewStore:
                 ev_seq = int(cand["event_seq"])
                 notif_type = str(cand["notification_type"])
                 raw_payload_json = str(cand["payload_json"])
-                claim_now = self._clock()
-                claim_until = claim_now + lease_duration
                 attempt_num = 0
+                claim_tok = uuid.uuid4().hex
+                aborted_before_claim = False
 
                 conn_claim = self._connect()
                 try:
                     conn_claim.execute("BEGIN IMMEDIATE")
-                    cur_claim = conn_claim.execute(
-                        """
-                        UPDATE webhook_notifications
-                        SET status = 'sending',
-                            attempts = attempts + 1,
-                            claiming_until = ?,
-                            updated_at = ?
-                        WHERE event_seq = ?
-                          AND (
-                              (status = 'pending' AND next_attempt_at <= ?)
-                              OR (
-                                  status = 'sending'
-                                  AND claiming_until IS NOT NULL
-                                  AND claiming_until <= ?
-                                  AND attempts < ?
+                    if self._closed or self._webhook_stop.is_set() or not self.db_path.parent.exists():
+                        conn_claim.execute("ROLLBACK")
+                        aborted_before_claim = True
+                    else:
+                        claim_now = self._clock()
+                        claim_until = claim_now + lease_duration
+                        cur_claim = conn_claim.execute(
+                            """
+                            UPDATE webhook_notifications
+                            SET status = 'sending',
+                                attempts = attempts + 1,
+                                claiming_until = ?,
+                                claim_token = ?,
+                                updated_at = ?
+                            WHERE event_seq = ?
+                              AND (
+                                  (status = 'pending' AND next_attempt_at <= ? AND attempts < ?)
+                                  OR (
+                                      status = 'sending'
+                                      AND claiming_until IS NOT NULL
+                                      AND claiming_until <= ?
+                                      AND attempts < ?
+                                  )
                               )
-                          )
-                        """,
-                        (
-                            claim_until,
-                            claim_now,
-                            ev_seq,
-                            claim_now,
-                            claim_now,
-                            self.notify_webhook_max_attempts,
-                        ),
-                    )
-                    if cur_claim.rowcount != 1:
+                            """,
+                            (
+                                claim_until,
+                                claim_tok,
+                                claim_now,
+                                ev_seq,
+                                claim_now,
+                                max_att,
+                                claim_now,
+                                max_att,
+                            ),
+                        )
+                        if cur_claim.rowcount != 1:
+                            conn_claim.execute("COMMIT")
+                            continue
+                        att_row = conn_claim.execute(
+                            "SELECT attempts FROM webhook_notifications WHERE event_seq = ?",
+                            (ev_seq,),
+                        ).fetchone()
+                        attempt_num = int(att_row["attempts"]) if att_row is not None else 1
                         conn_claim.execute("COMMIT")
-                        continue
-                    att_row = conn_claim.execute(
-                        "SELECT attempts FROM webhook_notifications WHERE event_seq = ?",
-                        (ev_seq,),
-                    ).fetchone()
-                    attempt_num = int(att_row["attempts"]) if att_row is not None else 1
-                    conn_claim.execute("COMMIT")
                 except Exception:
                     if conn_claim.in_transaction:
                         conn_claim.execute("ROLLBACK")
                     raise
                 finally:
                     conn_claim.close()
+
+                if aborted_before_claim:
+                    break
 
                 processed += 1
                 body_bytes = self._prepare_outbound_webhook_body(raw_payload_json)
@@ -2803,52 +2975,66 @@ class ReviewStore:
                 if not self.db_path.parent.exists():
                     break
                 finish_now = self._clock()
+                applied = False
                 conn_fin = self._connect()
                 try:
                     conn_fin.execute("BEGIN IMMEDIATE")
                     if ok:
-                        conn_fin.execute(
+                        cur_fin = conn_fin.execute(
                             """
                             UPDATE webhook_notifications
                             SET status = 'delivered',
                                 claiming_until = NULL,
+                                claim_token = NULL,
                                 last_error = '',
                                 delivered_at = ?,
                                 updated_at = ?
                             WHERE event_seq = ?
+                              AND status = 'sending'
+                              AND attempts = ?
+                              AND claim_token = ?
                             """,
-                            (finish_now, finish_now, ev_seq),
+                            (finish_now, finish_now, ev_seq, attempt_num, claim_tok),
                         )
-                    elif attempt_num < self.notify_webhook_max_attempts:
+                    elif attempt_num < max_att:
                         backoff = min(
                             60.0,
                             self.notify_webhook_retry_base_sec * (2 ** max(0, attempt_num - 1)),
                         )
                         next_at = finish_now + backoff
-                        conn_fin.execute(
+                        cur_fin = conn_fin.execute(
                             """
                             UPDATE webhook_notifications
                             SET status = 'pending',
                                 next_attempt_at = ?,
                                 claiming_until = NULL,
+                                claim_token = NULL,
                                 last_error = ?,
                                 updated_at = ?
                             WHERE event_seq = ?
+                              AND status = 'sending'
+                              AND attempts = ?
+                              AND claim_token = ?
                             """,
-                            (next_at, err_msg, finish_now, ev_seq),
+                            (next_at, err_msg, finish_now, ev_seq, attempt_num, claim_tok),
                         )
                     else:
-                        conn_fin.execute(
+                        cur_fin = conn_fin.execute(
                             """
                             UPDATE webhook_notifications
                             SET status = 'failed',
                                 claiming_until = NULL,
+                                claim_token = NULL,
                                 last_error = ?,
                                 updated_at = ?
                             WHERE event_seq = ?
+                              AND status = 'sending'
+                              AND attempts = ?
+                              AND claim_token = ?
                             """,
-                            (err_msg, finish_now, ev_seq),
+                            (err_msg, finish_now, ev_seq, attempt_num, claim_tok),
                         )
+                    applied = cur_fin.rowcount == 1
                     conn_fin.execute("COMMIT")
                 except Exception:
                     if conn_fin.in_transaction:
@@ -2857,7 +3043,14 @@ class ReviewStore:
                 finally:
                     conn_fin.close()
 
-                if ok:
+                if not applied:
+                    LOGGER.info(
+                        "webhook_attempt_superseded event_seq=%d type=%s attempt=%d",
+                        ev_seq,
+                        notif_type,
+                        attempt_num,
+                    )
+                elif ok:
                     delivered += 1
                     LOGGER.info(
                         "webhook_delivered event_seq=%d type=%s attempt=%d status=%d",
@@ -2866,13 +3059,13 @@ class ReviewStore:
                         attempt_num,
                         http_status,
                     )
-                elif attempt_num < self.notify_webhook_max_attempts:
+                elif attempt_num < max_att:
                     LOGGER.warning(
                         "webhook_delivery_retry_scheduled event_seq=%d type=%s attempt=%d/%d error=%s",
                         ev_seq,
                         notif_type,
                         attempt_num,
-                        self.notify_webhook_max_attempts,
+                        max_att,
                         err_msg,
                     )
                 else:
