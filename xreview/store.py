@@ -75,9 +75,8 @@ ALLOWED_FINDING_PATCH_KEYS = frozenset(
     }
 )
 
-MAX_COMMIT_REF_CHARS = 128
+MAX_COMMIT_REF_CHARS = 64
 MAX_VERIFICATION_CHARS = 240
-COMMIT_REF_RE = re.compile(r"^[A-Za-z0-9._/@^~:-]{4,128}$")
 HEX_COMMIT_RE = re.compile(r"^[0-9A-Fa-f]{7,64}$")
 
 DEFAULT_OPPONENT_TIMEOUT_SEC = 4 * 3600.0
@@ -593,13 +592,28 @@ def _clean_optional_commit_ref(value: Any, field_name: str) -> str:
     trimmed = value.strip()
     if not trimmed:
         return ""
-    if len(trimmed) > MAX_COMMIT_REF_CHARS or not COMMIT_REF_RE.match(trimmed):
+    if len(trimmed) > MAX_COMMIT_REF_CHARS or not HEX_COMMIT_RE.match(trimmed):
         raise ValidationError(
-            f"{field_name} must be a 4..{MAX_COMMIT_REF_CHARS} character Git commit SHA or ref without spaces"
+            f"{field_name} must be a 7..{MAX_COMMIT_REF_CHARS} character hexadecimal Git commit SHA "
+            "(e.g. from 'git rev-parse HEAD'); mutable symbolic refs like 'HEAD' or 'main' "
+            "do not uniquely identify a code version"
         )
-    if HEX_COMMIT_RE.match(trimmed):
-        return trimmed.lower()
-    return trimmed
+    return trimmed.lower()
+
+
+def _commits_match(sha_a: str, sha_b: str) -> bool:
+    if not sha_a or not sha_b:
+        return False
+    if sha_a == sha_b:
+        return True
+    if not (HEX_COMMIT_RE.match(sha_a) and HEX_COMMIT_RE.match(sha_b)):
+        return False
+    a_low = sha_a.lower()
+    b_low = sha_b.lower()
+    if len(a_low) == len(b_low):
+        return a_low == b_low
+    short, full = (a_low, b_low) if len(a_low) < len(b_low) else (b_low, a_low)
+    return full.startswith(short)
 
 
 def _clean_optional_verification(value: Any, field_name: str = "verification") -> str:
@@ -709,23 +723,29 @@ def _compute_version_binding_from_turns(turn_rows: list[Any]) -> dict[str, Any]:
             if b_c:
                 base_commit = b_c
             if h_c:
-                if h_c != head_commit:
+                if not _commits_match(h_c, head_commit):
                     head_commit = h_c
                     author_verification = ver_txt
-                elif ver_txt:
-                    author_verification = ver_txt
+                else:
+                    if len(h_c) >= len(head_commit):
+                        head_commit = h_c
+                    if ver_txt:
+                        author_verification = ver_txt
                 head_turn_seq = seq
-            elif ver_txt:
+            elif ver_txt and not head_commit:
                 author_verification = ver_txt
         elif actor == "reviewer":
             if rev_c:
-                if rev_c != reviewed_commit:
+                if not _commits_match(rev_c, reviewed_commit):
                     reviewed_commit = rev_c
                     reviewer_verification = ver_txt
-                elif ver_txt:
-                    reviewer_verification = ver_txt
+                else:
+                    if len(rev_c) >= len(reviewed_commit):
+                        reviewed_commit = rev_c
+                    if ver_txt:
+                        reviewer_verification = ver_txt
                 reviewed_turn_seq = seq
-            elif ver_txt:
+            elif ver_txt and not reviewed_commit:
                 reviewer_verification = ver_txt
 
     has_info = bool(
@@ -735,7 +755,7 @@ def _compute_version_binding_from_turns(turn_rows: list[Any]) -> dict[str, Any]:
         or author_verification
         or reviewer_verification
     )
-    head_verified = bool(head_commit and reviewed_commit and head_commit == reviewed_commit)
+    head_verified = _commits_match(head_commit, reviewed_commit)
     return {
         "has_version_info": has_info,
         "base_commit": base_commit,
@@ -846,6 +866,12 @@ def _load_stored_findings(raw: Any) -> list[dict[str, Any]]:
         opened_by = str(entry.get("opened_by") or "reviewer").strip()
         if opened_by not in ("author", "reviewer"):
             opened_by = "reviewer"
+        raw_pend = entry.get("pending_commit_seq")
+        pend_seq = (
+            int(raw_pend)
+            if isinstance(raw_pend, int) and not isinstance(raw_pend, bool) and raw_pend >= 0
+            else None
+        )
         items.append(
             {
                 "key": key,
@@ -860,9 +886,27 @@ def _load_stored_findings(raw: Any) -> list[dict[str, Any]]:
                 "addressed_commit": str(entry.get("addressed_commit") or ""),
                 "verified_commit": str(entry.get("verified_commit") or ""),
                 "updated_at": float(entry.get("updated_at") or 0.0),
+                "pending_commit_seq": pend_seq,
             }
         )
     return items
+
+
+def _format_finding_view(entry: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "key": str(entry["key"]),
+        "severity": str(entry.get("severity") or "blocking"),
+        "title": str(entry.get("title") or ""),
+        "location": str(entry.get("location") or ""),
+        "status": str(entry.get("status") or "open"),
+        "resolution": str(entry.get("resolution") or ""),
+        "opened_by": str(entry.get("opened_by") or "reviewer"),
+        "opened_turn_seq": int(entry.get("opened_turn_seq") or 0),
+        "updated_turn_seq": int(entry.get("updated_turn_seq") or 0),
+        "addressed_commit": str(entry.get("addressed_commit") or ""),
+        "verified_commit": str(entry.get("verified_commit") or ""),
+        "updated_at": float(entry.get("updated_at") or 0.0),
+    }
 
 
 def _apply_findings_patch(
@@ -871,6 +915,7 @@ def _apply_findings_patch(
     *,
     actor: str,
     turn_seq: int,
+    is_turn_commit: bool = True,
     pending_progress_seq: int | None = None,
     eff_head_commit: str = "",
     eff_reviewed_commit: str = "",
@@ -878,9 +923,11 @@ def _apply_findings_patch(
 ) -> tuple[list[dict[str, Any]], bool]:
     by_key: dict[str, dict[str, Any]] = {str(f["key"]): dict(f) for f in prev_findings}
     order: list[str] = [str(f["key"]) for f in prev_findings]
+    patched_keys: set[str] = set()
 
     for inp in parsed_patch or []:
         key = str(inp["key"])
+        patched_keys.add(key)
         prev = by_key.get(key)
         if prev is None:
             if len(order) >= MAX_FINDINGS:
@@ -910,6 +957,7 @@ def _apply_findings_patch(
                 "addressed_commit": "",
                 "verified_commit": "",
                 "updated_at": now,
+                "pending_commit_seq": None,
             }
             order.append(key)
             continue
@@ -921,6 +969,7 @@ def _apply_findings_patch(
         prev_res = str(prev.get("resolution") or "")
         prev_addr_c = str(prev.get("addressed_commit") or "")
         prev_ver_c = str(prev.get("verified_commit") or "")
+        prev_pend_seq = prev.get("pending_commit_seq")
 
         if actor == "developer":
             if inp["severity"] is not None and inp["severity"] != prev_sev:
@@ -945,15 +994,50 @@ def _apply_findings_patch(
             eff_sev = prev_sev
             eff_title = prev_title
             eff_loc = inp["location"] if inp["location"] is not None else prev_loc
-            eff_res = inp["resolution"] if inp["resolution"] is not None else prev_res
             if req_status == "addressed":
-                if not eff_res:
-                    raise ValidationError(
-                        f"marking finding {key!r} as 'addressed' requires a non-empty 'resolution'"
-                    )
-                next_addr_c = eff_head_commit if eff_head_commit else prev_addr_c
+                if prev_status != "addressed":
+                    if not inp["resolution"]:
+                        raise ValidationError(
+                            f"marking finding {key!r} as 'addressed' requires a non-empty 'resolution' in this update"
+                        )
+                    eff_res = str(inp["resolution"])
+                elif inp["resolution"] is not None:
+                    if not inp["resolution"]:
+                        raise ValidationError(
+                            f"finding {key!r} in status 'addressed' requires a non-empty 'resolution'"
+                        )
+                    eff_res = str(inp["resolution"])
+                else:
+                    eff_res = prev_res
+
+                explicitly_readdressed = (
+                    inp["status"] == "addressed"
+                    or prev_status != "addressed"
+                    or inp["resolution"] is not None
+                )
+                if is_turn_commit:
+                    if explicitly_readdressed:
+                        next_addr_c = eff_head_commit
+                        next_pend_seq = None
+                    else:
+                        next_addr_c = prev_addr_c
+                        next_pend_seq = prev_pend_seq
+                else:
+                    if explicitly_readdressed:
+                        next_addr_c = ""
+                        next_pend_seq = turn_seq
+                    else:
+                        next_addr_c = prev_addr_c
+                        next_pend_seq = prev_pend_seq
             else:
+                if inp["resolution"] is not None:
+                    eff_res = str(inp["resolution"])
+                elif prev_status == "open":
+                    eff_res = prev_res
+                else:
+                    eff_res = ""
                 next_addr_c = ""
+                next_pend_seq = None
             next_ver_c = ""
         else:
             req_status = str(inp["status"]) if inp["status"] is not None else prev_status
@@ -965,20 +1049,63 @@ def _apply_findings_patch(
             eff_sev = inp["severity"] if inp["severity"] is not None else prev_sev
             eff_title = inp["title"] if inp["title"] is not None else prev_title
             eff_loc = inp["location"] if inp["location"] is not None else prev_loc
-            eff_res = inp["resolution"] if inp["resolution"] is not None else prev_res
-            if req_status == "dismissed" and not eff_res:
-                raise ValidationError(
-                    f"dismissing finding {key!r} requires a non-empty 'resolution' reason"
-                )
-            next_addr_c = prev_addr_c
-            if req_status == "verified":
-                next_ver_c = (
-                    eff_reviewed_commit
-                    if eff_reviewed_commit
-                    else (prev_ver_c if prev_status == "verified" else "")
-                )
-            else:
+
+            if req_status == "dismissed":
+                if prev_status != "dismissed":
+                    if not inp["resolution"]:
+                        raise ValidationError(
+                            f"dismissing finding {key!r} requires a non-empty 'resolution' reason in this update"
+                        )
+                    eff_res = str(inp["resolution"])
+                elif inp["resolution"] is not None:
+                    if not inp["resolution"]:
+                        raise ValidationError(
+                            f"dismissed finding {key!r} requires a non-empty 'resolution' reason"
+                        )
+                    eff_res = str(inp["resolution"])
+                else:
+                    eff_res = prev_res
+                next_addr_c = ""
                 next_ver_c = ""
+                next_pend_seq = None
+            elif req_status == "open":
+                if inp["resolution"] is not None:
+                    eff_res = str(inp["resolution"])
+                elif prev_status == "open":
+                    eff_res = prev_res
+                else:
+                    eff_res = ""
+                next_addr_c = ""
+                next_ver_c = ""
+                next_pend_seq = None
+            else:
+                # req_status == "verified"
+                if inp["resolution"] is not None:
+                    eff_res = str(inp["resolution"])
+                elif prev_status in ("addressed", "verified"):
+                    eff_res = prev_res
+                else:
+                    eff_res = ""
+                next_addr_c = prev_addr_c
+                explicitly_reverified = (
+                    inp["status"] == "verified"
+                    or prev_status != "verified"
+                    or inp["resolution"] is not None
+                )
+                if is_turn_commit:
+                    if explicitly_reverified:
+                        next_ver_c = eff_reviewed_commit
+                        next_pend_seq = None
+                    else:
+                        next_ver_c = prev_ver_c
+                        next_pend_seq = prev_pend_seq
+                else:
+                    if explicitly_reverified:
+                        next_ver_c = ""
+                        next_pend_seq = turn_seq
+                    else:
+                        next_ver_c = prev_ver_c
+                        next_pend_seq = prev_pend_seq
 
         item_changed = (
             eff_sev != prev_sev
@@ -988,6 +1115,7 @@ def _apply_findings_patch(
             or eff_res != prev_res
             or next_addr_c != prev_addr_c
             or next_ver_c != prev_ver_c
+            or next_pend_seq != prev_pend_seq
         )
         updated_item = dict(prev)
         updated_item.update(
@@ -999,36 +1127,31 @@ def _apply_findings_patch(
                 "resolution": eff_res,
                 "addressed_commit": next_addr_c,
                 "verified_commit": next_ver_c,
+                "pending_commit_seq": next_pend_seq,
                 "updated_turn_seq": turn_seq if item_changed else int(prev.get("updated_turn_seq") or 0),
                 "updated_at": now if item_changed else float(prev.get("updated_at") or now),
             }
         )
         by_key[key] = updated_item
 
-    if pending_progress_seq is not None:
+    if is_turn_commit and pending_progress_seq is not None:
         for key in order:
-            item = by_key[key]
-            if int(item.get("updated_turn_seq") or -1) != pending_progress_seq:
+            if key in patched_keys:
                 continue
-            if (
-                actor == "developer"
-                and item.get("status") == "addressed"
-                and not item.get("addressed_commit")
-                and eff_head_commit
-            ):
+            item = by_key[key]
+            if item.get("pending_commit_seq") != pending_progress_seq:
+                continue
+            if actor == "developer" and item.get("status") == "addressed":
                 patched = dict(item)
                 patched["addressed_commit"] = eff_head_commit
+                patched["pending_commit_seq"] = None
                 patched["updated_turn_seq"] = turn_seq
                 patched["updated_at"] = now
                 by_key[key] = patched
-            elif (
-                actor == "reviewer"
-                and item.get("status") == "verified"
-                and not item.get("verified_commit")
-                and eff_reviewed_commit
-            ):
+            elif actor == "reviewer" and item.get("status") == "verified":
                 patched = dict(item)
                 patched["verified_commit"] = eff_reviewed_commit
+                patched["pending_commit_seq"] = None
                 patched["updated_turn_seq"] = turn_seq
                 patched["updated_at"] = now
                 by_key[key] = patched
@@ -1081,6 +1204,70 @@ def _build_findings_summary(findings: list[dict[str, Any]]) -> dict[str, int]:
         "verified_non_blocking": ver_nb,
         "dismissed_non_blocking": dis_nb,
     }
+
+
+def _ensure_reviewer_commit_matches_head(
+    *,
+    room_id: str,
+    action: str,
+    room_head_commit: str,
+    prior_reviewed_commit: str,
+    turn_reviewed_commit: str,
+    cur_findings: list[dict[str, Any]],
+    parsed_findings_edit: list[dict[str, Any]] | None,
+    pending_progress_seq: int,
+) -> None:
+    patch_by_key = {str(p["key"]): p for p in (parsed_findings_edit or [])}
+    verifying_keys: list[str] = []
+    cur_by_key = {str(f["key"]): f for f in cur_findings}
+
+    for key, p in patch_by_key.items():
+        prev = cur_by_key.get(key)
+        prev_st = str(prev.get("status") or "open") if prev is not None else "open"
+        eff_st = str(p["status"]) if p["status"] is not None else prev_st
+        if eff_st == "verified" and (
+            p["status"] == "verified" or prev_st != "verified" or p["resolution"] is not None
+        ):
+            verifying_keys.append(key)
+
+    for f in cur_findings:
+        key = str(f["key"])
+        if key in patch_by_key:
+            continue
+        if f.get("status") == "verified" and f.get("pending_commit_seq") == pending_progress_seq:
+            verifying_keys.append(key)
+
+    requires_matching_version = (action == "done") or bool(verifying_keys)
+    if not requires_matching_version:
+        return
+
+    if turn_reviewed_commit:
+        if room_head_commit and not _commits_match(room_head_commit, turn_reviewed_commit):
+            op_desc = (
+                f"approve/close room {room_id!r}"
+                if action == "done"
+                else f"verify finding(s) {', '.join(verifying_keys)} in room {room_id!r}"
+            )
+            raise ConflictError(
+                "commit_mismatch",
+                f"cannot {op_desc}: reviewer reviewed_commit {turn_reviewed_commit!r} "
+                f"does not match author's latest head_commit {room_head_commit!r}; "
+                f"inspect {room_head_commit!r} and pass reviewed_commit={room_head_commit!r}",
+            )
+    elif room_head_commit and prior_reviewed_commit and not _commits_match(
+        room_head_commit, prior_reviewed_commit
+    ):
+        op_desc = (
+            f"approve/close room {room_id!r}"
+            if action == "done"
+            else f"verify finding(s) {', '.join(verifying_keys)} in room {room_id!r}"
+        )
+        raise ConflictError(
+            "commit_mismatch",
+            f"cannot {op_desc}: author's latest head_commit is {room_head_commit!r} "
+            f"while reviewer's last reviewed_commit is {prior_reviewed_commit!r}; "
+            f"inspect {room_head_commit!r} and pass reviewed_commit={room_head_commit!r}",
+        )
 
 
 def _ensure_no_unresolved_blocking_findings(
@@ -2363,7 +2550,7 @@ class ReviewStore:
             "timeout_waiting_role": timeout_waiting_role,
             "timeout_message_id": timeout_msg_id,
             "timeout_message": timeout_msg_text,
-            "findings": stored_findings,
+            "findings": [_format_finding_view(f) for f in stored_findings],
             "findings_summary": findings_summary,
             "version_binding": version_binding,
             "latest_turn": latest_turn,
@@ -2616,10 +2803,29 @@ class ReviewStore:
                 patched.setdefault("timeout_waiting_role", None)
                 patched.setdefault("timeout_message_id", None)
                 raw_hist_findings = patched.get("findings")
-                hist_findings = raw_hist_findings if isinstance(raw_hist_findings, list) else []
-                patched.setdefault("findings", hist_findings)
+                hist_findings = (
+                    [_format_finding_view(f) for f in raw_hist_findings if isinstance(f, dict) and f.get("key")]
+                    if isinstance(raw_hist_findings, list)
+                    else []
+                )
+                patched["findings"] = hist_findings
                 patched.setdefault("findings_summary", _build_findings_summary(hist_findings))
-                patched.setdefault("version_binding", _empty_version_binding())
+                if not isinstance(patched.get("version_binding"), dict):
+                    hist_tc = int(patched.get("turn_count", 0))
+                    hist_rid = patched.get("room_id")
+                    if hist_tc > 0 and isinstance(hist_rid, str) and hist_rid:
+                        v_rows = conn.execute(
+                            """
+                            SELECT seq, actor, base_commit, head_commit, reviewed_commit, verification
+                            FROM turns
+                            WHERE room_id = ? AND seq <= ?
+                            ORDER BY seq ASC
+                            """,
+                            (hist_rid, hist_tc),
+                        ).fetchall()
+                        patched["version_binding"] = _compute_version_binding_from_turns(v_rows)
+                    else:
+                        patched["version_binding"] = _empty_version_binding()
                 return patched
             return snapshot
         room_id = snapshot["room_id"]
@@ -2674,7 +2880,11 @@ class ReviewStore:
         hydrated.setdefault("timeout_message_id", None)
         hydrated.setdefault("timeout_message", None)
         raw_h_findings = hydrated.get("findings")
-        eff_h_findings = raw_h_findings if isinstance(raw_h_findings, list) else []
+        eff_h_findings = (
+            [_format_finding_view(f) for f in raw_h_findings if isinstance(f, dict) and f.get("key")]
+            if isinstance(raw_h_findings, list)
+            else []
+        )
         hydrated["findings"] = eff_h_findings
         hydrated.setdefault("findings_summary", _build_findings_summary(eff_h_findings))
         if not isinstance(hydrated.get("version_binding"), dict):
@@ -2730,6 +2940,22 @@ class ReviewStore:
             else self._is_cli_role_connected(project_id, eff_active_rid, "reviewer")
         )
         if not include_details:
+            active_short = hydrated.get("active_room")
+            if isinstance(active_short, dict):
+                hydrated["active_room"] = self._hydrate_historical_snapshot(
+                    conn, active_short, include_turns=False
+                )
+            latest_short = hydrated.get("latest_room")
+            if isinstance(latest_short, dict):
+                if (
+                    isinstance(hydrated.get("active_room"), dict)
+                    and latest_short.get("room_id") == hydrated["active_room"].get("room_id")
+                ):
+                    hydrated["latest_room"] = hydrated["active_room"]
+                else:
+                    hydrated["latest_room"] = self._hydrate_historical_snapshot(
+                        conn, latest_short, include_turns=False
+                    )
             return hydrated
         hist_event_seq = int(hydrated.get("event_seq", 0))
         hist_op_id = int(hydrated.get("last_operator_msg_id", 0))
@@ -3745,11 +3971,37 @@ class ReviewStore:
                     parsed_findings_edit,
                     actor=actor,
                     turn_seq=next_seq,
+                    is_turn_commit=True,
                     pending_progress_seq=current_turn_count,
                     eff_head_commit=head_commit,
                     eff_reviewed_commit=reviewed_commit,
                     now=now,
                 )
+                if actor == "reviewer":
+                    prior_ver_rows = (
+                        conn.execute(
+                            """
+                            SELECT seq, actor, base_commit, head_commit, reviewed_commit, verification
+                            FROM turns
+                            WHERE room_id = ? AND seq <= ?
+                            ORDER BY seq ASC
+                            """,
+                            (room_id, current_turn_count),
+                        ).fetchall()
+                        if current_turn_count > 0
+                        else []
+                    )
+                    prior_vb = _compute_version_binding_from_turns(prior_ver_rows)
+                    _ensure_reviewer_commit_matches_head(
+                        room_id=room_id,
+                        action=action,
+                        room_head_commit=str(prior_vb["head_commit"] or ""),
+                        prior_reviewed_commit=str(prior_vb["reviewed_commit"] or ""),
+                        turn_reviewed_commit=reviewed_commit,
+                        cur_findings=cur_findings,
+                        parsed_findings_edit=parsed_findings_edit,
+                        pending_progress_seq=current_turn_count,
+                    )
                 if action == "done":
                     _ensure_no_unresolved_blocking_findings(
                         next_findings,
@@ -4362,6 +4614,7 @@ class ReviewStore:
                         parsed_findings_edit,
                         actor=actor,
                         turn_seq=current_turn_count,
+                        is_turn_commit=False,
                         now=now,
                     )
                 next_findings_json = json.dumps(

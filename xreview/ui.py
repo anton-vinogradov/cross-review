@@ -2582,6 +2582,20 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
     }
 
+    function roomHasUnclosedFindings(room) {
+      if (!room) return false;
+      const fs = room.findings_summary;
+      if (fs && (
+        Number(fs.unresolved_blocking || 0) > 0
+        || Number(fs.open_non_blocking || 0) > 0
+        || Number(fs.addressed_non_blocking || 0) > 0
+      )) {
+        return true;
+      }
+      const list = Array.isArray(room.findings) ? room.findings : [];
+      return list.some((f) => f && (f.status === "open" || f.status === "addressed"));
+    }
+
     function isReviewerApprovedDone(room) {
       if (!room || room.ball !== "done") return false;
       const turns = Array.isArray(room.turns) && room.turns.length > 0 ? room.turns : null;
@@ -2678,12 +2692,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
       if (room.ball === "done") {
         if (isReviewerApprovedDone(room)) {
+          const hasOpenNotes = roomHasUnclosedFindings(room);
           return {
             tone: "tone-done",
             hollowDot: false,
             since: room.ball_updated_at || room.updated_at,
-            badge: "Завершено · замечаний нет",
-            bannerTitle: "Завершено · замечаний нет",
+            badge: hasOpenNotes ? "Одобрено · открытых блокеров нет" : "Завершено · замечаний нет",
+            bannerTitle: hasOpenNotes ? "Завершено · открытых блокеров нет" : "Завершено · замечаний нет",
             hint: ""
           };
         }
@@ -2796,11 +2811,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
       if (t.action === "done") {
         if (t.actor === "reviewer") {
+          const hasOpenNotesTurn = roomHasUnclosedFindings(room);
           return {
             cardClass: "turn-done",
             pillClass: "role-done",
             arrow: t.client_name + " → Завершение",
-            badge: "Ревью закрыто без замечаний",
+            badge: hasOpenNotesTurn ? "Ревью одобрено · открытых блокеров нет" : "Ревью закрыто без замечаний",
             leftLabel: "Что пересмотрено",
             rightLabel: "Итог"
           };
@@ -6271,10 +6287,22 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       return s.length > 28 ? (s.slice(0, 25) + "…") : s;
     }
 
+    function commitsMatch(a, b) {
+      const sa = String(a || "").trim().toLowerCase();
+      const sb = String(b || "").trim().toLowerCase();
+      if (!sa || !sb) return false;
+      if (sa === sb) return true;
+      if (!/^[0-9a-f]{7,64}$/.test(sa) || !/^[0-9a-f]{7,64}$/.test(sb)) return false;
+      if (sa.length === sb.length) return false;
+      return sa.length < sb.length ? sb.startsWith(sa) : sa.startsWith(sb);
+    }
+
     function formatFindingsChipSuffix(fs) {
       if (!fs || !Number(fs.total)) return "";
       const openB = Number(fs.open_blocking || 0);
       const addrB = Number(fs.addressed_blocking || 0);
+      const verB = Number(fs.verified_blocking || 0);
+      const disB = Number(fs.dismissed_blocking || 0);
       const blkTot = Number(fs.blocking_total || 0);
       if (openB > 0 && addrB > 0) {
         return " · блокеры: " + openB + " откр., " + addrB + " испр. автором";
@@ -6286,8 +6314,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         return " · блокеры: " + addrB + " испр. автором (ждут ревьюера)";
       }
       if (blkTot > 0) {
-        const closedB = Number(fs.verified_blocking || 0) + Number(fs.dismissed_blocking || 0);
-        return " · блокеры: " + closedB + "/" + blkTot + " проверено ✓";
+        if (verB > 0 && disB > 0) {
+          return " · блокеры закрыты: " + (verB + disB) + "/" + blkTot + " (пров.: " + verB + ", снято: " + disB + ") ✓";
+        }
+        if (disB > 0) {
+          return " · блокеры сняты: " + disB + "/" + blkTot + " ✓";
+        }
+        return " · блокеры проверены: " + verB + "/" + blkTot + " ✓";
       }
       return " · замечания: " + Number(fs.total);
     }
@@ -6370,13 +6403,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         leftGroup.appendChild(bChip);
       }
 
-      if (vb.head_verified && revC) {
+      const isMatch = Boolean(vb.head_verified || (headC && revC && commitsMatch(headC, revC)));
+      if (isMatch && revC) {
         const rChip = document.createElement("span");
         rChip.className = "version-chip is-verified mono";
         rChip.title = revC;
         rChip.textContent = "Проверено ревьюером: " + shortCommitRef(revC) + " ✓";
         leftGroup.appendChild(rChip);
-      } else if (headC && revC && headC !== revC) {
+      } else if (headC && revC && !isMatch) {
         const sChip = document.createElement("span");
         sChip.className = "version-chip is-stale mono";
         sChip.title = "автор=" + headC + ", проверено=" + revC;
@@ -6399,7 +6433,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       if (revVer || authVer) {
         const rightGroup = document.createElement("div");
         rightGroup.className = "version-chips-group";
-        if (authVer && (!vb.head_verified || !revVer)) {
+        if (authVer && (!isMatch || !revVer)) {
           const avChip = document.createElement("span");
           avChip.className = "version-chip is-verif";
           avChip.textContent = "Проверки автора: " + authVer;
@@ -6408,7 +6442,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         if (revVer) {
           const rvChip = document.createElement("span");
           rvChip.className = "version-chip is-verif";
-          rvChip.textContent = (vb.head_verified || !headC || !revC)
+          rvChip.textContent = (isMatch || !headC || !revC)
             ? ("Проверки ревьюера: " + revVer)
             : ("Ревьюер @ " + shortCommitRef(revC) + ": " + revVer);
           rightGroup.appendChild(rvChip);
@@ -6499,10 +6533,20 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         headRight.appendChild(pAddr);
       }
       if (blkTotal > 0 && (verBlocking + disBlocking) > 0) {
+        const allClosed = openBlocking === 0 && addrBlocking === 0;
         const pVer = document.createElement("span");
-        pVer.className = (openBlocking === 0 && addrBlocking === 0) ? "stat-pill is-ok-pill" : "stat-pill";
-        pVer.textContent = "Проверено ревьюером: " + (verBlocking + disBlocking) + " из " + blkTotal
-          + ((openBlocking === 0 && addrBlocking === 0) ? " ✓" : "");
+        pVer.className = allClosed ? "stat-pill is-ok-pill" : "stat-pill";
+        if (verBlocking > 0 && disBlocking > 0) {
+          pVer.textContent = "Закрыто блокеров: " + (verBlocking + disBlocking) + " из " + blkTotal
+            + " (пров.: " + verBlocking + ", снято: " + disBlocking + ")"
+            + (allClosed ? " ✓" : "");
+        } else if (disBlocking > 0) {
+          pVer.textContent = "Снято блокеров: " + disBlocking + " из " + blkTotal
+            + (allClosed ? " ✓" : "");
+        } else {
+          pVer.textContent = "Проверено ревьюером: " + verBlocking + " из " + blkTotal
+            + (allClosed ? " ✓" : "");
+        }
         headRight.appendChild(pVer);
       }
       if (nonBlkTotal > 0) {

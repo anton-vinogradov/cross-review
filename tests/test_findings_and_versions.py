@@ -1145,6 +1145,884 @@ vm.runInContext(uiCode, ctx);
             )
             self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
 
+    def test_reviewer_cannot_verify_or_approve_on_mismatched_sha_but_can_return_remarks_and_short_sha_matches(
+        self,
+    ) -> None:
+        """Review #6 P1 #1: block verified/done when reviewer SHA mismatches author head_commit; allow return & short-vs-full SHA."""
+        sha_a = "aaaaaaaaaaaa1111111111112222222222223333"
+        sha_b = "bbbbbbbbbbbb4444444444445555555555556666"
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            harness = SwappableServerHarness(Path(tmp_str) / "mismatch.db")
+            self.addCleanup(harness.close)
+            c = harness.client(harness.admin_token)
+
+            c.create_project(
+                title="Final SHA gate",
+                goal="Prevent stale-SHA project approval",
+                done_items=["Stage 1"],
+                remaining_items=[],
+                final_review=True,
+                project_id="p-sha",
+                room_id="r-sha-1",
+                artifacts=[
+                    {
+                        "key": "core-art",
+                        "title": "Core deliverable",
+                        "status": "ready",
+                        "summary": "Ready for final verification.",
+                    }
+                ],
+                head_commit=sha_a,
+                verification="158/158 OK on A",
+                initial_turn={
+                    "action": "review",
+                    "summary_primary": "Submitted A.",
+                    "summary_next": "Final review.",
+                },
+            )
+            c.send_project_turn(
+                "p-sha",
+                "r-sha-1",
+                "reviewer",
+                1,
+                "Found blocker on A",
+                "Fix on B",
+                action="return",
+                reviewed_commit=sha_a,
+                findings=[{"key": "blk-1", "title": "Check commit match before closing"}],
+            )
+            c.send_project_turn(
+                "p-sha",
+                "r-sha-1",
+                "author",
+                2,
+                "Fixed on B",
+                "Re-verify on B",
+                action="review",
+                head_commit=sha_b,
+                verification="160/160 OK on B",
+                findings=[
+                    {
+                        "key": "blk-1",
+                        "status": "addressed",
+                        "resolution": "Added commit_mismatch check inside add_turn transaction.",
+                    }
+                ],
+            )
+
+            # 1. Reviewer sends stale `reviewed_commit=sha_a` with `verified` and `done` -> 409 commit_mismatch, zero side effects!
+            with self.assertRaises(RemoteAPIError) as ctx_stale_sha:
+                c.send_project_turn(
+                    "p-sha",
+                    "r-sha-1",
+                    "reviewer",
+                    3,
+                    "Premature approval on A",
+                    "Done",
+                    action="done",
+                    reviewed_commit=sha_a,
+                    findings=[{"key": "blk-1", "status": "verified"}],
+                )
+            self.assertEqual(ctx_stale_sha.exception.status, 409)
+            self.assertEqual(ctx_stale_sha.exception.code, "commit_mismatch")
+            self.assertIn(sha_a, ctx_stale_sha.exception.message)
+            self.assertIn(sha_b, ctx_stale_sha.exception.message)
+
+            proj_after_reject = c.get_project("p-sha")
+            self.assertEqual(proj_after_reject["status"], "active")
+            self.assertFalse(proj_after_reject["approved_by_reviewer"])
+            self.assertEqual(proj_after_reject["artifacts"][0]["status"], "ready")
+            self.assertEqual(proj_after_reject["active_room"]["turn_count"], 3)
+            self.assertEqual(proj_after_reject["active_room"]["findings"][0]["status"], "addressed")
+
+            # 2. Reviewer omits `reviewed_commit` while prior `reviewed_commit=sha_a` mismatches `head_commit=sha_b` -> 409!
+            with self.assertRaises(RemoteAPIError) as ctx_omitted_stale:
+                c.send_project_turn(
+                    "p-sha",
+                    "r-sha-1",
+                    "reviewer",
+                    3,
+                    "Omitted reviewed_commit after new head_commit",
+                    "Done",
+                    action="done",
+                    findings=[{"key": "blk-1", "status": "verified"}],
+                )
+            self.assertEqual(ctx_omitted_stale.exception.status, 409)
+            self.assertEqual(ctx_omitted_stale.exception.code, "commit_mismatch")
+            self.assertIn(sha_a, ctx_omitted_stale.exception.message)
+            self.assertIn(sha_b, ctx_omitted_stale.exception.message)
+
+            # 3. Reviewer ALSO cannot confirm `status='verified'` on `action='return'` with stale `reviewed_commit=sha_a`:
+            with self.assertRaises(RemoteAPIError) as ctx_ver_return:
+                c.send_project_turn(
+                    "p-sha",
+                    "r-sha-1",
+                    "reviewer",
+                    3,
+                    "Verify on wrong SHA",
+                    "Return",
+                    action="return",
+                    reviewed_commit=sha_a,
+                    findings=[{"key": "blk-1", "status": "verified"}],
+                )
+            self.assertEqual(ctx_ver_return.exception.status, 409)
+            self.assertEqual(ctx_ver_return.exception.code, "commit_mismatch")
+
+            # 4. Returning remarks on an older SHA WITHOUT `verified` or `done` remains allowed:
+            r_old_note = c.send_project_turn(
+                "p-sha",
+                "r-sha-1",
+                "reviewer",
+                3,
+                "Additional remark spotted while re-reading A",
+                "Confirm on B",
+                action="return",
+                reviewed_commit=sha_a,
+                findings=[{"key": "blk-2", "title": "Also cover standalone rooms"}],
+            )
+            self.assertEqual(r_old_note["room"]["ball"], "developer")
+
+            c.send_project_turn(
+                "p-sha",
+                "r-sha-1",
+                "author",
+                4,
+                "Covered standalone rooms on B",
+                "Approve on B",
+                action="review",
+                head_commit=sha_b,
+                findings=[
+                    {"key": "blk-2", "status": "addressed", "resolution": "Added standalone test."}
+                ],
+            )
+
+            # 5. Abbreviated 12-char SHA prefix of `sha_b` matches full 40-char `sha_b` and approves cleanly!
+            approved = c.send_project_turn(
+                "p-sha",
+                "r-sha-1",
+                "reviewer",
+                5,
+                "Verified both fixes on B",
+                "Completed",
+                action="done",
+                reviewed_commit=sha_b[:12],
+                verification="162/162 OK on B",
+                findings=[
+                    {"key": "blk-1", "status": "verified"},
+                    {"key": "blk-2", "status": "verified"},
+                ],
+            )
+            self.assertEqual(approved["project"]["status"], "completed")
+            self.assertTrue(approved["project"]["approved_by_reviewer"])
+            self.assertEqual(approved["project"]["artifacts"][0]["status"], "verified")
+            self.assertTrue(approved["room"]["version_binding"]["head_verified"])
+
+            # 6. Standalone room also rejects `done` on mismatched SHA:
+            c.create_room(
+                title="Standalone SHA mismatch",
+                room_id="r-stand-sha",
+                head_commit=sha_b,
+                initial_turn={
+                    "action": "review",
+                    "summary_primary": "Submitted B",
+                    "summary_next": "Review",
+                },
+            )
+            with self.assertRaises(RemoteAPIError) as ctx_stand_sha:
+                c.send_turn(
+                    room_id="r-stand-sha",
+                    actor="reviewer",
+                    expected_turn_seq=1,
+                    action="done",
+                    reviewed_commit=sha_a,
+                    summary_primary="Wrong SHA",
+                    summary_next="Done",
+                )
+            self.assertEqual(ctx_stand_sha.exception.status, 409)
+            self.assertEqual(ctx_stand_sha.exception.code, "commit_mismatch")
+            self.assertEqual(c.get_room("r-stand-sha")["ball"], "reviewer")
+
+    def test_client_preserves_conflicting_initial_fields_and_blocks_author_reviewed_commit_on_old_server(
+        self,
+    ) -> None:
+        """Review #6 P1 #2: ReviewClient must not clobber initial_turn.findings/commits and must block initial_turn.reviewed_commit."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            harness = SwappableServerHarness(Path(tmp_str) / "client_conflict.db")
+            self.addCleanup(harness.close)
+            c = harness.client(harness.admin_token)
+
+            # 1. Conflicting `initial_turn.findings` (blocker) vs `findings` (non-blocking) in `create_room(action='done')` -> 400!
+            with self.assertRaises(RemoteAPIError) as ctx_cr_conf:
+                c.create_room(
+                    title="Conflict room",
+                    room_id="r-conf-never",
+                    findings=[{"key": "n1", "severity": "non_blocking", "title": "Nit"}],
+                    initial_turn={
+                        "action": "done",
+                        "summary_primary": "Done",
+                        "summary_next": "None",
+                        "findings": [{"key": "b1", "severity": "blocking", "title": "Hidden blocker"}],
+                    },
+                )
+            self.assertEqual(ctx_cr_conf.exception.status, 400)
+            self.assertIn("conflicting findings", ctx_cr_conf.exception.message)
+            with self.assertRaises(RemoteAPIError) as ctx_404:
+                c.get_room("r-conf-never")
+            self.assertEqual(ctx_404.exception.status, 404)
+
+            # 2. Conflicting `initial_turn.findings` and `initial_turn.head_commit` in `create_project` -> 400!
+            with self.assertRaises(RemoteAPIError) as ctx_cp_conf:
+                c.create_project(
+                    title="Conflict project",
+                    goal="Goal",
+                    remaining_items=["Step 1"],
+                    project_id="p-conf-never",
+                    findings=[{"key": "n1", "severity": "non_blocking", "title": "Nit"}],
+                    initial_turn={
+                        "action": "review",
+                        "summary_primary": "S",
+                        "summary_next": "N",
+                        "findings": [{"key": "b1", "severity": "blocking", "title": "Blocker"}],
+                    },
+                )
+            self.assertEqual(ctx_cp_conf.exception.status, 400)
+            self.assertIn("conflicting findings", ctx_cp_conf.exception.message)
+
+            with self.assertRaises(RemoteAPIError) as ctx_hc_conf:
+                c.create_room(
+                    title="Conflict commit",
+                    room_id="r-hc-never",
+                    head_commit="aaaa1111bbbb2222",
+                    initial_turn={
+                        "action": "review",
+                        "summary_primary": "S",
+                        "summary_next": "N",
+                        "head_commit": "cccc3333dddd4444",
+                    },
+                )
+            self.assertEqual(ctx_hc_conf.exception.status, 400)
+            self.assertIn("conflicting head_commit", ctx_hc_conf.exception.message)
+
+            # Identical values on both `initial_turn` and keyword args remain allowed:
+            same_findings = [{"key": "b-same", "severity": "blocking", "title": "Same blocker"}]
+            ok_room = c.create_room(
+                title="Identical fields",
+                room_id="r-same-ok",
+                head_commit="aaaa1111bbbb2222",
+                findings=same_findings,
+                initial_turn={
+                    "action": "review",
+                    "summary_primary": "S",
+                    "summary_next": "N",
+                    "head_commit": "aaaa1111bbbb2222",
+                    "findings": same_findings,
+                },
+            )
+            self.assertEqual(len(ok_room["findings"]), 1)
+
+            # 3. `initial_turn.reviewed_commit` against an OLD pre-Stage-A server fails BEFORE POST (`GET /api/health` only):
+            old_calls: list[tuple[str, str]] = []
+
+            def fake_old_transport(
+                method: str,
+                path: str,
+                headers: dict[str, str],
+                body: bytes | None,
+                timeout: float,
+            ) -> tuple[int, bytes]:
+                old_calls.append((method, path))
+                old_client._capture_response_headers(
+                    {"X-XReview-Capabilities": "goal_spec,artifacts,project_pause,site_skill"}
+                )
+                return 200, b'{"status":"ok","version":"395f2b7"}'
+
+            old_client = ReviewClient(base_url="http://127.0.0.1:8765", transport=fake_old_transport)
+            with self.assertRaises(RemoteAPIError) as ctx_old_rc:
+                old_client.create_room(
+                    title="Old server reviewed_commit leak",
+                    initial_turn={
+                        "action": "review",
+                        "summary_primary": "S",
+                        "summary_next": "N",
+                        "reviewed_commit": "aaaa1111bbbb2222",
+                    },
+                )
+            self.assertEqual(ctx_old_rc.exception.status, 501)
+            self.assertEqual(old_calls, [("GET", "/api/health")])
+
+    def test_addressed_and_dismissed_require_fresh_resolution_in_current_patch(self) -> None:
+        """Review #6 P2 #3: transitioning to addressed or dismissed cannot inherit the partner's previous resolution."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            harness = SwappableServerHarness(Path(tmp_str) / "res_inherit.db")
+            self.addCleanup(harness.close)
+            c = harness.client(harness.admin_token)
+
+            c.create_room(
+                title="Resolution ownership",
+                room_id="r-res",
+                initial_turn={"action": "review", "summary_primary": "S", "summary_next": "N"},
+            )
+            c.send_turn(
+                room_id="r-res",
+                actor="reviewer",
+                expected_turn_seq=1,
+                action="return",
+                findings=[{"key": "b1", "title": "Fix retry loop"}],
+                summary_primary="Opened b1",
+                summary_next="Fix",
+            )
+            c.send_turn(
+                room_id="r-res",
+                actor="author",
+                expected_turn_seq=2,
+                action="review",
+                findings=[
+                    {"key": "b1", "status": "addressed", "resolution": "Author fix description"}
+                ],
+                summary_primary="Addressed b1",
+                summary_next="Verify",
+            )
+
+            # Reviewer cannot transition `addressed -> dismissed` without passing a dismissal reason in THIS update:
+            with self.assertRaises(RemoteAPIError) as ctx_dis_prog:
+                c.update_progress(
+                    room_id="r-res",
+                    actor="reviewer",
+                    expected_turn_seq=3,
+                    findings=[{"key": "b1", "status": "dismissed"}],
+                )
+            self.assertEqual(ctx_dis_prog.exception.status, 400)
+
+            with self.assertRaises(RemoteAPIError) as ctx_dis_send:
+                c.send_turn(
+                    room_id="r-res",
+                    actor="reviewer",
+                    expected_turn_seq=3,
+                    action="done",
+                    findings=[{"key": "b1", "status": "dismissed"}],
+                    summary_primary="Dismissed without reason",
+                    summary_next="Done",
+                )
+            self.assertEqual(ctx_dis_send.exception.status, 400)
+
+            # Reviewer reopens with a failure comment -> Author cannot mark `open -> addressed` without a new fix resolution!
+            c.send_turn(
+                room_id="r-res",
+                actor="reviewer",
+                expected_turn_seq=3,
+                action="return",
+                findings=[
+                    {"key": "b1", "status": "open", "resolution": "Всё ещё падает при тайм-ауте"}
+                ],
+                summary_primary="Reopened b1",
+                summary_next="Fix timeout",
+            )
+            with self.assertRaises(RemoteAPIError) as ctx_addr_prog:
+                c.update_progress(
+                    room_id="r-res",
+                    actor="author",
+                    expected_turn_seq=4,
+                    findings=[{"key": "b1", "status": "addressed"}],
+                )
+            self.assertEqual(ctx_addr_prog.exception.status, 400)
+
+            with self.assertRaises(RemoteAPIError) as ctx_addr_send:
+                c.send_turn(
+                    room_id="r-res",
+                    actor="author",
+                    expected_turn_seq=4,
+                    action="review",
+                    findings=[{"key": "b1", "status": "addressed"}],
+                    summary_primary="Addressed without resolution",
+                    summary_next="Verify",
+                )
+            self.assertEqual(ctx_addr_send.exception.status, 400)
+
+            # Author provides fresh resolution, then updates `location` without losing stored resolution:
+            c.update_progress(
+                room_id="r-res",
+                actor="author",
+                expected_turn_seq=4,
+                findings=[
+                    {
+                        "key": "b1",
+                        "status": "addressed",
+                        "resolution": "Added monotonic deadline guard",
+                    }
+                ],
+            )
+            prog_loc = c.update_progress(
+                room_id="r-res",
+                actor="author",
+                expected_turn_seq=4,
+                findings=[{"key": "b1", "location": "xreview/client.py:210"}],
+            )
+            self.assertEqual(prog_loc["room"]["findings"][0]["status"], "addressed")
+            self.assertEqual(
+                prog_loc["room"]["findings"][0]["resolution"],
+                "Added monotonic deadline guard",
+            )
+            self.assertEqual(
+                prog_loc["room"]["findings"][0]["location"],
+                "xreview/client.py:210",
+            )
+
+    def test_readdressed_and_reverified_via_progress_bind_new_commit_and_symbolic_refs_rejected(
+        self,
+    ) -> None:
+        """Review #6 P2 #4 + migration note: progress+send rebinds new commit, SHA-less verification stays unbound, refs rejected."""
+        sha_a = "11111111aaaaaaaabbbbbbbbccccccccdddddddd"
+        sha_b = "22222222bbbbbbbbccccccccddddddddeeeeeeee"
+        sha_c = "33333333ccccccccddddddddeeeeeeeeffffffff"
+        sha_d = "44444444ddddddddeeeeeeeeffffffff00000000"
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            db_path = Path(tmp_str) / "rebind.db"
+            harness = SwappableServerHarness(db_path)
+            self.addCleanup(harness.close)
+            c = harness.client(harness.admin_token)
+
+            # Symbolic branch/HEAD names are rejected as mutable non-SHA identifiers (#4c):
+            for bad_ref in ("HEAD", "main", "origin/main", "v1.2.0"):
+                with self.assertRaises(RemoteAPIError) as ctx_ref:
+                    c.create_room(
+                        title="Symbolic ref check",
+                        head_commit=bad_ref,
+                        initial_turn={"action": "review", "summary_primary": "S", "summary_next": "N"},
+                    )
+                self.assertEqual(ctx_ref.exception.status, 400)
+
+            c.create_room(
+                title="Rebind commits",
+                room_id="r-rebind",
+                head_commit=sha_a,
+                initial_turn={"action": "review", "summary_primary": "Turn 1", "summary_next": "Review"},
+            )
+            c.send_turn(
+                room_id="r-rebind",
+                actor="reviewer",
+                expected_turn_seq=1,
+                action="return",
+                reviewed_commit=sha_a,
+                verification="tests A",
+                findings=[
+                    {"key": "b-keep", "title": "Keep B commit when omitted"},
+                    {"key": "b-reopen", "title": "Reopen and re-address on C"},
+                ],
+                summary_primary="Opened 2 findings",
+                summary_next="Fix",
+            )
+            c.send_turn(
+                room_id="r-rebind",
+                actor="author",
+                expected_turn_seq=2,
+                action="review",
+                head_commit=sha_b,
+                findings=[
+                    {"key": "b-keep", "status": "addressed", "resolution": "Fixed on B"},
+                    {"key": "b-reopen", "status": "addressed", "resolution": "First attempt on B"},
+                ],
+                summary_primary="Addressed on B",
+                summary_next="Review B",
+            )
+
+            # Turn 4 (#4b): Reviewer verifies `b-keep` on B, reopens `b-reopen`:
+            c.send_turn(
+                room_id="r-rebind",
+                actor="reviewer",
+                expected_turn_seq=3,
+                action="return",
+                reviewed_commit=sha_b,
+                verification="tests B",
+                findings=[
+                    {"key": "b-keep", "status": "verified"},
+                    {"key": "b-reopen", "status": "open", "resolution": "Incomplete on B"},
+                ],
+                summary_primary="Verified b-keep on B; reopened b-reopen",
+                summary_next="Fix b-reopen on C",
+            )
+
+            # Turn 5 (#4a): Author marks `b-reopen` addressed via `progress`, then sends `head_commit=sha_c`:
+            c.update_progress(
+                room_id="r-rebind",
+                actor="author",
+                expected_turn_seq=4,
+                findings=[
+                    {
+                        "key": "b-reopen",
+                        "status": "addressed",
+                        "resolution": "Second complete fix on C",
+                    }
+                ],
+            )
+            t5 = c.send_turn(
+                room_id="r-rebind",
+                actor="author",
+                expected_turn_seq=4,
+                action="review",
+                head_commit=sha_c,
+                summary_primary="Fixed b-reopen on C",
+                summary_next="Review C",
+            )
+            by_k_t5 = {f["key"]: f for f in t5["room"]["findings"]}
+            self.assertEqual(by_k_t5["b-reopen"]["addressed_commit"], sha_c)
+            self.assertNotIn("pending_commit_seq", by_k_t5["b-reopen"])
+
+            # Turn 6 (#4b): Reviewer sends `verification="lint on C"` WITHOUT `reviewed_commit`:
+            # `version_binding.reviewer_verification` MUST remain "tests B" (bound to `reviewed_commit=sha_b`),
+            # while Turn 6 itself stores `verification="lint on C"`!
+            t6 = c.send_turn(
+                room_id="r-rebind",
+                actor="reviewer",
+                expected_turn_seq=5,
+                action="return",
+                verification="lint on C",
+                summary_primary="Need one minor tweak on D",
+                summary_next="Send D",
+            )
+            self.assertEqual(t6["turn"]["verification"], "lint on C")
+            self.assertEqual(t6["room"]["version_binding"]["reviewed_commit"], sha_b)
+            self.assertEqual(t6["room"]["version_binding"]["reviewer_verification"], "tests B")
+
+            # Turn 7 & 8 (#4a): Author sends `sha_d`; Reviewer explicitly re-verifies `b-reopen` via `progress`
+            # (omitting `b-keep`), then sends `reviewed_commit=sha_d` -> `b-reopen` binds `sha_d`, `b-keep` keeps `sha_b`!
+            c.send_turn(
+                room_id="r-rebind",
+                actor="author",
+                expected_turn_seq=6,
+                action="review",
+                head_commit=sha_d,
+                summary_primary="Pushed D",
+                summary_next="Final check on D",
+            )
+            c.update_progress(
+                room_id="r-rebind",
+                actor="reviewer",
+                expected_turn_seq=7,
+                findings=[{"key": "b-reopen", "status": "verified"}],
+            )
+            t8 = c.send_turn(
+                room_id="r-rebind",
+                actor="reviewer",
+                expected_turn_seq=7,
+                action="done",
+                reviewed_commit=sha_d,
+                verification="tests D",
+                summary_primary="Verified on D",
+                summary_next="Done",
+            )
+            by_k_t8 = {f["key"]: f for f in t8["room"]["findings"]}
+            self.assertEqual(by_k_t8["b-reopen"]["verified_commit"], sha_d)
+            self.assertEqual(by_k_t8["b-keep"]["verified_commit"], sha_b)
+
+            # Now re-verify an ALREADY-verified finding via `progress` + `send` on a new room to prove explicit re-verify updates commit:
+            c.create_room(
+                title="Explicit re-verify",
+                room_id="r-rever",
+                head_commit=sha_a,
+                initial_turn={"action": "review", "summary_primary": "S", "summary_next": "N"},
+            )
+            c.send_turn(
+                room_id="r-rever",
+                actor="reviewer",
+                expected_turn_seq=1,
+                action="return",
+                reviewed_commit=sha_a,
+                findings=[{"key": "b1", "title": "Item 1"}, {"key": "b2", "title": "Item 2"}],
+                summary_primary="2 items",
+                summary_next="Fix",
+            )
+            c.send_turn(
+                room_id="r-rever",
+                actor="author",
+                expected_turn_seq=2,
+                action="review",
+                head_commit=sha_b,
+                findings=[{"key": "b1", "status": "addressed", "resolution": "Fixed b1"}],
+                summary_primary="Fixed b1",
+                summary_next="Check",
+            )
+            c.send_turn(
+                room_id="r-rever",
+                actor="reviewer",
+                expected_turn_seq=3,
+                action="return",
+                reviewed_commit=sha_b,
+                findings=[{"key": "b1", "status": "verified"}],
+                summary_primary="Verified b1 on B",
+                summary_next="Fix b2",
+            )
+            c.send_turn(
+                room_id="r-rever",
+                actor="author",
+                expected_turn_seq=4,
+                action="review",
+                head_commit=sha_c,
+                findings=[{"key": "b2", "status": "addressed", "resolution": "Fixed b2 on C"}],
+                summary_primary="Fixed b2 on C",
+                summary_next="Verify both on C",
+            )
+            # Explicitly re-verify `b1` (already verified on B) + `b2` via `progress`, then `send(reviewed_commit=sha_c)`:
+            c.update_progress(
+                room_id="r-rever",
+                actor="reviewer",
+                expected_turn_seq=5,
+                findings=[
+                    {"key": "b1", "status": "verified"},
+                    {"key": "b2", "status": "verified"},
+                ],
+            )
+            rev_c_out = c.send_turn(
+                room_id="r-rever",
+                actor="reviewer",
+                expected_turn_seq=5,
+                action="done",
+                reviewed_commit=sha_c,
+                summary_primary="Re-verified both on C",
+                summary_next="Done",
+            )
+            for f_item in rev_c_out["room"]["findings"]:
+                self.assertEqual(f_item["verified_commit"], sha_c)
+
+            # Migration note: inject a pre-Stage-A `project_snapshot_json` lacking `findings`/`version_binding` on `active_room` & `latest_room`
+            # and replay global `/api/events` (`include_turns=False`) to confirm alignment with `event.room`!
+            c.create_project(
+                title="Legacy SSE Replay Project",
+                goal="Check global SSE replay hydration",
+                remaining_items=["Step 1"],
+                project_id="p-leg-sse",
+                room_id="r-leg-sse",
+                initial_turn={"action": "review", "summary_primary": "S", "summary_next": "N"},
+            )
+            raw_conn = sqlite3.connect(str(db_path))
+            ev_row = raw_conn.execute(
+                "SELECT event_seq, snapshot_json, project_snapshot_json FROM room_events WHERE project_id = 'p-leg-sse' ORDER BY event_seq DESC LIMIT 1"
+            ).fetchone()
+            assert ev_row is not None
+            ev_seq_leg = int(ev_row[0])
+            r_snap = json.loads(ev_row[1])
+            p_snap = json.loads(ev_row[2])
+            for k_drop in ("findings", "findings_summary", "version_binding"):
+                r_snap.pop(k_drop, None)
+                if isinstance(p_snap.get("active_room"), dict):
+                    p_snap["active_room"].pop(k_drop, None)
+                if isinstance(p_snap.get("latest_room"), dict):
+                    p_snap["latest_room"].pop(k_drop, None)
+            raw_conn.execute(
+                "UPDATE room_events SET snapshot_json = ?, project_snapshot_json = ? WHERE event_seq = ?",
+                (json.dumps(r_snap), json.dumps(p_snap), ev_seq_leg),
+            )
+            raw_conn.commit()
+            raw_conn.close()
+
+            with c.stream_events(after_seq=ev_seq_leg - 1, max_events=1) as events_iter:
+                replayed_events = list(events_iter)
+            self.assertEqual(len(replayed_events), 1)
+            ev_data = replayed_events[0].data
+            for nested_name in ("active_room", "latest_room"):
+                nested_r = ev_data["project"][nested_name]
+                self.assertEqual(nested_r["findings"], [])
+                self.assertEqual(nested_r["findings_summary"]["total"], 0)
+                self.assertEqual(nested_r["version_binding"], ev_data["room"]["version_binding"])
+
+    def test_dashboard_ui_open_non_blocking_done_wording_and_dismissed_vs_verified_counts_in_node_vm(
+        self,
+    ) -> None:
+        """Review #6 P2 #5: closed room with open non-blocking finding must not say 'замечаний нет'; separate verified vs dismissed."""
+        node_bin = shutil.which("node")
+        if node_bin is None:
+            self.skipTest("node is not installed")
+
+        script_start = DASHBOARD_HTML.index("<script>") + len("<script>")
+        script_end = DASHBOARD_HTML.rindex("</script>")
+        ui_js = DASHBOARD_HTML[script_start:script_end]
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp_path = Path(tmp_str)
+            harness = SwappableServerHarness(tmp_path / "ui_p2_5.db")
+            self.addCleanup(harness.close)
+            c = harness.client(harness.admin_token)
+
+            sha = "abcdef0123456789abcdef0123456789abcdef01"
+            c.create_room(
+                title="Mixed findings close",
+                room_id="r-mixed",
+                head_commit=sha,
+                initial_turn={"action": "review", "summary_primary": "Draft", "summary_next": "Review"},
+            )
+            c.send_turn(
+                room_id="r-mixed",
+                actor="reviewer",
+                expected_turn_seq=1,
+                action="return",
+                reviewed_commit=sha,
+                findings=[
+                    {"key": "b-ver", "severity": "blocking", "title": "Blocker to verify"},
+                    {"key": "b-dis", "severity": "blocking", "title": "Blocker to dismiss"},
+                    {"key": "nb-open", "severity": "non_blocking", "title": "Open non-blocking suggestion"},
+                ],
+                summary_primary="Opened 2 blockers and 1 non-blocking suggestion.",
+                summary_next="Handle blockers.",
+            )
+            c.send_turn(
+                room_id="r-mixed",
+                actor="author",
+                expected_turn_seq=2,
+                action="review",
+                head_commit=sha,
+                findings=[{"key": "b-ver", "status": "addressed", "resolution": "Fixed b-ver"}],
+                summary_primary="Fixed b-ver.",
+                summary_next="Approve.",
+            )
+            c.send_turn(
+                room_id="r-mixed",
+                actor="reviewer",
+                expected_turn_seq=3,
+                action="done",
+                reviewed_commit=sha,
+                findings=[
+                    {"key": "b-ver", "status": "verified"},
+                    {"key": "b-dis", "status": "dismissed", "resolution": "Not applicable to SQLite WAL"},
+                ],
+                summary_primary="Approved with 1 open non-blocking note.",
+                summary_next="Done.",
+            )
+            mixed_room = c.get_room("r-mixed")
+
+            ui_js_file = tmp_path / "ui.js"
+            ui_js_file.write_text(ui_js, encoding="utf-8")
+            fixture_file = tmp_path / "mixed.json"
+            fixture_file.write_text(json.dumps({"mixed_room": mixed_room}, ensure_ascii=False), encoding="utf-8")
+
+            driver_js = tmp_path / "driver_p2_5.js"
+            driver_js.write_text(
+                r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const uiCode = fs.readFileSync(process.argv[2], "utf8");
+const { mixed_room } = JSON.parse(fs.readFileSync(process.argv[3], "utf8"));
+
+class Element {
+  constructor(tag) {
+    this.tagName = tag.toUpperCase();
+    this.className = "";
+    this._text = "";
+    this.id = "";
+    this.title = "";
+    this.children = [];
+    this.dataset = {};
+    this.style = {};
+    this.listeners = {};
+    const self = this;
+    this.classList = {
+      add(c) {
+        const parts = new Set(self.className.split(/\s+/).filter(Boolean));
+        parts.add(c);
+        self.className = Array.from(parts).join(" ");
+      },
+      remove(c) {
+        self.className = self.className.split(/\s+/).filter(x => x && x !== c).join(" ");
+      }
+    };
+  }
+  set textContent(v) { this._text = String(v ?? ""); this.children = []; }
+  get textContent() {
+    if (this.children.length === 0) return this._text;
+    return this._text + this.children.map(c => c.textContent).join(" ");
+  }
+  append(...nodes) { for (const n of nodes) if (n) this.children.push(n); }
+  appendChild(n) { if (n) this.children.push(n); return n; }
+  replaceChildren(...nodes) { this.children = [...nodes]; this._text = ""; }
+  addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); }
+  click() { for (const fn of (this.listeners.click || [])) fn({ preventDefault() {}, stopPropagation() {} }); }
+}
+
+const handles = {
+  homeBtn: new Element("button"),
+  navProjectsScreenBtn: new Element("button"),
+  navSessionsScreenBtn: new Element("button"),
+  topCountTag: new Element("span"),
+  topRoomRoles: new Element("span"),
+  ssePill: new Element("span"),
+  sseText: new Element("span"),
+  appRoot: new Element("main"),
+};
+
+let activeES = null;
+const winLoc = { pathname: "/r/r-mixed", origin: "http://127.0.0.1:8765" };
+class FakeEventSource {
+  constructor() { this.handlers = {}; activeES = this; }
+  addEventListener(t, fn) { (this.handlers[t] = this.handlers[t] || []).push(fn); }
+  emit(t, obj) { for (const fn of (this.handlers[t] || [])) fn({ data: JSON.stringify(obj) }); }
+  close() {}
+}
+
+const ctx = vm.createContext({
+  window: {
+    location: winLoc,
+    history: { state: null, pushState(_s, _t, u) { winLoc.pathname = u; }, replaceState(_s, _t, u) { winLoc.pathname = u; } },
+    addEventListener() {},
+  },
+  document: {
+    title: "",
+    activeElement: null,
+    createElement: (t) => new Element(t),
+    getElementById: (id) => handles[id] || null,
+    querySelectorAll: () => [],
+  },
+  navigator: {},
+  EventSource: FakeEventSource,
+  setInterval: () => 1,
+  clearInterval: () => {},
+  setTimeout: () => 1,
+  fetch: async (url) => {
+    if (url === "/api/auth") return { ok: true, status: 200, json: async () => ({ require_read_auth: false, authenticated: true }) };
+    if (url === "/api/rooms/r-mixed") return { ok: true, status: 200, json: async () => ({ room: mixed_room }) };
+    return { ok: false, status: 404, json: async () => ({}) };
+  },
+});
+
+vm.runInContext(uiCode, ctx);
+
+(async () => {
+  await new Promise(r => setImmediate(r));
+  activeES.emit("snapshot", { event_seq: 5, rooms: [mixed_room], projects: [] });
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+
+  const pageText = handles.appRoot.textContent;
+  assert(!pageText.includes("Завершено · замечаний нет"), pageText);
+  assert(!pageText.includes("Ревью закрыто без замечаний"), pageText);
+  assert(!pageText.includes("2 из 2 ✓"), pageText);
+  assert(pageText.includes("Завершено · открытых блокеров нет"), pageText);
+  assert(pageText.includes("Ревью одобрено · открытых блокеров нет"), pageText);
+  assert(pageText.includes("Закрыто блокеров: 2 из 2 (пров.: 1, снято: 1) ✓"), pageText);
+  assert(pageText.includes("Открыто · неблокер"), pageText);
+
+  // Sessions overview footer also separates verified vs dismissed instead of "2/2 проверено ✓":
+  vm.runInContext('navigateToScreen("sessions"); overviewFilterByScreen.sessions = "done"; render();', ctx);
+  const ovText = handles.appRoot.textContent;
+  assert(!ovText.includes("2/2 проверено"), ovText);
+  assert(ovText.includes("блокеры закрыты: 2/2 (пров.: 1, снято: 1) ✓"), ovText);
+  assert(ovText.includes("Одобрено · открытых блокеров нет"), ovText);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+""",
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                [node_bin, str(driver_js), str(ui_js_file), str(fixture_file)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()

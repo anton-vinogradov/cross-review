@@ -775,7 +775,8 @@ class ReviewClient:
         verification: str | None = None,
     ) -> dict[str, Any]:
         req_caps: set[str] = set()
-        if findings is not None or (isinstance(initial_turn, dict) and initial_turn.get("findings") is not None):
+        init_is_dict = isinstance(initial_turn, dict)
+        if findings is not None or (init_is_dict and initial_turn.get("findings") is not None):
             req_caps.add("room_findings")
         if any(
             val is not None
@@ -783,9 +784,10 @@ class ReviewClient:
                 base_commit,
                 head_commit,
                 verification,
-                initial_turn.get("base_commit") if isinstance(initial_turn, dict) else None,
-                initial_turn.get("head_commit") if isinstance(initial_turn, dict) else None,
-                initial_turn.get("verification") if isinstance(initial_turn, dict) else None,
+                initial_turn.get("base_commit") if init_is_dict else None,
+                initial_turn.get("head_commit") if init_is_dict else None,
+                initial_turn.get("reviewed_commit") if init_is_dict else None,
+                initial_turn.get("verification") if init_is_dict else None,
             )
         ):
             req_caps.add("version_binding")
@@ -802,25 +804,15 @@ class ReviewClient:
         if room_id is not None:
             payload["room_id"] = room_id
         if initial_turn is not None:
-            patched_init = dict(initial_turn)
-            if base_commit is not None:
-                patched_init["base_commit"] = base_commit
-            if head_commit is not None:
-                patched_init["head_commit"] = head_commit
-            if verification is not None:
-                patched_init["verification"] = verification
-            if findings is not None:
-                patched_init["findings"] = findings
-            payload["initial_turn"] = patched_init
-        else:
-            if findings is not None:
-                payload["findings"] = findings
-            if base_commit is not None:
-                payload["base_commit"] = base_commit
-            if head_commit is not None:
-                payload["head_commit"] = head_commit
-            if verification is not None:
-                payload["verification"] = verification
+            payload["initial_turn"] = initial_turn
+        if findings is not None:
+            payload["findings"] = findings
+        if base_commit is not None:
+            payload["base_commit"] = base_commit
+        if head_commit is not None:
+            payload["head_commit"] = head_commit
+        if verification is not None:
+            payload["verification"] = verification
         if request_id is not None:
             payload["request_id"] = request_id
         room = self._request("POST", "/api/rooms", payload=payload)["room"]
@@ -1059,11 +1051,12 @@ class ReviewClient:
         verification: str | None = None,
     ) -> dict[str, Any]:
         req_caps: set[str] = set()
+        init_p_is_dict = isinstance(initial_turn, dict)
         if goal_spec is not None:
             req_caps.add("goal_spec")
         if artifacts is not None:
             req_caps.add("artifacts")
-        if findings is not None or (isinstance(initial_turn, dict) and initial_turn.get("findings") is not None):
+        if findings is not None or (init_p_is_dict and initial_turn.get("findings") is not None):
             req_caps.add("room_findings")
         if any(
             val is not None
@@ -1071,9 +1064,10 @@ class ReviewClient:
                 base_commit,
                 head_commit,
                 verification,
-                initial_turn.get("base_commit") if isinstance(initial_turn, dict) else None,
-                initial_turn.get("head_commit") if isinstance(initial_turn, dict) else None,
-                initial_turn.get("verification") if isinstance(initial_turn, dict) else None,
+                initial_turn.get("base_commit") if init_p_is_dict else None,
+                initial_turn.get("head_commit") if init_p_is_dict else None,
+                initial_turn.get("reviewed_commit") if init_p_is_dict else None,
+                initial_turn.get("verification") if init_p_is_dict else None,
             )
         ):
             req_caps.add("version_binding")
@@ -1107,25 +1101,15 @@ class ReviewClient:
         if review_title is not None:
             payload["review_title"] = review_title
         if initial_turn is not None:
-            patched_init_p = dict(initial_turn)
-            if base_commit is not None:
-                patched_init_p["base_commit"] = base_commit
-            if head_commit is not None:
-                patched_init_p["head_commit"] = head_commit
-            if verification is not None:
-                patched_init_p["verification"] = verification
-            if findings is not None:
-                patched_init_p["findings"] = findings
-            payload["initial_turn"] = patched_init_p
-        else:
-            if findings is not None:
-                payload["findings"] = findings
-            if base_commit is not None:
-                payload["base_commit"] = base_commit
-            if head_commit is not None:
-                payload["head_commit"] = head_commit
-            if verification is not None:
-                payload["verification"] = verification
+            payload["initial_turn"] = initial_turn
+        if findings is not None:
+            payload["findings"] = findings
+        if base_commit is not None:
+            payload["base_commit"] = base_commit
+        if head_commit is not None:
+            payload["head_commit"] = head_commit
+        if verification is not None:
+            payload["verification"] = verification
         if request_id is not None:
             payload["request_id"] = request_id
         proj = self._request("POST", "/api/projects", payload=payload)["project"]
