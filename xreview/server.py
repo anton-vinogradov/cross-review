@@ -1153,12 +1153,9 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
     admin_token: str | None = None
-    if args.admin_token_file:
-        token_path = Path(args.admin_token_file)
-        if token_path.exists():
-            admin_token = token_path.read_text(encoding="utf-8").strip() or None
-        else:
-            token_path.parent.mkdir(parents=True, exist_ok=True)
+    token_path: Path | None = Path(args.admin_token_file) if args.admin_token_file else None
+    if token_path is not None and token_path.exists():
+        admin_token = token_path.read_text(encoding="utf-8").strip() or None
 
     try:
         store = ReviewStore(
@@ -1177,12 +1174,6 @@ def main(argv: list[str] | None = None) -> int:
 
     httpd: DaemonThreadingHTTPServer | None = None
     try:
-        if args.admin_token_file:
-            token_path = Path(args.admin_token_file)
-            if not token_path.exists():
-                token_path.write_text(store.admin_token + "\n", encoding="utf-8")
-                token_path.chmod(0o600)
-
         origins: set[str] | None = set(args.allowed_origin) if args.allowed_origin else None
         env_origins = os.environ.get("XREVIEW_ALLOWED_ORIGINS", "").strip()
         if env_origins:
@@ -1198,6 +1189,14 @@ def main(argv: list[str] | None = None) -> int:
             require_read_auth=args.require_read_auth,
             allowed_origins=origins,
         )
+        if token_path is not None and not token_path.exists():
+            token_path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(token_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, (store.admin_token + "\n").encode("utf-8"))
+            finally:
+                os.close(fd)
+            token_path.chmod(0o600)
         store.start_webhook_worker()
     except Exception:
         if httpd is not None:

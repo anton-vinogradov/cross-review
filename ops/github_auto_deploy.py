@@ -188,10 +188,10 @@ def _export_git_release(
 
         (staging / "BUILD_COMMIT").write_text(target_sha + "\n", encoding="utf-8")
 
-        # Run test suite inside staging release before activating it.
+        # Run test suite inside staging release before activating it (strip inherited XREVIEW_* service settings).
         test_tmp = staging.parent / f".test-tmp-{os.getpid()}"
         test_tmp.mkdir(parents=True, exist_ok=True)
-        env = dict(os.environ)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("XREVIEW_")}
         env["PYTHONPYCACHEPREFIX"] = str(test_tmp / "pycache")
         env["TMPDIR"] = str(test_tmp)
         try:

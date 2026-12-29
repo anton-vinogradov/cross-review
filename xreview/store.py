@@ -17,7 +17,7 @@ import ssl
 import threading
 import time
 from typing import Any, Callable, Iterator, Mapping
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 import uuid
 
 LOGGER = logging.getLogger("xreview.store")
@@ -100,9 +100,13 @@ def _clean_webhook_url(value: str | None, field_name: str) -> str:
         return ""
     if any(ch.isspace() for ch in trimmed):
         raise ValueError(f"{field_name} must not contain whitespace")
-    parsed = urlparse(trimmed)
+    parsed = urlsplit(trimmed)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise ValueError(f"{field_name} must be a valid http:// or https:// URL")
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"{field_name} has an invalid port: {exc}") from exc
     if parsed.fragment or "#" in trimmed:
         raise ValueError(f"{field_name} must not contain a URL fragment ('#')")
     return trimmed
@@ -189,7 +193,7 @@ def _default_webhook_sender(
 ) -> tuple[int, str]:
     total_timeout = max(0.01, float(timeout))
     deadline = time.monotonic() + total_timeout
-    parsed = urlparse(url)
+    parsed = urlsplit(url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise ValueError(f"invalid webhook URL: {url!r}")
     host = parsed.hostname

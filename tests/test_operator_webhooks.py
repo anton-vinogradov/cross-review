@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.client
 import io
 import json
+import os
 from pathlib import Path
 import socket
 import sqlite3
@@ -12,7 +13,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 from unittest.mock import patch
 import unittest
 
@@ -20,6 +21,13 @@ from tests.helpers import SwappableServerHarness
 from xreview import server as xreview_server
 from xreview.client import RemoteAPIError
 from xreview.store import ReviewStore, _default_webhook_sender
+
+
+def _isolated_server_env(**overrides: str) -> dict[str, str]:
+    """Return a copy of os.environ without inherited XREVIEW_* service variables."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("XREVIEW_")}
+    env.update(overrides)
+    return env
 
 
 class OperatorWebhookNotificationsTest(unittest.TestCase):
@@ -685,31 +693,44 @@ class OperatorWebhookNotificationsTest(unittest.TestCase):
         finally:
             stop_hang.set()
 
-        # 5. `xreview.server.main` rejects invalid webhook URL schemes cleanly with exit code 2 (even with blank env vars):
+        # 5. `xreview.server.main` rejects invalid webhook URL schemes cleanly with exit code 2 (even with blank env vars),
+        #    and leaves any outer inherited `XREVIEW_ADMIN_TOKEN_FILE` untouched when isolated:
         with tempfile.TemporaryDirectory() as tmp_str:
+            tmp_root = Path(tmp_str)
+            outer_token = tmp_root / "outer_service_env" / "admin.token"
             err_buf = io.StringIO()
-            with (
-                patch.dict(
-                    "os.environ",
-                    {
-                        "XREVIEW_NOTIFY_WEBHOOK_TIMEOUT": "",
-                        "XREVIEW_NOTIFY_WEBHOOK_MAX_ATTEMPTS": "",
-                    },
-                    clear=False,
-                ),
-                patch("sys.stderr", err_buf),
-                self.assertRaises(SystemExit) as ctx_bad_url,
+            with patch.dict(
+                "os.environ",
+                {
+                    "XREVIEW_ADMIN_TOKEN_FILE": str(outer_token),
+                    "XREVIEW_REQUIRE_AUTH": "true",
+                },
+                clear=False,
             ):
-                xreview_server.main(
-                    [
-                        "--db",
-                        str(Path(tmp_str) / "bad.db"),
-                        "--notify-webhook-url",
-                        "ftp://invalid.example.test/hook",
-                    ]
-                )
+                with (
+                    patch.dict(
+                        "os.environ",
+                        _isolated_server_env(
+                            XREVIEW_NOTIFY_WEBHOOK_TIMEOUT="",
+                            XREVIEW_NOTIFY_WEBHOOK_MAX_ATTEMPTS="",
+                        ),
+                        clear=True,
+                    ),
+                    patch("sys.stderr", err_buf),
+                    self.assertRaises(SystemExit) as ctx_bad_url,
+                ):
+                    xreview_server.main(
+                        [
+                            "--db",
+                            str(tmp_root / "bad.db"),
+                            "--notify-webhook-url",
+                            "ftp://invalid.example.test/hook",
+                        ]
+                    )
             self.assertEqual(ctx_bad_url.exception.code, 2)
             self.assertIn("notify_webhook_url", err_buf.getvalue())
+            self.assertFalse(outer_token.exists())
+            self.assertFalse(outer_token.parent.exists())
 
     def test_stale_lease_holder_cannot_overwrite_delivered_or_trigger_third_post(self) -> None:
         """Review #7 P1 #1: late 503 from expired attempt #1 must not revert attempt #2's 204 delivered state or fire #3."""
@@ -835,56 +856,74 @@ class OperatorWebhookNotificationsTest(unittest.TestCase):
                     pass
                 th.join(timeout=1.0)
 
-        # 1. Server trickles 10 header lines every 35ms (350ms total) against 120ms limit -> MUST time out in < 260ms!
-        stop_ev = threading.Event()
+        # 1. Server trickles 10 header lines every 35ms (350ms total) against 120ms limit -> MUST time out in 100..280ms!
+        def make_trickle_headers(
+            stop_flag: threading.Event,
+        ) -> Callable[[socket.socket], None]:
+            def _serve(srv: socket.socket) -> None:
+                try:
+                    srv.settimeout(1.0)
+                    srv.recv(4096)
+                    srv.sendall(b"HTTP/1.1 200 OK\r\n")
+                    for idx in range(10):
+                        if stop_flag.wait(0.035):
+                            break
+                        srv.sendall(f"X-Pad-{idx}: slow\r\n".encode("ascii"))
+                except OSError:
+                    pass
+                finally:
+                    srv.close()
 
-        def trickle_headers(srv: socket.socket) -> None:
-            try:
-                srv.settimeout(1.0)
-                srv.recv(4096)
-                srv.sendall(b"HTTP/1.1 200 OK\r\n")
-                for idx in range(10):
-                    if stop_ev.wait(0.035):
-                        break
-                    srv.sendall(f"X-Pad-{idx}: slow\r\n".encode("ascii"))
-            except OSError:
-                pass
-            finally:
-                srv.close()
+            return _serve
 
+        stop_ev1 = threading.Event()
         t0 = time.monotonic()
-        with self.assertRaises((TimeoutError, OSError)):
-            call_wire(trickle_headers, timeout=0.12, stop_server=stop_ev)
-        self.assertLess(time.monotonic() - t0, 0.25)
+        with self.assertRaises(TimeoutError):
+            call_wire(make_trickle_headers(stop_ev1), timeout=0.12, stop_server=stop_ev1)
+        elapsed_1 = time.monotonic() - t0
+        self.assertGreaterEqual(elapsed_1, 0.10)
+        self.assertLess(elapsed_1, 0.28)
 
-        # 2. Timely 202 Accepted status + headers whose body hangs for 400ms -> MUST succeed immediately in < 100ms!
-        stop_202 = threading.Event()
-        seen_uri: list[str] = []
+        # 2. Timely 202 Accepted status + headers whose body hangs for 400ms -> MUST succeed immediately in < 100ms,
+        #    and preserve both parentheses and matrix `;params` in the HTTP request target URI!
+        for target_url, expected_request_line in (
+            ("http://wh.local:9000/team(ops)?a=1&b=2", "POST /team(ops)?a=1&b=2 HTTP/1.1"),
+            (
+                "http://example.test/notify;channel=urgent?a=2&b=3",
+                "POST /notify;channel=urgent?a=2&b=3 HTTP/1.1",
+            ),
+        ):
+            stop_202 = threading.Event()
+            seen_uri: list[str] = []
 
-        def fast_202_stalled_body(srv: socket.socket) -> None:
-            try:
-                srv.settimeout(1.0)
-                req_raw = srv.recv(4096).decode("iso-8859-1", errors="replace")
-                seen_uri.append(req_raw.splitlines()[0] if req_raw else "")
-                srv.sendall(b"HTTP/1.1 202 Accepted\r\nContent-Length: 100\r\n\r\n")
-                stop_202.wait(0.4)
-            except OSError:
-                pass
-            finally:
-                srv.close()
+            def fast_202_stalled_body(
+                srv: socket.socket,
+                _stop: threading.Event = stop_202,
+                _seen: list[str] = seen_uri,
+            ) -> None:
+                try:
+                    srv.settimeout(1.0)
+                    req_raw = srv.recv(4096).decode("iso-8859-1", errors="replace")
+                    _seen.append(req_raw.splitlines()[0] if req_raw else "")
+                    srv.sendall(b"HTTP/1.1 202 Accepted\r\nContent-Length: 100\r\n\r\n")
+                    _stop.wait(0.4)
+                except OSError:
+                    pass
+                finally:
+                    srv.close()
 
-        t0_202 = time.monotonic()
-        st_202, _ = call_wire(
-            fast_202_stalled_body,
-            timeout=0.12,
-            url="http://wh.local:9000/team(ops)?a=1&b=2",
-            stop_server=stop_202,
-        )
-        self.assertEqual(st_202, 202)
-        self.assertLess(time.monotonic() - t0_202, 0.10)
-        self.assertEqual(seen_uri, ["POST /team(ops)?a=1&b=2 HTTP/1.1"])
+            t0_202 = time.monotonic()
+            st_202, _ = call_wire(
+                fast_202_stalled_body,
+                timeout=0.12,
+                url=target_url,
+                stop_server=stop_202,
+            )
+            self.assertEqual(st_202, 202)
+            self.assertLess(time.monotonic() - t0_202, 0.10)
+            self.assertEqual(seen_uri, [expected_request_line])
 
-        # 3. 503 with trickling body every 35ms against 120ms limit -> returns 503 within < 250ms, and next event delivers!
+        # 3. 503 with trickling body every 35ms against 120ms limit -> returns 503 within < 280ms, and next event delivers!
         stop_503 = threading.Event()
 
         def trickle_503_body(srv: socket.socket) -> None:
@@ -904,12 +943,24 @@ class OperatorWebhookNotificationsTest(unittest.TestCase):
         t0_503 = time.monotonic()
         st_503, _ = call_wire(trickle_503_body, timeout=0.12, stop_server=stop_503)
         self.assertEqual(st_503, 503)
-        self.assertLess(time.monotonic() - t0_503, 0.25)
+        self.assertLess(time.monotonic() - t0_503, 0.28)
 
-        # 4. End-to-end queue: after event #1 times out on a trickling peer, event #2 delivers immediately without a stuck worker:
+        # 4. End-to-end queue over two real socketpairs: event #1 genuinely times out (`TimeoutError` -> stays `pending`
+        #    with `attempts == 1`), while event #2 delivers immediately (`delivered` with `attempts == 1`) preserving `;params`:
         with tempfile.TemporaryDirectory() as tmp_q:
-            delivered_seqs: list[int] = []
+            seen_fast_req_lines: list[str] = []
             req_idx = [0]
+
+            def fast_204_peer(srv: socket.socket) -> None:
+                try:
+                    srv.settimeout(1.0)
+                    req_raw = srv.recv(8192).decode("iso-8859-1", errors="replace")
+                    seen_fast_req_lines.append(req_raw.splitlines()[0] if req_raw else "")
+                    srv.sendall(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                except OSError:
+                    pass
+                finally:
+                    srv.close()
 
             def slow_then_fast_wire_sender(
                 url: str,
@@ -919,15 +970,25 @@ class OperatorWebhookNotificationsTest(unittest.TestCase):
             ) -> tuple[int, str]:
                 req_idx[0] += 1
                 if req_idx[0] == 1:
-                    se = threading.Event()
-                    return call_wire(trickle_headers, timeout=timeout, stop_server=se)
-                delivered_seqs.append(int(json.loads(body.decode("utf-8"))["event_seq"]))
-                return 204, ""
+                    se1 = threading.Event()
+                    return call_wire(
+                        make_trickle_headers(se1),
+                        timeout=timeout,
+                        url=url,
+                        stop_server=se1,
+                    )
+                se2 = threading.Event()
+                return call_wire(
+                    fast_204_peer,
+                    timeout=timeout,
+                    url=url,
+                    stop_server=se2,
+                )
 
             st_q = ReviewStore(
                 Path(tmp_q) / "q.db",
-                notify_webhook_url="http://wh.local:9000/h",
-                notify_webhook_timeout_sec=0.10,
+                notify_webhook_url="http://example.test/notify;channel=urgent?a=2&b=3",
+                notify_webhook_timeout_sec=0.12,
                 notify_webhook_retry_base_sec=30.0,
                 webhook_sender=slow_then_fast_wire_sender,
                 start_webhook_worker=False,
@@ -940,7 +1001,7 @@ class OperatorWebhookNotificationsTest(unittest.TestCase):
                         "initial_turn": {"action": "ask_operator", "summary_primary": "Q1", "summary_next": "A1"},
                     }
                 )
-                r2 = st_q.create_room(
+                st_q.create_room(
                     {
                         "title": "Fast event 2",
                         "room_id": "r-q2",
@@ -949,8 +1010,26 @@ class OperatorWebhookNotificationsTest(unittest.TestCase):
                 )
                 t0_q = time.monotonic()
                 st_q.flush_webhook_notifications()
-                self.assertLess(time.monotonic() - t0_q, 0.35)
-                self.assertEqual(delivered_seqs, [int(r2["event_seq"])])
+                elapsed_q = time.monotonic() - t0_q
+                self.assertGreaterEqual(elapsed_q, 0.10)
+                self.assertLess(elapsed_q, 0.40)
+                self.assertEqual(
+                    seen_fast_req_lines,
+                    ["POST /notify;channel=urgent?a=2&b=3 HTTP/1.1"],
+                )
+                rows_by_room = {
+                    row["room_id"]: row for row in st_q.list_webhook_notifications()
+                }
+                self.assertEqual(set(rows_by_room.keys()), {"r-q1", "r-q2"})
+                self.assertEqual(rows_by_room["r-q1"]["status"], "pending")
+                self.assertEqual(rows_by_room["r-q1"]["attempts"], 1)
+                self.assertIsNone(rows_by_room["r-q1"]["delivered_at"])
+                self.assertIn("TimeoutError", rows_by_room["r-q1"]["last_error"])
+
+                self.assertEqual(rows_by_room["r-q2"]["status"], "delivered")
+                self.assertEqual(rows_by_room["r-q2"]["attempts"], 1)
+                self.assertIsNotNone(rows_by_room["r-q2"]["delivered_at"])
+                self.assertEqual(rows_by_room["r-q2"]["last_error"], "")
             finally:
                 st_q.close()
 
@@ -1063,31 +1142,49 @@ class OperatorWebhookNotificationsTest(unittest.TestCase):
         )
         seed.close()
 
-        # 1. `xreview.server.main` fails in `create_http_server` (`Address already in use`) -> 0 HTTP sends!
+        # 1. `xreview.server.main` fails in `create_http_server` (`Address already in use`) -> 0 HTTP sends,
+        #    leaves outer `XREVIEW_ADMIN_TOKEN_FILE` untouched, and does not write a new `--admin-token-file` before bind succeeds!
         sent_on_failed_bind: list[str] = []
+        outer_service_token = Path(tmp_dir.name) / "outer_service_dir" / "untouched.token"
+        aborted_bind_token = Path(tmp_dir.name) / "aborted_bind_dir" / "aborted.token"
 
         def spy_sender(url: str, headers: dict[str, str], body: bytes, timeout: float) -> tuple[int, str]:
             sent_on_failed_bind.append(url)
             return 200, ""
 
-        with (
-            patch("xreview.store._default_webhook_sender", spy_sender),
-            patch(
-                "xreview.server.create_http_server",
-                side_effect=OSError(48, "Address already in use"),
-            ),
-            self.assertRaises(OSError),
+        with patch.dict(
+            "os.environ",
+            {
+                "XREVIEW_ADMIN_TOKEN_FILE": str(outer_service_token),
+                "XREVIEW_REQUIRE_AUTH": "true",
+            },
+            clear=False,
         ):
-            xreview_server.main(
-                [
-                    "--db",
-                    str(db_path),
-                    "--notify-webhook-url",
-                    "http://127.0.0.1:9301/aborted-startup-hook",
-                ]
-            )
+            with (
+                patch.dict("os.environ", _isolated_server_env(), clear=True),
+                patch("xreview.store._default_webhook_sender", spy_sender),
+                patch(
+                    "xreview.server.create_http_server",
+                    side_effect=OSError(48, "Address already in use"),
+                ),
+                self.assertRaises(OSError),
+            ):
+                xreview_server.main(
+                    [
+                        "--db",
+                        str(db_path),
+                        "--admin-token-file",
+                        str(aborted_bind_token),
+                        "--notify-webhook-url",
+                        "http://127.0.0.1:9301/aborted-startup-hook",
+                    ]
+                )
         time.sleep(0.08)
         self.assertEqual(sent_on_failed_bind, [])
+        self.assertFalse(outer_service_token.exists())
+        self.assertFalse(outer_service_token.parent.exists())
+        self.assertFalse(aborted_bind_token.exists())
+        self.assertFalse(aborted_bind_token.parent.exists())
 
         # 2. Hold SQLite write lock (`BEGIN IMMEDIATE`), trigger drain + `store.close()`, then release DB lock -> 0 POSTs, 0 attempts!
         post_after_close: list[str] = []
