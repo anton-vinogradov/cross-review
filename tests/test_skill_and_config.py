@@ -2385,6 +2385,12 @@ class SkillAndConfigTest(unittest.TestCase):
 
         self.assertIn("1-to-1", en_text)
         self.assertIn("1-к-1", ru_text)
+        self.assertIn("400 bad_request", en_text)
+        self.assertIn("400 bad_request", ru_text)
+        self.assertIn("409 artifact_in_use_by_steps", en_text)
+        self.assertIn("409 artifact_in_use_by_steps", ru_text)
+        self.assertIn("including on deferred steps", en_text)
+        self.assertIn("в том числе у отложенных шагов", ru_text)
 
         # Verify CLI --help exposes all documented roadmap and progress-idempotency flags:
         for subcmd in ("start", "progress", "send"):
@@ -2400,7 +2406,7 @@ class SkillAndConfigTest(unittest.TestCase):
                 self.assertIn("--request-id", help_out)
 
         # Mechanically execute the documented structured roadmap initialization + incremental `step_updates` JSON payloads
-        # from BOTH SKILL.md and SKILL.ru.md against a real server!
+        # from BOTH SKILL.md and SKILL.ru.md against a real server, substituting ONLY the `project` URL!
         for idx, (doc_name, text) in enumerate((("SKILL.md", en_text), ("SKILL.ru.md", ru_text))):
             json_blocks = [json.loads(m.group(1)) for m in re.finditer(r" *```json\n(.*?)\n *```", text, re.S)]
             start_proj_ex = next(b for b in json_blocks if "goal_spec" in b and "artifacts" in b)
@@ -2442,21 +2448,16 @@ class SkillAndConfigTest(unittest.TestCase):
                         request_id=f"rm-r1-done-{idx}",
                     )
 
-                    # Bring `sqlite-store` to `"ready"` first using the documented `prog_art_ex`, then apply `roadmap_init_ex` and `step_upd_ex`:
+                    # Execute the three documented `progress` payloads in sequence, substituting ONLY `project` URL:
                     art_pf = tmp / "prog-art.json"
                     art_pf.write_text(
-                        json.dumps(dict(prog_art_ex, project=f"http://127.0.0.1:8765/p/{pid}", fresh_request=True), ensure_ascii=False),
+                        json.dumps(dict(prog_art_ex, project=f"http://127.0.0.1:8765/p/{pid}"), ensure_ascii=False),
                         encoding="utf-8",
                     )
                     with env_patch, patch("xreview.cli.ReviewClient", side_effect=lambda *a, **kw: harness.client()), patch("sys.stdout", io.StringIO()):
                         self.assertEqual(cli.main(["progress", "--payload-file", str(art_pf)]), 0, doc_name)
 
-                    rm_payload = dict(
-                        roadmap_init_ex,
-                        project=f"http://127.0.0.1:8765/p/{pid}",
-                        expected_state_version=3,
-                        fresh_request=True,
-                    )
+                    rm_payload = dict(roadmap_init_ex, project=f"http://127.0.0.1:8765/p/{pid}")
                     rm_pf = tmp / "prog-rm.json"
                     rm_pf.write_text(json.dumps(rm_payload, ensure_ascii=False), encoding="utf-8")
                     rm_out = io.StringIO()
@@ -2468,12 +2469,7 @@ class SkillAndConfigTest(unittest.TestCase):
                     self.assertEqual(rm_proj["outcomes"][1]["status"], "blocked", doc_name)
                     self.assertEqual(rm_proj["steps"][2]["effective_status"], "blocked", doc_name)
 
-                    upd_payload = dict(
-                        step_upd_ex,
-                        project=f"http://127.0.0.1:8765/p/{pid}",
-                        expected_state_version=4,
-                        fresh_request=True,
-                    )
+                    upd_payload = dict(step_upd_ex, project=f"http://127.0.0.1:8765/p/{pid}")
                     upd_pf = tmp / "prog-step-upd.json"
                     upd_pf.write_text(json.dumps(upd_payload, ensure_ascii=False), encoding="utf-8")
                     upd_out = io.StringIO()

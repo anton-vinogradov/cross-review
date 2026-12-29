@@ -47,14 +47,14 @@
   <circle cx="694" cy="150" r="4" fill="#bc8cff"/>
   <text x="705" y="154" class="sans" font-size="12" font-weight="600" fill="#d2a8ff">Ревью № 2 · В работе у ревьюера: Codex (03:18)</text>
   <rect x="48" y="198" width="1024" height="106" rx="10" fill="#0d131f" stroke="#1e293b" stroke-width="1"/>
-  <text x="64" y="216" class="sans" font-size="11" font-weight="600" fill="#c9d4e4">Цели по результатам: 1 из 3 достигнуто (50%)</text>
-  <text x="1056" y="216" text-anchor="end" class="sans" font-size="11" fill="#8b9bb0">Шагов готово: 3 из 6</text>
+  <text x="64" y="216" class="sans" font-size="11" font-weight="600" fill="#c9d4e4">Цели по результатам: 1 из 3 достигнуто</text>
+  <text x="1056" y="216" text-anchor="end" class="sans" font-size="11" fill="#8b9bb0">Шагов готово: 2 из 6 (33%)</text>
   <rect x="64" y="226" width="324" height="44" rx="8" fill="#10261a" stroke="#236836" stroke-width="1"/>
   <text x="76" y="244" class="sans" font-size="11.5" font-weight="600" fill="#b2f2bb">✓ 1. Схема и ключи SQLite</text>
   <text x="76" y="261" class="sans" font-size="11" fill="#8ce99a">2 / 2 · достигнута ✓</text>
   <rect x="398" y="226" width="324" height="44" rx="8" fill="#11223a" stroke="#1f4b82" stroke-width="1"/>
   <text x="410" y="244" class="sans" font-size="11.5" font-weight="600" fill="#d2e8ff">▶ 2. Идемпотентный POST /charge</text>
-  <text x="410" y="261" class="sans" font-size="11" fill="#9ecbff">1 / 2 (50%) · 1 в работе · +1 паралл.</text>
+  <text x="410" y="261" class="sans" font-size="11" fill="#9ecbff">0 / 2 (0%) · 1 в работе · +1 паралл.</text>
   <rect x="732" y="226" width="324" height="44" rx="8" fill="#221c12" stroke="#8b6a1e" stroke-width="1"/>
   <text x="744" y="244" class="sans" font-size="11.5" font-weight="600" fill="#f6dc9f">✎ 3. Наблюдаемость и выкатка</text>
   <text x="744" y="261" class="sans" font-size="11" fill="#e3b341">0 / 2 · набросок (2)</text>

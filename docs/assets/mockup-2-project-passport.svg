@@ -51,11 +51,11 @@
   <rect x="512" y="364" width="152" height="23" rx="11" fill="#10261a" stroke="#236836" stroke-width="1"/>
   <text x="588" y="379" text-anchor="middle" class="sans" font-size="11" font-weight="600" fill="#8ce99a">✓ Вех закрыто: 1 / 3</text>
   <rect x="672" y="364" width="194" height="23" rx="11" fill="#141d2c" stroke="#232f42" stroke-width="1"/>
-  <text x="769" y="379" text-anchor="middle" class="sans" font-size="11" font-weight="600" fill="#c9d4e4">✓ Шагов готово: 3 / 6 (50%)</text>
+  <text x="769" y="379" text-anchor="middle" class="sans" font-size="11" font-weight="600" fill="#c9d4e4">✓ Шагов готово: 2 / 6 (33%)</text>
   <rect x="874" y="364" width="198" height="23" rx="11" fill="#0e2729" stroke="#1e5e5e" stroke-width="1"/>
   <text x="973" y="379" text-anchor="middle" class="sans" font-size="11" font-weight="600" fill="#5eead4">⇉ Можно параллельно: 1</text>
   <rect x="48" y="395" width="1024" height="6" rx="3" fill="#090e17"/>
-  <rect x="48" y="395" width="512" height="6" rx="3" fill="#3fb950"/>
+  <rect x="48" y="395" width="341" height="6" rx="3" fill="#3fb950"/>
   <rect x="48" y="410" width="332" height="84" rx="10" fill="#0d131f" stroke="#236836" stroke-width="1"/>
   <text x="62" y="429" class="sans" font-size="10.8" font-weight="700" fill="#8ce99a">ЦЕЛЬ 1 · ✓ ДОСТИГНУТА</text>
   <text x="62" y="448" class="sans" font-size="12.5" font-weight="700" fill="#f0f6fc">Схема и ключи SQLite</text>
@@ -65,7 +65,7 @@
   <text x="408" y="429" class="sans" font-size="10.8" font-weight="700" fill="#9ecbff">ЦЕЛЬ 2 · ▶ В РАБОТЕ</text>
   <text x="408" y="448" class="sans" font-size="12.5" font-weight="700" fill="#f0f6fc">Идемпотентный POST /charge</text>
   <text x="408" y="466" class="sans" font-size="11" fill="#c9d4e4">Повтор POST /charge не списывает дважды.</text>
-  <text x="408" y="484" class="sans" font-size="10.8" fill="#5eead4">1 / 2 готово (50%) · ⇉ +1 параллельно</text>
+  <text x="408" y="484" class="sans" font-size="10.8" fill="#5eead4">0 / 2 готово (0%) · 1 в работе · ⇉ +1 паралл.</text>
   <rect x="740" y="410" width="332" height="84" rx="10" fill="#0d131f" stroke="#8b6a1e" stroke-width="1"/>
   <text x="754" y="429" class="sans" font-size="10.8" font-weight="700" fill="#f6dc9f">ЦЕЛЬ 3 · ✎ НАБРОСОК (2)</text>
   <text x="754" y="448" class="sans" font-size="12.5" font-weight="700" fill="#f0f6fc">Наблюдаемость и выкатка</text>

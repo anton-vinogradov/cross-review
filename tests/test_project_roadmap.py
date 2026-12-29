@@ -2285,7 +2285,7 @@ class ProjectRoadmapStoreAndApiTest(unittest.TestCase):
                     "title": "Набросок автопереключения трафика",
                     "status": "planned",
                     "detail": "sketch",
-                    "depends_on": ["s9"],
+                    "depends_on": ["s6"],
                     "value": "Готовит canary-выкатку.",
                     "check": "Уточнить пороги отката R10.",
                 },
@@ -2295,7 +2295,7 @@ class ProjectRoadmapStoreAndApiTest(unittest.TestCase):
                     "track": "Стенд",
                     "title": "Проверка отката релиза",
                     "status": "planned",
-                    "depends_on": ["s9"],
+                    "depends_on": ["s8"],
                     "value": "Гарантирует безопасный возврат.",
                     "check": "R10b тест rollback.",
                 },
@@ -2305,6 +2305,7 @@ class ProjectRoadmapStoreAndApiTest(unittest.TestCase):
                     "track": "Архив",
                     "title": "Выгрузка старых ключей в S3",
                     "status": "deferred",
+                    "depends_on": ["s4"],
                     "value": "Снижает размер файла БД через год.",
                     "check": "R11 экспорт старше 90 дней.",
                     "defer_reason": "Перенесено пользователем во вторую очередь после запуска API.",
@@ -2323,7 +2324,11 @@ class ProjectRoadmapStoreAndApiTest(unittest.TestCase):
                 steps=steps,
                 initial_turn={"summary_primary": "План готов.", "summary_next": "Проверить карту."},
             )
-            # Also create a ready-only project (`0` in_progress steps) and a legacy flat-list project:
+            # Also create:
+            # - a ready-only project (`0` in_progress steps),
+            # - an `awaiting_artifact` project with 1 done step + 1 planned 64-char `W` artifact (`home-percent` + `key-wrap`),
+            # - an interleaved-tracks project (`API`: #01 done, #03 done, #04 in_progress; `UI`: #02 in_progress) (`lane-numbers`),
+            # - and a legacy flat-list project:
             client.create_project(
                 title="Проект без in_progress",
                 goal="Проверить fallback Готов к старту",
@@ -2331,6 +2336,35 @@ class ProjectRoadmapStoreAndApiTest(unittest.TestCase):
                 developer_client="Antigravity",
                 outcomes=[{"key": "o1", "title": "Веха 1", "result": "Ок", "check": "Чек"}],
                 steps=[{"key": "k1", "outcome_key": "o1", "title": "Первый готовый шаг", "status": "planned", "value": "Старт", "check": "Тест"}],
+            )
+            long_w_key = "W" * 64
+            client.create_project(
+                title="Проект ожидания длинного артефакта",
+                goal="Проверить процент на главной и перенос длинного ключа",
+                project_id="p-await-home",
+                developer_client="Antigravity",
+                artifacts=[{"key": long_w_key, "title": "Внешний артефакт", "status": "planned", "summary": "64 символа W."}],
+                outcomes=[
+                    {"key": "oa1", "title": "Веха с внешним артефактом", "result": "Артефакт получен.", "check": "Есть ключ.", "artifact_keys": [long_w_key]},
+                    {"key": "oa2", "title": "Следующая веха", "result": "Готово.", "check": "Ок."},
+                ],
+                steps=[
+                    {"key": "sa1", "outcome_key": "oa1", "title": "Подготовка клиента", "status": "done", "value": "Клиент готов.", "check": "Тест клиента.", "evidence": "Клиент проверен."},
+                    {"key": "sa2", "outcome_key": "oa2", "title": "Интеграция", "status": "planned", "requires_artifacts": [long_w_key], "value": "Стыковка.", "check": "Интеграционный тест."},
+                ],
+            )
+            client.create_project(
+                title="Чередующиеся потоки API и UI",
+                goal="Проверить номера дорожек и сворачивание",
+                project_id="p-interleaved",
+                developer_client="Antigravity",
+                outcomes=[{"key": "oi", "title": "Параллельная веха", "result": "API и UI сведены.", "check": "Оба потока готовы."}],
+                steps=[
+                    {"key": "i1", "outcome_key": "oi", "track": "API", "title": "Схема ответа API", "status": "done", "value": "Контракт.", "check": "Тест 1.", "evidence": "Закрыт вторым по времени."},
+                    {"key": "i2", "outcome_key": "oi", "track": "UI", "title": "Экран списка", "status": "in_progress", "value": "Отрисовка.", "check": "Тест 2."},
+                    {"key": "i3", "outcome_key": "oi", "track": "API", "title": "Кеш заголовков", "status": "done", "value": "Быстрый ответ.", "check": "Тест 3.", "evidence": "Закрыт первым по времени."},
+                    {"key": "i4", "outcome_key": "oi", "track": "API", "title": "Сборка пакета API", "status": "in_progress", "depends_on": ["i1", "i3"], "value": "Финал API.", "check": "Тест 4."},
+                ],
             )
             client.create_project(
                 title="Короткий плоский проект",
@@ -2341,11 +2375,25 @@ class ProjectRoadmapStoreAndApiTest(unittest.TestCase):
                 remaining_items=["Дописать тест"],
             )
 
+            self.assertRegex(
+                DASHBOARD_HTML,
+                r"\.artifact-key-pill\s*\{[^}]*min-width:\s*0;[^}]*overflow-wrap:\s*anywhere;",
+            )
+            self.assertRegex(
+                DASHBOARD_HTML,
+                r"\.outcome-stat-warn\s*\{[^}]*min-width:\s*0;[^}]*overflow-wrap:\s*anywhere;",
+            )
+            self.assertRegex(
+                DASHBOARD_HTML,
+                r"\.dep-chip\s*\{[^}]*min-width:\s*0;[^}]*max-width:\s*100%;[^}]*overflow-wrap:\s*anywhere;",
+            )
+
             snap_seq, snap_rooms, snap_projects = harness.store.list_dashboard_snapshot()
             hdrs = {"Accept": "application/json"}
             if harness.admin_token:
                 hdrs["Authorization"] = f"Bearer {harness.admin_token}"
             p_struct_wire_before = json.loads(harness.transport("GET", "/api/projects/p-struct", hdrs, None, 5.0)[1])
+            p_interleaved_wire = json.loads(harness.transport("GET", "/api/projects/p-interleaved", hdrs, None, 5.0)[1])
             full_struct_project = p_struct_wire_before["project"]
 
             # Prepare an updated server snapshot after SSE step progress (`s4` -> done, `art-unready` -> ready => `o-await` becomes `done`!):
@@ -2386,6 +2434,7 @@ class ProjectRoadmapStoreAndApiTest(unittest.TestCase):
                     },
                     "p_struct_wire_before": p_struct_wire_before,
                     "p_struct_wire_after": p_struct_wire_after,
+                    "p_interleaved_wire": p_interleaved_wire,
                 },
                 ensure_ascii=False,
             )
@@ -2506,6 +2555,9 @@ const fetchHandler = async (url) => {
   if (url.startsWith("/api/projects/p-struct")) {
     return { ok: true, status: 200, async json() { return currentProjWire; } };
   }
+  if (url.startsWith("/api/projects/p-interleaved")) {
+    return { ok: true, status: 200, async json() { return fixture.p_interleaved_wire; } };
+  }
   throw new Error("unexpected fetch: " + url);
 };
 
@@ -2556,8 +2608,9 @@ function collectIds(prefix) {
   // A. Verify `/` overview screen renders segmented outcomes for structured projects AND classic summary for legacy projects:
   const rmBoxStruct = documentObj.getElementById("overviewRoadmapBox_p-struct");
   assert(rmBoxStruct, "structured project must render overviewRoadmapBox_p-struct");
+  assert.strictEqual(rmBoxStruct.children[0].children[0].textContent, "Цели по результатам: 1 из 7 достигнуто");
+  assert.strictEqual(rmBoxStruct.children[0].children[1].textContent, "Шагов готово: 3 из 11 (27%) · отложено: 1");
   const structTxt = rmBoxStruct.textContent;
-  assert(structTxt.includes("Цели по результатам: 1 из 7 достигнуто"), structTxt);
   assert(structTxt.includes("✓ 1. Базовый контракт"), structTxt);
   assert(structTxt.includes("⏳ 2. Миграция схемы"), structTxt);
   assert(structTxt.includes("▶ 3. Ядро обработчика"), structTxt);
@@ -2567,6 +2620,12 @@ function collectIds(prefix) {
   assert(structTxt.includes("Сейчас в работе:"), structTxt);
   assert(structTxt.includes("#04 Обработчик POST /charge"), structTxt);
   assert(structTxt.includes("⇉ Параллельно доступно: 2"), structTxt);
+
+  // `home-percent`: awaiting_artifact outcome (`0 из 2 достигнуто`) keeps step percentage strictly on the steps counter (`1 из 2 (50%)`):
+  const rmBoxAwait = documentObj.getElementById("overviewRoadmapBox_p-await-home");
+  assert(rmBoxAwait, "p-await-home must render overviewRoadmapBox");
+  assert.strictEqual(rmBoxAwait.children[0].children[0].textContent, "Цели по результатам: 0 из 2 достигнуто");
+  assert.strictEqual(rmBoxAwait.children[0].children[1].textContent, "Шагов готово: 1 из 2 (50%)");
 
   // Ready-only structured project (`0` in_progress steps) shows `Готов к старту:` instead of claiming nothing is active:
   const rmBoxReady = documentObj.getElementById("overviewRoadmapBox_p-ready-only");
@@ -2610,11 +2669,16 @@ function collectIds(prefix) {
   assert(!renderedStepIds.includes("stepCard_p-struct_s11"), "5th waiting step s11 must start collapsed");
   assert(renderedStepIds.includes("stepCard_p-struct_s12"), "deferred step s12 with reason is visible");
 
-  // Check mandatory `value`, `evidence` (on done), `check` (on active/ready), and `defer_reason` (on deferred):
+  // Check mandatory `value`, `evidence` (on done), `check` (on active/ready), `defer_reason` (on deferred), and `dependency-caption`:
   assert(documentObj.getElementById("stepCard_p-struct_s3").textContent.includes("Фактический результат проверки"));
-  assert(documentObj.getElementById("stepCard_p-struct_s4").textContent.includes("Ценность для проекта (зачем делаем)"));
+  const s4Txt = documentObj.getElementById("stepCard_p-struct_s4").textContent;
+  assert(s4Txt.includes("Ценность для проекта (зачем делаем)"), s4Txt);
+  assert(s4Txt.includes("условие для #12 s12") && !s4Txt.includes("разблокирует #12"), s4Txt);
   assert(documentObj.getElementById("stepCard_p-struct_s5").textContent.includes("⇉ Можно параллельно сейчас"));
-  assert(documentObj.getElementById("stepCard_p-struct_s8").textContent.includes("art-ext · внешний"));
+  const s6Txt = documentObj.getElementById("stepCard_p-struct_s6").textContent;
+  assert(s6Txt.includes("условие для #10 s10") && !s6Txt.includes("разблокирует #10"), s6Txt);
+  const s8Txt = documentObj.getElementById("stepCard_p-struct_s8").textContent;
+  assert(s8Txt.includes("art-ext · внешний") && s8Txt.includes("разблокирует #11 s11"), s8Txt);
   assert(documentObj.getElementById("stepCard_p-struct_s12").textContent.includes("Причина переноса шага"));
 
   // Expand early done steps and waiting steps:
@@ -2647,6 +2711,16 @@ function collectIds(prefix) {
   for (let i = 0; i < 15; i++) await Promise.resolve();
   assert(documentObj.getElementById("outcomeCard_p-struct_o-await").textContent.includes("✓ Достигнута"));
   assert(documentObj.getElementById("stepCard_p-struct_s4").textContent.includes("POST /charge прошёл 32 теста (R4)."));
+
+  // D. `lane-numbers`: navigate back to `/` -> `/p/p-interleaved` (`API` has #01 done, #03 done, #04 in_progress; `UI` has #02 in_progress):
+  byId.homeBtn.click();
+  for (let i = 0; i < 10; i++) await Promise.resolve();
+  documentObj.getElementById("projectCard_p-interleaved").click();
+  for (let i = 0; i < 15; i++) await Promise.resolve();
+  const interStreamsTxt = documentObj.getElementById("projectStreamsBox").textContent;
+  assert(interStreamsTxt.includes("#01, #03") && !interStreamsTxt.includes("#01–#03"), interStreamsTxt);
+  const interDoneBarTxt = documentObj.getElementById("toggleDoneStepsBtn_p-interleaved").textContent;
+  assert(interDoneBarTxt.includes("ниже показан шаг #03") && !interDoneBarTxt.includes("последний закрытый"), interDoneBarTxt);
 })().catch((err) => {
   console.error(err);
   process.exit(1);

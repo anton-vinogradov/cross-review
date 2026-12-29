@@ -287,10 +287,10 @@ def build_mockup_1_projects_overview() -> str:
         f'  <rect x="48" y="198" width="1024" height="106" rx="10" fill="{COLORS["subcard"]}" stroke="{COLORS["border_soft"]}" stroke-width="1"/>'
     )
     lines.append(
-        f'  <text x="64" y="216" class="sans" font-size="11" font-weight="600" fill="{COLORS["sub"]}">Цели по результатам: 1 из 3 достигнуто (50%)</text>'
+        f'  <text x="64" y="216" class="sans" font-size="11" font-weight="600" fill="{COLORS["sub"]}">Цели по результатам: 1 из 3 достигнуто</text>'
     )
     lines.append(
-        f'  <text x="1056" y="216" text-anchor="end" class="sans" font-size="11" fill="{COLORS["muted"]}">Шагов готово: 3 из 6</text>'
+        f'  <text x="1056" y="216" text-anchor="end" class="sans" font-size="11" fill="{COLORS["muted"]}">Шагов готово: 2 из 6 (33%)</text>'
     )
 
     lines.append(
@@ -310,7 +310,7 @@ def build_mockup_1_projects_overview() -> str:
         f'  <text x="410" y="244" class="sans" font-size="11.5" font-weight="600" fill="#d2e8ff">▶ 2. Идемпотентный POST /charge</text>'
     )
     lines.append(
-        f'  <text x="410" y="261" class="sans" font-size="11" fill="#9ecbff">1 / 2 (50%) · 1 в работе · +1 паралл.</text>'
+        f'  <text x="410" y="261" class="sans" font-size="11" fill="#9ecbff">0 / 2 (0%) · 1 в работе · +1 паралл.</text>'
     )
 
     lines.append(
@@ -623,7 +623,7 @@ def build_mockup_2_project_passport() -> str:
         364,
         194,
         23,
-        "✓ Шагов готово: 3 / 6 (50%)",
+        "✓ Шагов готово: 2 / 6 (33%)",
         bg="#141d2c",
         border=COLORS["border"],
         fg=COLORS["sub"],
@@ -645,7 +645,7 @@ def build_mockup_2_project_passport() -> str:
         f'  <rect x="48" y="395" width="1024" height="6" rx="3" fill="{COLORS["deep"]}"/>'
     )
     lines.append(
-        f'  <rect x="48" y="395" width="512" height="6" rx="3" fill="{COLORS["green"]}"/>'
+        f'  <rect x="48" y="395" width="341" height="6" rx="3" fill="{COLORS["green"]}"/>'
     )
 
     # 3 Outcome milestone cards
@@ -678,7 +678,7 @@ def build_mockup_2_project_passport() -> str:
         f'  <text x="408" y="466" class="sans" font-size="11" fill="{COLORS["sub"]}">Повтор POST /charge не списывает дважды.</text>'
     )
     lines.append(
-        f'  <text x="408" y="484" class="sans" font-size="10.8" fill="#5eead4">1 / 2 готово (50%) · ⇉ +1 параллельно</text>'
+        f'  <text x="408" y="484" class="sans" font-size="10.8" fill="#5eead4">0 / 2 готово (0%) · 1 в работе · ⇉ +1 паралл.</text>'
     )
 
     lines.append(

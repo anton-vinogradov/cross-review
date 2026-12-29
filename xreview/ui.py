@@ -1270,6 +1270,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       border: 1px solid #1e2a3d;
       border-radius: 11px;
       padding: 11px 13px;
+      min-width: 0;
     }
     .artifact-item.is-art-verified {
       border-left: 3px solid #3fb950;
@@ -1310,6 +1311,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       border: 1px solid #26354d;
       border-radius: 6px;
       padding: 1px 6px;
+      min-width: 0;
+      max-width: 100%;
+      overflow-wrap: anywhere;
+      word-break: break-word;
     }
     .artifact-loc-pill {
       font-size: 11.5px;
@@ -1318,6 +1323,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       border: 1px solid #1f3d66;
       border-radius: 6px;
       padding: 1px 7px;
+      min-width: 0;
+      max-width: 100%;
+      overflow-wrap: anywhere;
       word-break: break-all;
     }
     .artifact-meta-right {
@@ -1325,6 +1333,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       align-items: center;
       gap: 8px;
       flex-wrap: wrap;
+      min-width: 0;
+      max-width: 100%;
     }
     .artifact-summary {
       font-size: 13px;
@@ -1589,8 +1599,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       border: 1px solid #283548;
       background: #151d2c;
       color: #b7c5d8;
+      min-width: 0;
       max-width: 100%;
       overflow-wrap: anywhere;
+      word-break: break-word;
     }
     .rm-pill.is-done {
       background: rgba(63, 185, 80, 0.12);
@@ -1742,18 +1754,31 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       flex-wrap: wrap;
       font-size: 11.3px;
       color: #8b9bb4;
+      min-width: 0;
+    }
+    .outcome-stats > span {
+      min-width: 0;
+      max-width: 100%;
+      overflow-wrap: anywhere;
+      word-break: break-word;
     }
     .outcome-stat-parallel {
       color: #5eead4;
       font-weight: 650;
+      min-width: 0;
+      overflow-wrap: anywhere;
     }
     .outcome-stat-warn {
       color: #e3b341;
       font-weight: 600;
+      min-width: 0;
+      overflow-wrap: anywhere;
     }
     .outcome-stat-sketch {
       color: #d2a8ff;
       font-weight: 600;
+      min-width: 0;
+      overflow-wrap: anywhere;
     }
 
     .streams-box {
@@ -2062,6 +2087,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       gap: 8px;
       flex-wrap: wrap;
       margin-bottom: 8px;
+      min-width: 0;
     }
     .step-head-left {
       display: flex;
@@ -2069,6 +2095,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       gap: 7px;
       flex-wrap: wrap;
       min-width: 0;
+      max-width: 100%;
     }
     .step-id {
       background: #0b0f17;
@@ -2078,13 +2105,19 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       font-size: 11.6px;
       padding: 2px 7px;
       border-radius: 6px;
+      min-width: 0;
+      max-width: 100%;
       overflow-wrap: anywhere;
+      word-break: break-word;
     }
     .step-title {
       font-size: 13.5px;
       font-weight: 700;
       color: #f0f6fc;
+      min-width: 0;
+      max-width: 100%;
       overflow-wrap: anywhere;
+      word-break: break-word;
     }
     .track-tag {
       font-size: 11px;
@@ -2094,7 +2127,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       border: 1px solid #2a3a54;
       padding: 2px 8px;
       border-radius: 6px;
+      min-width: 0;
+      max-width: 100%;
       overflow-wrap: anywhere;
+      word-break: break-word;
     }
     .step-deps-row {
       display: flex;
@@ -2104,6 +2140,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       font-size: 11.1px;
       color: #8fa3bf;
       min-width: 0;
+      max-width: 100%;
     }
     .dep-chip {
       display: inline-flex;
@@ -2116,7 +2153,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       background: #0d131f;
       border: 1px solid #263449;
       color: #b7c5d8;
+      min-width: 0;
+      max-width: 100%;
       overflow-wrap: anywhere;
+      word-break: break-word;
     }
     .dep-chip.is-met {
       border-color: rgba(63, 185, 80, 0.38);
@@ -2202,6 +2242,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       font-size: 11.6px;
       color: #9fb0c7;
       margin-bottom: 8px;
+    }
+    .home-roadmap-head > span {
+      min-width: 0;
+      max-width: 100%;
+      overflow-wrap: anywhere;
     }
     .home-roadmap-head-title {
       font-weight: 700;
@@ -3587,6 +3632,33 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     function padStepNum(idx) {
       const n = Number(idx || 0);
       return n < 10 ? ("0" + n) : String(n);
+    }
+
+    function formatStepIndexSpan(stepObjs) {
+      if (!Array.isArray(stepObjs) || stepObjs.length === 0) return "";
+      const runs = [];
+      let runStart = Number(stepObjs[0].index || 1);
+      let runEnd = runStart;
+      for (let i = 1; i < stepObjs.length; i += 1) {
+        const cur = Number(stepObjs[i].index || (i + 1));
+        if (cur === runEnd + 1) {
+          runEnd = cur;
+        } else {
+          runs.push([runStart, runEnd]);
+          runStart = cur;
+          runEnd = cur;
+        }
+      }
+      runs.push([runStart, runEnd]);
+      const fmtRun = (pair) => (
+        pair[0] === pair[1]
+          ? ("#" + padStepNum(pair[0]))
+          : ("#" + padStepNum(pair[0]) + "–#" + padStepNum(pair[1]))
+      );
+      if (runs.length <= 3) {
+        return runs.map(fmtRun).join(", ");
+      }
+      return fmtRun(runs[0]) + ", " + fmtRun(runs[1]) + ", …, #" + padStepNum(runs[runs.length - 1][1]);
     }
 
     function normalizeProjectRoadmapView(proj) {
@@ -7019,10 +7091,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       head.className = "home-roadmap-head";
       const hLeft = document.createElement("span");
       hLeft.className = "home-roadmap-head-title";
-      hLeft.textContent = "Цели по результатам: " + sum.outcomes_done + " из " + sum.outcomes_total
-        + " достигнуто (" + sum.progress_pct + "%)";
+      hLeft.textContent = "Цели по результатам: " + sum.outcomes_done + " из " + sum.outcomes_total + " достигнуто";
       const hRight = document.createElement("span");
       hRight.textContent = "Шагов готово: " + sum.steps_done + " из " + activeTotal
+        + " (" + sum.progress_pct + "%)"
         + (sum.steps_deferred > 0 ? (" · отложено: " + sum.steps_deferred) : "");
       head.append(hLeft, hRight);
       box.appendChild(head);
@@ -7235,7 +7307,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           const target = stepByKey.get(uk);
           const lbl = stepRefLabel(uk);
           const reqTotal = target ? (target.depends_on.length + target.requires_artifacts.length) : 1;
-          return reqTotal > 1 ? ("условие для " + lbl) : ("разблокирует " + lbl);
+          const directlyUnlocks = Boolean(
+            target
+            && reqTotal === 1
+            && target.status !== "deferred"
+            && target.detail !== "sketch"
+          );
+          return directlyUnlocks ? ("разблокирует " + lbl) : ("условие для " + lbl);
         });
         chip.textContent = labels.join(", ");
         depsRow.appendChild(chip);
@@ -7600,7 +7678,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           fnTop.className = "fn-top";
           const fnId = document.createElement("span");
           fnId.className = "fn-id mono";
-          fnId.textContent = "#" + padStepNum(leadingDone[0].index) + "–#" + padStepNum(leadingDone[leadingDone.length - 1].index);
+          fnId.textContent = formatStepIndexSpan(leadingDone);
           const fnSt = document.createElement("span");
           fnSt.className = "fn-state st-done";
           fnSt.textContent = "✓ Готово (" + leadingDone.length + ")";
@@ -7808,12 +7886,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           const restSpan = document.createElement("span");
           const lastDone = doneOnly[doneOnly.length - 1];
           restSpan.textContent = collapsedCount > 0
-            ? (" — свёрнуто " + collapsedCount + " ранних шагов, ниже показан последний закрытый шаг #" + padStepNum(lastDone.index) + " с результатом проверки")
+            ? (" — свёрнуто ещё " + collapsedCount + ", ниже показан шаг #" + padStepNum(lastDone.index) + " с результатом проверки")
             : (" — показаны все " + doneOnly.length + " выполненных шагов");
           leftWrap.append(stSpan, restSpan);
 
           const togglePill = makeRmPill(
-            collapsedCount > 0 ? "Показать все выполненные ▾" : "Свернуть ранние ▴",
+            collapsedCount > 0 ? "Показать все выполненные ▾" : "Свернуть список ▴",
             ""
           );
           toggleDoneBtn.append(leftWrap, togglePill);
