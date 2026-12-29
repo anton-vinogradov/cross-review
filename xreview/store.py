@@ -1923,32 +1923,47 @@ def _resolve_roadmap_stage(
     cur_outcomes: list[dict[str, Any]],
     cur_steps: list[dict[str, Any]],
     cur_artifacts: list[dict[str, Any]],
+    cur_rem: list[str],
     eff_outcomes: list[dict[str, Any]],
     eff_steps: list[dict[str, Any]],
     eff_artifacts: list[dict[str, Any]],
+    eff_rem: list[str],
+    empty_roadmap: bool = False,
 ) -> str:
     if explicit_stage is not None:
         return explicit_stage
-    auto_now = _default_stage_from_steps(eff_outcomes, eff_steps, eff_artifacts)
     prev_clean = str(prev_stage or "").strip()
-    if prev_clean:
-        prev_auto = (
-            _default_stage_from_steps(cur_outcomes, cur_steps, cur_artifacts)
-            if cur_steps
-            else ""
-        )
+    if eff_steps:
+        auto_now = _default_stage_from_steps(eff_outcomes, eff_steps, eff_artifacts)
+        if prev_clean:
+            if cur_steps:
+                prev_auto = _default_stage_from_steps(cur_outcomes, cur_steps, cur_artifacts)
+                cur_step_labels = {f"{s['key']} · {s['title']}" for s in cur_steps}
+                open_eff_labels = {
+                    f"{s['key']} · {s['title']}"
+                    for s in eff_steps
+                    if s.get("status") in ("planned", "in_progress")
+                }
+                is_prev_auto_managed = prev_clean == prev_auto or (
+                    prev_clean in cur_step_labels and prev_clean not in open_eff_labels
+                )
+            else:
+                prev_legacy_auto = str(cur_rem[0]).strip() if cur_rem else ""
+                is_prev_auto_managed = prev_clean == prev_legacy_auto
+            if not is_prev_auto_managed:
+                return prev_clean
+        return auto_now or (fallback_subtask or "")
+
+    if empty_roadmap and cur_steps:
+        prev_auto = _default_stage_from_steps(cur_outcomes, cur_steps, cur_artifacts)
         cur_step_labels = {f"{s['key']} · {s['title']}" for s in cur_steps}
-        open_eff_labels = {
-            f"{s['key']} · {s['title']}"
-            for s in eff_steps
-            if s.get("status") in ("planned", "in_progress")
-        }
-        is_prev_auto_managed = prev_clean == prev_auto or (
-            prev_clean in cur_step_labels and prev_clean not in open_eff_labels
-        )
-        if not is_prev_auto_managed:
-            return prev_clean
-    return auto_now or (fallback_subtask or "")
+        if not prev_clean or prev_clean == prev_auto or prev_clean in cur_step_labels:
+            return fallback_subtask or (eff_rem[0] if eff_rem else "")
+        return prev_clean
+
+    if fallback_subtask:
+        return fallback_subtask
+    return prev_stage or ""
 
 
 def _resolve_project_roadmap_mutation(
@@ -6424,25 +6439,25 @@ class ReviewStore:
                         has_def_in=has_def_edit,
                         now=now,
                     )
-                    if eff_steps:
-                        prev_p_stage = str(proj_row["current_stage"] or "")
-                        eff_stage = _resolve_roadmap_stage(
-                            explicit_stage=cleaned_stage_edit,
-                            fallback_subtask=(cleaned_subtask if (has_subtask and not prev_p_stage) else None),
-                            prev_stage=prev_p_stage,
-                            cur_outcomes=cur_outcomes,
-                            cur_steps=cur_steps,
-                            cur_artifacts=prev_artifacts_snap,
-                            eff_outcomes=eff_outcomes,
-                            eff_steps=eff_steps,
-                            eff_artifacts=cur_artifacts,
-                        )
-                    else:
-                        eff_stage = (
-                            cleaned_stage_edit
-                            if cleaned_stage_edit is not None
-                            else (cleaned_subtask if has_subtask else (proj_row["current_stage"] or ""))
-                        )
+                    prev_p_stage = str(proj_row["current_stage"] or "")
+                    eff_stage = _resolve_roadmap_stage(
+                        explicit_stage=cleaned_stage_edit,
+                        fallback_subtask=(
+                            cleaned_subtask
+                            if (has_subtask and (not eff_steps or not prev_p_stage))
+                            else None
+                        ),
+                        prev_stage=prev_p_stage,
+                        cur_outcomes=cur_outcomes,
+                        cur_steps=cur_steps,
+                        cur_artifacts=prev_artifacts_snap,
+                        cur_rem=cur_rem,
+                        eff_outcomes=eff_outcomes,
+                        eff_steps=eff_steps,
+                        eff_artifacts=cur_artifacts,
+                        eff_rem=eff_rem,
+                        empty_roadmap=empty_roadmap_edit,
+                    )
                     if final_rev_edit is not None:
                         next_is_final = final_rev_edit
                     touched_turn_map = (
@@ -7047,24 +7062,20 @@ class ReviewStore:
                         has_def_in=has_def_edit,
                         now=now,
                     )
-                    if eff_steps:
-                        eff_stage = _resolve_roadmap_stage(
-                            explicit_stage=cleaned_stage_edit,
-                            fallback_subtask=None,
-                            prev_stage=str(proj_row["current_stage"] or ""),
-                            cur_outcomes=cur_outcomes,
-                            cur_steps=cur_steps,
-                            cur_artifacts=cur_artifacts,
-                            eff_outcomes=eff_outcomes,
-                            eff_steps=eff_steps,
-                            eff_artifacts=eff_artifacts,
-                        )
-                    else:
-                        eff_stage = (
-                            cleaned_stage_edit
-                            if cleaned_stage_edit is not None
-                            else (proj_row["current_stage"] or "")
-                        )
+                    eff_stage = _resolve_roadmap_stage(
+                        explicit_stage=cleaned_stage_edit,
+                        fallback_subtask=None,
+                        prev_stage=str(proj_row["current_stage"] or ""),
+                        cur_outcomes=cur_outcomes,
+                        cur_steps=cur_steps,
+                        cur_artifacts=cur_artifacts,
+                        cur_rem=cur_rem,
+                        eff_outcomes=eff_outcomes,
+                        eff_steps=eff_steps,
+                        eff_artifacts=eff_artifacts,
+                        eff_rem=eff_rem,
+                        empty_roadmap=empty_roadmap_edit,
+                    )
                     if final_rev_edit is not None:
                         next_is_final = final_rev_edit
                     touched_prog_map = (
@@ -7575,13 +7586,10 @@ class ReviewStore:
             "review_title",
             MAX_TITLE_CHARS,
         )
-        has_explicit_init_stage = (
-            "current_stage" in payload and payload.get("current_stage") is not None
-        )
         raw_stage = _clean_optional_text(
             payload.get("current_stage")
-            if (has_explicit_init_stage or init_steps)
-            else payload.get("subtask"),
+            if init_steps
+            else (payload.get("current_stage") or payload.get("subtask")),
             "current_stage",
             MAX_SUBTASK_CHARS,
         )
@@ -8563,7 +8571,7 @@ class ReviewStore:
                 eff_goal_spec = (
                     goal_spec_in if goal_spec_in is not None else str(p_row["goal_spec"] or "")
                 )
-                if eff_steps:
+                if eff_steps or (empty_roadmap_in and cur_steps_before):
                     eff_stage = _resolve_roadmap_stage(
                         explicit_stage=(cleaned_stage if cleaned_stage else None),
                         fallback_subtask=(cleaned_subtask if cleaned_subtask else None),
@@ -8571,9 +8579,12 @@ class ReviewStore:
                         cur_outcomes=cur_outcomes_before,
                         cur_steps=cur_steps_before,
                         cur_artifacts=cur_artifacts_before,
+                        cur_rem=cur_rem_before,
                         eff_outcomes=eff_outcomes,
                         eff_steps=eff_steps,
                         eff_artifacts=eff_artifacts,
+                        eff_rem=remaining_items,
+                        empty_roadmap=empty_roadmap_in,
                     )
                 else:
                     eff_stage = (
@@ -8989,20 +9000,20 @@ class ReviewStore:
                     )
                 )
 
-                if eff_steps:
-                    eff_stage = _resolve_roadmap_stage(
-                        explicit_stage=(cleaned_stage if has_stage else None),
-                        fallback_subtask=None,
-                        prev_stage=str(p_row["current_stage"] or ""),
-                        cur_outcomes=cur_outcomes,
-                        cur_steps=cur_steps,
-                        cur_artifacts=cur_artifacts,
-                        eff_outcomes=eff_outcomes,
-                        eff_steps=eff_steps,
-                        eff_artifacts=eff_artifacts,
-                    )
-                else:
-                    eff_stage = cleaned_stage if has_stage else (p_row["current_stage"] or "")
+                eff_stage = _resolve_roadmap_stage(
+                    explicit_stage=(cleaned_stage if has_stage else None),
+                    fallback_subtask=None,
+                    prev_stage=str(p_row["current_stage"] or ""),
+                    cur_outcomes=cur_outcomes,
+                    cur_steps=cur_steps,
+                    cur_artifacts=cur_artifacts,
+                    cur_rem=cur_rem,
+                    eff_outcomes=eff_outcomes,
+                    eff_steps=eff_steps,
+                    eff_artifacts=eff_artifacts,
+                    eff_rem=eff_rem,
+                    empty_roadmap=empty_roadmap_in,
+                )
 
                 touched_map_lists = (
                     bool(eff_outcomes)

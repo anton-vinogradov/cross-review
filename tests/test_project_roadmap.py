@@ -2012,6 +2012,83 @@ class ProjectRoadmapStoreAndApiTest(unittest.TestCase):
             self.assertEqual(rev_ab["project"]["current_stage"], "b · Step B")
             self.assertEqual(rev_ab["room"]["subtask"], "Ревью перехода на шаг B")
 
+            # 4. Format transitions (`legacy -> structured` and `structured -> legacy` via `empty_roadmap=True`)
+            # auto-advance an automatically derived `current_stage` while still preserving a manual custom stage!
+            p_fmt = client.create_project(
+                project_id="p-stage-fmt",
+                title="Format Switch Stage",
+                goal="Refresh auto stage across format switches",
+                remaining_items=["Explore"],
+            )
+            self.assertEqual(p_fmt["current_stage"], "Explore")
+
+            p_fmt_struct = client.update_project_progress(
+                "p-stage-fmt",
+                actor="author",
+                expected_state_version=1,
+                outcomes=outcomes,
+                steps=[
+                    {"key": "a", "outcome_key": "o1", "title": "Step A", "status": "in_progress", "value": "VA", "check": "CA"},
+                    {"key": "b", "outcome_key": "o1", "title": "Step B", "status": "planned", "value": "VB", "check": "CB", "depends_on": ["a"]},
+                ],
+            )["project"]
+            self.assertEqual(p_fmt_struct["current_stage"], "a · Step A")
+
+            p_fmt_step2 = client.update_project_progress(
+                "p-stage-fmt",
+                actor="author",
+                expected_state_version=2,
+                step_updates=[
+                    {"key": "a", "status": "done", "evidence": "A ok"},
+                    {"key": "b", "status": "in_progress"},
+                ],
+            )["project"]
+            self.assertEqual(p_fmt_step2["current_stage"], "b · Step B")
+
+            p_fmt_back = client.update_project_progress(
+                "p-stage-fmt",
+                actor="author",
+                expected_state_version=3,
+                empty_roadmap=True,
+                remaining_items=["Another"],
+            )["project"]
+            self.assertEqual(p_fmt_back["current_stage"], "Another")
+
+    def test_legacy_create_project_empty_current_stage_falls_back_to_subtask_and_replays_idempotently(
+        self,
+    ) -> None:
+        """Review #2 `legacy-create-empty-stage`: ordinary create_project with `current_stage=''` and `subtask` preserves `subtask` as `current_stage` and replays across omitted/empty `current_stage`."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            harness = SwappableServerHarness(Path(tmp_str) / "legacy_create.sqlite3")
+            self.addCleanup(harness.close)
+
+            payload = {
+                "title": "Migration",
+                "goal": "Plan",
+                "request_id": "retry-create-1",
+                "remaining_items": ["Write code"],
+                "subtask": "Check list",
+                "current_stage": "",
+            }
+            p1 = harness.store.create_project(payload)
+            self.assertEqual(p1["current_stage"], "Check list")
+
+            # Exact replay (including across omitted `current_stage` vs `current_stage=""`, matching 42c98f9 digest!) returns the same project without 409!
+            p2 = harness.store.create_project(payload)
+            self.assertEqual(p2["project_id"], p1["project_id"])
+            self.assertEqual(p2["current_stage"], "Check list")
+
+            payload_omitted_stage = {
+                "title": "Migration",
+                "goal": "Plan",
+                "request_id": "retry-create-1",
+                "remaining_items": ["Write code"],
+                "subtask": "Check list",
+            }
+            p3 = harness.store.create_project(payload_omitted_stage)
+            self.assertEqual(p3["project_id"], p1["project_id"])
+            self.assertEqual(p3["current_stage"], "Check list")
+
 
 if __name__ == "__main__":
     unittest.main()
