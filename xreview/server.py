@@ -30,7 +30,7 @@ PROJECT_API_RE = re.compile(r"^/api/projects/([A-Za-z0-9._-]{2,64})(?:/([a-z-]+)
 PROJECT_PAGE_RE = re.compile(r"^/p/([A-Za-z0-9._-]{2,64})/?$")
 MAX_BODY_BYTES = 2 * 1024 * 1024
 AUTH_COOKIE_NAME = "xreview_auth"
-SERVER_CAPABILITIES = "goal_spec,artifacts,project_pause,site_skill"
+SERVER_CAPABILITIES = "goal_spec,artifacts,project_pause,site_skill,room_findings,version_binding"
 SKILL_BUNDLE_REL_PATHS = (
     "SKILL.md",
     "SKILL.ru.md",

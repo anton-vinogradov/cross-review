@@ -13,7 +13,7 @@ import secrets
 import sqlite3
 import threading
 import time
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, Mapping
 import uuid
 
 LOGGER = logging.getLogger("xreview.store")
@@ -49,6 +49,36 @@ MAX_ARTIFACT_CONTENT_CHARS = 16_000
 ARTIFACT_KEY_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 ARTIFACT_STATUSES = frozenset({"planned", "in_progress", "ready", "verified"})
 UNFINISHED_ARTIFACT_STATUSES = frozenset({"planned", "in_progress"})
+
+MAX_FINDINGS = 50
+MAX_FINDING_KEY_CHARS = 64
+MAX_FINDING_TITLE_CHARS = 240
+MAX_FINDING_LOCATION_CHARS = 300
+MAX_FINDING_RESOLUTION_CHARS = 600
+FINDING_SEVERITIES = frozenset({"blocking", "non_blocking"})
+FINDING_STATUSES = frozenset({"open", "addressed", "verified", "dismissed"})
+UNRESOLVED_FINDING_STATUSES = frozenset({"open", "addressed"})
+ALLOWED_FINDING_PATCH_KEYS = frozenset(
+    {
+        "key",
+        "severity",
+        "title",
+        "location",
+        "status",
+        "resolution",
+        "opened_by",
+        "opened_turn_seq",
+        "updated_turn_seq",
+        "addressed_commit",
+        "verified_commit",
+        "updated_at",
+    }
+)
+
+MAX_COMMIT_REF_CHARS = 128
+MAX_VERIFICATION_CHARS = 240
+COMMIT_REF_RE = re.compile(r"^[A-Za-z0-9._/@^~:-]{4,128}$")
+HEX_COMMIT_RE = re.compile(r"^[0-9A-Fa-f]{7,64}$")
 
 DEFAULT_OPPONENT_TIMEOUT_SEC = 4 * 3600.0
 DEFAULT_PICKUP_TIMEOUT_SEC = 15 * 60.0
@@ -555,6 +585,544 @@ def _build_map_snapshot_dict(
     }
 
 
+def _clean_optional_commit_ref(value: Any, field_name: str) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValidationError(f"{field_name} must be a string")
+    trimmed = value.strip()
+    if not trimmed:
+        return ""
+    if len(trimmed) > MAX_COMMIT_REF_CHARS or not COMMIT_REF_RE.match(trimmed):
+        raise ValidationError(
+            f"{field_name} must be a 4..{MAX_COMMIT_REF_CHARS} character Git commit SHA or ref without spaces"
+        )
+    if HEX_COMMIT_RE.match(trimmed):
+        return trimmed.lower()
+    return trimmed
+
+
+def _clean_optional_verification(value: Any, field_name: str = "verification") -> str:
+    raw = _clean_optional_text(value, field_name, MAX_VERIFICATION_CHARS)
+    return " ".join(raw.split()) if raw else ""
+
+
+def _parse_turn_version_fields(
+    turn_obj: Mapping[str, Any] | dict[str, Any],
+    *,
+    actor: str,
+    fallback_obj: Mapping[str, Any] | dict[str, Any] | None = None,
+) -> tuple[str, str, str, str]:
+    def _pick_field(name: str) -> Any:
+        has_primary = name in turn_obj and turn_obj.get(name) is not None
+        has_fb = fallback_obj is not None and name in fallback_obj and fallback_obj.get(name) is not None
+        if has_primary and has_fb and turn_obj.get(name) != fallback_obj.get(name):
+            raise ValidationError(
+                f"conflicting {name} values between initial_turn and top-level payload"
+            )
+        if has_primary:
+            return turn_obj.get(name)
+        if has_fb and fallback_obj is not None:
+            return fallback_obj.get(name)
+        return None
+
+    base_commit = _clean_optional_commit_ref(_pick_field("base_commit"), "base_commit")
+    head_commit = _clean_optional_commit_ref(_pick_field("head_commit"), "head_commit")
+    reviewed_commit = _clean_optional_commit_ref(_pick_field("reviewed_commit"), "reviewed_commit")
+    verification = _clean_optional_verification(_pick_field("verification"), "verification")
+
+    if actor == "developer" and reviewed_commit:
+        raise ValidationError(
+            "only reviewer can set reviewed_commit; author should pass base_commit and/or head_commit"
+        )
+    if actor == "reviewer" and (base_commit or head_commit):
+        raise ValidationError(
+            "only author can set base_commit or head_commit; reviewer should pass reviewed_commit"
+        )
+    return base_commit, head_commit, reviewed_commit, verification
+
+
+def _reject_version_or_findings_without_turn(
+    payload: Mapping[str, Any] | dict[str, Any],
+    *,
+    context: str,
+) -> None:
+    present = [
+        k
+        for k in ("findings", "base_commit", "head_commit", "reviewed_commit", "verification")
+        if k in payload and payload.get(k) is not None
+    ]
+    if present:
+        raise ValidationError(f"{', '.join(present)} cannot be passed to {context}")
+
+
+def _extract_initial_findings_patch(
+    payload: Mapping[str, Any] | dict[str, Any],
+    initial_turn: Mapping[str, Any] | dict[str, Any],
+) -> list[dict[str, Any]] | None:
+    has_top = "findings" in payload and payload.get("findings") is not None
+    has_turn = "findings" in initial_turn and initial_turn.get("findings") is not None
+    if has_top and has_turn and payload.get("findings") != initial_turn.get("findings"):
+        raise ValidationError(
+            "conflicting findings values between initial_turn and top-level payload"
+        )
+    if has_turn:
+        return _parse_findings_patch(initial_turn.get("findings"))
+    if has_top:
+        return _parse_findings_patch(payload.get("findings"))
+    return None
+
+
+def _empty_version_binding() -> dict[str, Any]:
+    return {
+        "has_version_info": False,
+        "base_commit": "",
+        "head_commit": "",
+        "head_turn_seq": None,
+        "author_verification": "",
+        "reviewed_commit": "",
+        "reviewed_turn_seq": None,
+        "reviewer_verification": "",
+        "head_verified": False,
+    }
+
+
+def _compute_version_binding_from_turns(turn_rows: list[Any]) -> dict[str, Any]:
+    base_commit = ""
+    head_commit = ""
+    head_turn_seq: int | None = None
+    author_verification = ""
+    reviewed_commit = ""
+    reviewed_turn_seq: int | None = None
+    reviewer_verification = ""
+
+    for row in turn_rows:
+        keys = row.keys() if hasattr(row, "keys") else ()
+        seq = int(row["seq"])
+        actor = str(row["actor"] or "")
+        b_c = str(row["base_commit"] or "") if "base_commit" in keys else ""
+        h_c = str(row["head_commit"] or "") if "head_commit" in keys else ""
+        rev_c = str(row["reviewed_commit"] or "") if "reviewed_commit" in keys else ""
+        ver_txt = str(row["verification"] or "") if "verification" in keys else ""
+
+        if actor == "developer":
+            if b_c:
+                base_commit = b_c
+            if h_c:
+                if h_c != head_commit:
+                    head_commit = h_c
+                    author_verification = ver_txt
+                elif ver_txt:
+                    author_verification = ver_txt
+                head_turn_seq = seq
+            elif ver_txt:
+                author_verification = ver_txt
+        elif actor == "reviewer":
+            if rev_c:
+                if rev_c != reviewed_commit:
+                    reviewed_commit = rev_c
+                    reviewer_verification = ver_txt
+                elif ver_txt:
+                    reviewer_verification = ver_txt
+                reviewed_turn_seq = seq
+            elif ver_txt:
+                reviewer_verification = ver_txt
+
+    has_info = bool(
+        base_commit
+        or head_commit
+        or reviewed_commit
+        or author_verification
+        or reviewer_verification
+    )
+    head_verified = bool(head_commit and reviewed_commit and head_commit == reviewed_commit)
+    return {
+        "has_version_info": has_info,
+        "base_commit": base_commit,
+        "head_commit": head_commit,
+        "head_turn_seq": head_turn_seq,
+        "author_verification": author_verification,
+        "reviewed_commit": reviewed_commit,
+        "reviewed_turn_seq": reviewed_turn_seq,
+        "reviewer_verification": reviewer_verification,
+        "head_verified": head_verified,
+    }
+
+
+def _parse_findings_patch(value: Any) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        raise ValidationError("findings must be a list of finding objects")
+    if len(value) > MAX_FINDINGS:
+        raise ValidationError(f"findings exceeds maximum of {MAX_FINDINGS} items")
+    parsed: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    for idx, entry in enumerate(value):
+        if not isinstance(entry, dict):
+            raise ValidationError(f"findings[{idx}] must be an object")
+        unknown = sorted(set(entry.keys()) - ALLOWED_FINDING_PATCH_KEYS)
+        if unknown:
+            raise ValidationError(f"unknown field(s) in findings[{idx}]: {', '.join(unknown)}")
+        raw_key = entry.get("key")
+        if not isinstance(raw_key, str) or not ARTIFACT_KEY_RE.match(raw_key.strip()):
+            raise ValidationError(
+                f"findings[{idx}].key must match [A-Za-z0-9._-]{{1,{MAX_FINDING_KEY_CHARS}}}"
+            )
+        key = raw_key.strip()
+        if key in seen_keys:
+            raise ValidationError(f"duplicate finding key in patch: {key!r}")
+        seen_keys.add(key)
+
+        severity: str | None = None
+        if "severity" in entry and entry["severity"] is not None:
+            raw_sev = entry["severity"]
+            if not isinstance(raw_sev, str) or raw_sev.strip() not in FINDING_SEVERITIES:
+                raise ValidationError(
+                    f"findings[{idx}].severity must be one of {sorted(FINDING_SEVERITIES)}"
+                )
+            severity = raw_sev.strip()
+
+        title: str | None = None
+        if "title" in entry and entry["title"] is not None:
+            title = _clean_required_line(
+                entry["title"],
+                f"findings[{idx}].title",
+                MAX_FINDING_TITLE_CHARS,
+            )
+
+        location: str | None = None
+        if "location" in entry and entry["location"] is not None:
+            raw_loc = _clean_optional_text(
+                entry["location"],
+                f"findings[{idx}].location",
+                MAX_FINDING_LOCATION_CHARS,
+            )
+            location = " ".join(raw_loc.split()) if raw_loc else ""
+
+        status: str | None = None
+        if "status" in entry and entry["status"] is not None:
+            raw_st = entry["status"]
+            if not isinstance(raw_st, str) or raw_st.strip() not in FINDING_STATUSES:
+                raise ValidationError(
+                    f"findings[{idx}].status must be one of {sorted(FINDING_STATUSES)}"
+                )
+            status = raw_st.strip()
+
+        resolution: str | None = None
+        if "resolution" in entry and entry["resolution"] is not None:
+            raw_res = _clean_optional_text(
+                entry["resolution"],
+                f"findings[{idx}].resolution",
+                MAX_FINDING_RESOLUTION_CHARS,
+            )
+            resolution = " ".join(raw_res.split()) if raw_res else ""
+
+        parsed.append(
+            {
+                "key": key,
+                "severity": severity,
+                "title": title,
+                "location": location,
+                "status": status,
+                "resolution": resolution,
+            }
+        )
+    return parsed
+
+
+def _load_stored_findings(raw: Any) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for entry in _safe_json_list(raw):
+        if not isinstance(entry, dict):
+            continue
+        key = str(entry.get("key") or "").strip()
+        if not key:
+            continue
+        severity = str(entry.get("severity") or "blocking").strip()
+        if severity not in FINDING_SEVERITIES:
+            severity = "blocking"
+        status = str(entry.get("status") or "open").strip()
+        if status not in FINDING_STATUSES:
+            status = "open"
+        opened_by = str(entry.get("opened_by") or "reviewer").strip()
+        if opened_by not in ("author", "reviewer"):
+            opened_by = "reviewer"
+        items.append(
+            {
+                "key": key,
+                "severity": severity,
+                "title": str(entry.get("title") or ""),
+                "location": str(entry.get("location") or ""),
+                "status": status,
+                "resolution": str(entry.get("resolution") or ""),
+                "opened_by": opened_by,
+                "opened_turn_seq": int(entry.get("opened_turn_seq") or 0),
+                "updated_turn_seq": int(entry.get("updated_turn_seq") or 0),
+                "addressed_commit": str(entry.get("addressed_commit") or ""),
+                "verified_commit": str(entry.get("verified_commit") or ""),
+                "updated_at": float(entry.get("updated_at") or 0.0),
+            }
+        )
+    return items
+
+
+def _apply_findings_patch(
+    prev_findings: list[dict[str, Any]],
+    parsed_patch: list[dict[str, Any]] | None,
+    *,
+    actor: str,
+    turn_seq: int,
+    pending_progress_seq: int | None = None,
+    eff_head_commit: str = "",
+    eff_reviewed_commit: str = "",
+    now: float,
+) -> tuple[list[dict[str, Any]], bool]:
+    by_key: dict[str, dict[str, Any]] = {str(f["key"]): dict(f) for f in prev_findings}
+    order: list[str] = [str(f["key"]) for f in prev_findings]
+
+    for inp in parsed_patch or []:
+        key = str(inp["key"])
+        prev = by_key.get(key)
+        if prev is None:
+            if len(order) >= MAX_FINDINGS:
+                raise ValidationError(f"room findings cannot exceed {MAX_FINDINGS} items")
+            req_status = str(inp["status"] or "open")
+            if req_status != "open":
+                raise ValidationError(
+                    f"new finding {key!r} must start with status 'open' (got {req_status!r})"
+                )
+            if inp["title"] is None:
+                raise ValidationError(
+                    f"finding {key!r} requires a non-empty 'title' when opened"
+                )
+            eff_sev = str(inp["severity"] or "blocking")
+            eff_loc = str(inp["location"] or "") if inp["location"] is not None else ""
+            eff_res = str(inp["resolution"] or "") if inp["resolution"] is not None else ""
+            by_key[key] = {
+                "key": key,
+                "severity": eff_sev,
+                "title": str(inp["title"]),
+                "location": eff_loc,
+                "status": "open",
+                "resolution": eff_res,
+                "opened_by": "author" if actor == "developer" else "reviewer",
+                "opened_turn_seq": turn_seq,
+                "updated_turn_seq": turn_seq,
+                "addressed_commit": "",
+                "verified_commit": "",
+                "updated_at": now,
+            }
+            order.append(key)
+            continue
+
+        prev_status = str(prev.get("status") or "open")
+        prev_sev = str(prev.get("severity") or "blocking")
+        prev_title = str(prev.get("title") or "")
+        prev_loc = str(prev.get("location") or "")
+        prev_res = str(prev.get("resolution") or "")
+        prev_addr_c = str(prev.get("addressed_commit") or "")
+        prev_ver_c = str(prev.get("verified_commit") or "")
+
+        if actor == "developer":
+            if inp["severity"] is not None and inp["severity"] != prev_sev:
+                raise ValidationError(
+                    f"author cannot change severity of existing finding {key!r}"
+                )
+            if inp["title"] is not None and inp["title"] != prev_title:
+                raise ValidationError(
+                    f"author cannot change title of existing finding {key!r}"
+                )
+            req_status = str(inp["status"]) if inp["status"] is not None else prev_status
+            if req_status in ("verified", "dismissed"):
+                raise ValidationError(
+                    f"author cannot mark finding {key!r} as {req_status!r}; "
+                    "mark it 'addressed' with a resolution so reviewer can verify it"
+                )
+            if prev_status in ("verified", "dismissed"):
+                raise ValidationError(
+                    f"author cannot modify {prev_status!r} finding {key!r}; "
+                    "ask reviewer in turn details if it needs to be reopened"
+                )
+            eff_sev = prev_sev
+            eff_title = prev_title
+            eff_loc = inp["location"] if inp["location"] is not None else prev_loc
+            eff_res = inp["resolution"] if inp["resolution"] is not None else prev_res
+            if req_status == "addressed":
+                if not eff_res:
+                    raise ValidationError(
+                        f"marking finding {key!r} as 'addressed' requires a non-empty 'resolution'"
+                    )
+                next_addr_c = eff_head_commit if eff_head_commit else prev_addr_c
+            else:
+                next_addr_c = ""
+            next_ver_c = ""
+        else:
+            req_status = str(inp["status"]) if inp["status"] is not None else prev_status
+            if req_status == "addressed":
+                raise ValidationError(
+                    f"reviewer cannot mark finding {key!r} as 'addressed'; "
+                    "use 'verified', 'open', or 'dismissed'"
+                )
+            eff_sev = inp["severity"] if inp["severity"] is not None else prev_sev
+            eff_title = inp["title"] if inp["title"] is not None else prev_title
+            eff_loc = inp["location"] if inp["location"] is not None else prev_loc
+            eff_res = inp["resolution"] if inp["resolution"] is not None else prev_res
+            if req_status == "dismissed" and not eff_res:
+                raise ValidationError(
+                    f"dismissing finding {key!r} requires a non-empty 'resolution' reason"
+                )
+            next_addr_c = prev_addr_c
+            if req_status == "verified":
+                next_ver_c = (
+                    eff_reviewed_commit
+                    if eff_reviewed_commit
+                    else (prev_ver_c if prev_status == "verified" else "")
+                )
+            else:
+                next_ver_c = ""
+
+        item_changed = (
+            eff_sev != prev_sev
+            or eff_title != prev_title
+            or eff_loc != prev_loc
+            or req_status != prev_status
+            or eff_res != prev_res
+            or next_addr_c != prev_addr_c
+            or next_ver_c != prev_ver_c
+        )
+        updated_item = dict(prev)
+        updated_item.update(
+            {
+                "severity": eff_sev,
+                "title": eff_title,
+                "location": eff_loc,
+                "status": req_status,
+                "resolution": eff_res,
+                "addressed_commit": next_addr_c,
+                "verified_commit": next_ver_c,
+                "updated_turn_seq": turn_seq if item_changed else int(prev.get("updated_turn_seq") or 0),
+                "updated_at": now if item_changed else float(prev.get("updated_at") or now),
+            }
+        )
+        by_key[key] = updated_item
+
+    if pending_progress_seq is not None:
+        for key in order:
+            item = by_key[key]
+            if int(item.get("updated_turn_seq") or -1) != pending_progress_seq:
+                continue
+            if (
+                actor == "developer"
+                and item.get("status") == "addressed"
+                and not item.get("addressed_commit")
+                and eff_head_commit
+            ):
+                patched = dict(item)
+                patched["addressed_commit"] = eff_head_commit
+                patched["updated_turn_seq"] = turn_seq
+                patched["updated_at"] = now
+                by_key[key] = patched
+            elif (
+                actor == "reviewer"
+                and item.get("status") == "verified"
+                and not item.get("verified_commit")
+                and eff_reviewed_commit
+            ):
+                patched = dict(item)
+                patched["verified_commit"] = eff_reviewed_commit
+                patched["updated_turn_seq"] = turn_seq
+                patched["updated_at"] = now
+                by_key[key] = patched
+
+    next_list = [by_key[k] for k in order]
+    return next_list, (next_list != prev_findings)
+
+
+def _build_findings_summary(findings: list[dict[str, Any]]) -> dict[str, int]:
+    open_b = 0
+    addr_b = 0
+    ver_b = 0
+    dis_b = 0
+    open_nb = 0
+    addr_nb = 0
+    ver_nb = 0
+    dis_nb = 0
+    for item in findings:
+        is_blk = item.get("severity", "blocking") == "blocking"
+        st = item.get("status", "open")
+        if is_blk:
+            if st == "open":
+                open_b += 1
+            elif st == "addressed":
+                addr_b += 1
+            elif st == "verified":
+                ver_b += 1
+            elif st == "dismissed":
+                dis_b += 1
+        else:
+            if st == "open":
+                open_nb += 1
+            elif st == "addressed":
+                addr_nb += 1
+            elif st == "verified":
+                ver_nb += 1
+            elif st == "dismissed":
+                dis_nb += 1
+    return {
+        "total": len(findings),
+        "blocking_total": open_b + addr_b + ver_b + dis_b,
+        "open_blocking": open_b,
+        "addressed_blocking": addr_b,
+        "verified_blocking": ver_b,
+        "dismissed_blocking": dis_b,
+        "unresolved_blocking": open_b + addr_b,
+        "non_blocking_total": open_nb + addr_nb + ver_nb + dis_nb,
+        "open_non_blocking": open_nb,
+        "addressed_non_blocking": addr_nb,
+        "verified_non_blocking": ver_nb,
+        "dismissed_non_blocking": dis_nb,
+    }
+
+
+def _ensure_no_unresolved_blocking_findings(
+    findings: list[dict[str, Any]],
+    *,
+    actor: str,
+    room_id: str,
+) -> None:
+    unresolved: list[str] = []
+    for item in findings:
+        if item.get("severity", "blocking") != "blocking":
+            continue
+        st = str(item.get("status") or "open")
+        if st in UNRESOLVED_FINDING_STATUSES:
+            label = (
+                f"{item['key']} (addressed, awaiting reviewer verification)"
+                if st == "addressed"
+                else f"{item['key']} (open)"
+            )
+            unresolved.append(label)
+    if not unresolved:
+        return
+    if actor == "reviewer":
+        hint = (
+            "verify or dismiss each blocking finding in 'send' via JSON "
+            '\'"findings": [{"key": "<key>", "status": "verified"}]\' '
+            "(or '--verify-finding <key>' / '--dismiss-finding <key>::<reason>'; "
+            "run 'bin/xreview sync-skill' or 'git pull --ff-only' if your CLI predates room findings)"
+        )
+    else:
+        hint = (
+            "author cannot close a room while blocking findings await reviewer confirmation; "
+            "mark fixes via '--address-finding <key>::<resolution>' and pass the turn to reviewer "
+            "('action': 'review') so reviewer can verify or dismiss them"
+        )
+    raise ConflictError(
+        "unresolved_blocking_findings",
+        f"cannot close room {room_id!r} while blocking findings remain unverified: "
+        f"{', '.join(unresolved)}; {hint}",
+    )
+
+
 class ReviewStore:
     """Thread-safe SQLite store for cross-review rooms, transitions, and historical SSE events."""
 
@@ -929,6 +1497,7 @@ class ReviewStore:
                     review_number INTEGER,
                     is_final_review INTEGER NOT NULL DEFAULT 0,
                     map_snapshot_json TEXT,
+                    findings_json TEXT NOT NULL DEFAULT '[]',
                     event_seq INTEGER NOT NULL DEFAULT 0,
                     create_request_id TEXT,
                     create_payload_hash TEXT,
@@ -948,6 +1517,10 @@ class ReviewStore:
                     summary_primary TEXT NOT NULL,
                     summary_next TEXT NOT NULL,
                     details TEXT NOT NULL DEFAULT '',
+                    base_commit TEXT NOT NULL DEFAULT '',
+                    head_commit TEXT NOT NULL DEFAULT '',
+                    reviewed_commit TEXT NOT NULL DEFAULT '',
+                    verification TEXT NOT NULL DEFAULT '',
                     request_id TEXT NOT NULL,
                     payload_hash TEXT NOT NULL,
                     created_at REAL NOT NULL,
@@ -1036,6 +1609,20 @@ class ReviewStore:
                 conn.execute("ALTER TABLE rooms ADD COLUMN is_final_review INTEGER NOT NULL DEFAULT 0")
             if "map_snapshot_json" not in room_cols:
                 conn.execute("ALTER TABLE rooms ADD COLUMN map_snapshot_json TEXT")
+            if "findings_json" not in room_cols:
+                conn.execute("ALTER TABLE rooms ADD COLUMN findings_json TEXT NOT NULL DEFAULT '[]'")
+            turn_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(turns)").fetchall()
+            }
+            if "base_commit" not in turn_cols:
+                conn.execute("ALTER TABLE turns ADD COLUMN base_commit TEXT NOT NULL DEFAULT ''")
+            if "head_commit" not in turn_cols:
+                conn.execute("ALTER TABLE turns ADD COLUMN head_commit TEXT NOT NULL DEFAULT ''")
+            if "reviewed_commit" not in turn_cols:
+                conn.execute("ALTER TABLE turns ADD COLUMN reviewed_commit TEXT NOT NULL DEFAULT ''")
+            if "verification" not in turn_cols:
+                conn.execute("ALTER TABLE turns ADD COLUMN verification TEXT NOT NULL DEFAULT ''")
             conn.execute(
                 """
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_rooms_create_request_id
@@ -1475,6 +2062,7 @@ class ReviewStore:
 
     @staticmethod
     def _turn_row_to_dict(row: sqlite3.Row, include_details: bool = True) -> dict[str, Any]:
+        keys = row.keys()
         item: dict[str, Any] = {
             "seq": int(row["seq"]),
             "actor": row["actor"],
@@ -1483,6 +2071,10 @@ class ReviewStore:
             "ball_after": row["ball_after"],
             "summary_primary": row["summary_primary"],
             "summary_next": row["summary_next"],
+            "base_commit": str(row["base_commit"] or "") if "base_commit" in keys else "",
+            "head_commit": str(row["head_commit"] or "") if "head_commit" in keys else "",
+            "reviewed_commit": str(row["reviewed_commit"] or "") if "reviewed_commit" in keys else "",
+            "verification": str(row["verification"] or "") if "verification" in keys else "",
             "created_at": float(row["created_at"]),
         }
         if include_details:
@@ -1536,10 +2128,38 @@ class ReviewStore:
                 map_snapshot = None
 
         bound_turn_count = int(room_row["turn_count"])
-        latest_row = conn.execute(
-            "SELECT * FROM turns WHERE room_id = ? AND seq <= ? ORDER BY seq DESC LIMIT 1",
-            (room_id, bound_turn_count),
-        ).fetchone()
+        stored_findings = (
+            _load_stored_findings(room_row["findings_json"])
+            if "findings_json" in room_keys
+            else []
+        )
+        findings_summary = _build_findings_summary(stored_findings)
+        full_turn_rows: list[sqlite3.Row] = []
+        if include_turns:
+            full_turn_rows = conn.execute(
+                "SELECT * FROM turns WHERE room_id = ? AND seq <= ? ORDER BY seq ASC",
+                (room_id, bound_turn_count),
+            ).fetchall()
+            latest_row = full_turn_rows[-1] if full_turn_rows else None
+            version_binding = _compute_version_binding_from_turns(full_turn_rows)
+        elif bound_turn_count > 0:
+            ver_rows = conn.execute(
+                """
+                SELECT seq, actor, base_commit, head_commit, reviewed_commit, verification
+                FROM turns
+                WHERE room_id = ? AND seq <= ?
+                ORDER BY seq ASC
+                """,
+                (room_id, bound_turn_count),
+            ).fetchall()
+            version_binding = _compute_version_binding_from_turns(ver_rows)
+            latest_row = conn.execute(
+                "SELECT * FROM turns WHERE room_id = ? AND seq <= ? ORDER BY seq DESC LIMIT 1",
+                (room_id, bound_turn_count),
+            ).fetchone()
+        else:
+            latest_row = None
+            version_binding = _empty_version_binding()
         latest_turn = (
             self._turn_row_to_dict(latest_row, include_details=include_turns)
             if latest_row is not None
@@ -1743,15 +2363,14 @@ class ReviewStore:
             "timeout_waiting_role": timeout_waiting_role,
             "timeout_message_id": timeout_msg_id,
             "timeout_message": timeout_msg_text,
+            "findings": stored_findings,
+            "findings_summary": findings_summary,
+            "version_binding": version_binding,
             "latest_turn": latest_turn,
         }
         if include_turns:
-            turn_rows = conn.execute(
-                "SELECT * FROM turns WHERE room_id = ? AND seq <= ? ORDER BY seq ASC",
-                (room_id, bound_turn_count),
-            ).fetchall()
             view["turns"] = [
-                self._turn_row_to_dict(r, include_details=True) for r in turn_rows
+                self._turn_row_to_dict(r, include_details=True) for r in full_turn_rows
             ]
             if proj_id is not None and prev_rev_num >= 0:
                 op_rows = conn.execute(
@@ -1970,6 +2589,9 @@ class ReviewStore:
             or "opponent_timed_out" not in snapshot
             or "timeout_waiting_role" not in snapshot
             or "timeout_message_id" not in snapshot
+            or "findings" not in snapshot
+            or "findings_summary" not in snapshot
+            or "version_binding" not in snapshot
         )
         if not include_turns:
             if need_defaults:
@@ -1993,6 +2615,11 @@ class ReviewStore:
                 patched.setdefault("opponent_timed_out", False)
                 patched.setdefault("timeout_waiting_role", None)
                 patched.setdefault("timeout_message_id", None)
+                raw_hist_findings = patched.get("findings")
+                hist_findings = raw_hist_findings if isinstance(raw_hist_findings, list) else []
+                patched.setdefault("findings", hist_findings)
+                patched.setdefault("findings_summary", _build_findings_summary(hist_findings))
+                patched.setdefault("version_binding", _empty_version_binding())
                 return patched
             return snapshot
         room_id = snapshot["room_id"]
@@ -2046,6 +2673,12 @@ class ReviewStore:
         hydrated.setdefault("timeout_waiting_role", None)
         hydrated.setdefault("timeout_message_id", None)
         hydrated.setdefault("timeout_message", None)
+        raw_h_findings = hydrated.get("findings")
+        eff_h_findings = raw_h_findings if isinstance(raw_h_findings, list) else []
+        hydrated["findings"] = eff_h_findings
+        hydrated.setdefault("findings_summary", _build_findings_summary(eff_h_findings))
+        if not isinstance(hydrated.get("version_binding"), dict):
+            hydrated["version_binding"] = _compute_version_binding_from_turns(turn_rows)
         hydrated["turns"] = turns_full
         hydrated["latest_turn"] = turns_full[-1] if turns_full else None
         hydrated["operator_messages"] = ops_full
@@ -2252,7 +2885,12 @@ class ReviewStore:
         initial_turn = payload.get("initial_turn")
         if is_operator_created and initial_turn is not None:
             raise ValidationError("operator-created room cannot include initial_turn")
-        parsed_initial: tuple[str, str, str, str, str] | None = None
+        if initial_turn is None:
+            _reject_version_or_findings_without_turn(
+                payload, context="create_room without initial_turn"
+            )
+        parsed_initial: tuple[str, str, str, str, str, str, str, str] | None = None
+        parsed_init_findings: list[dict[str, Any]] | None = None
         if initial_turn is not None:
             if not isinstance(initial_turn, dict):
                 raise ValidationError("initial_turn must be an object")
@@ -2276,6 +2914,12 @@ class ReviewStore:
                 "details",
                 MAX_DETAILS_CHARS,
             )
+            init_base_c, init_head_c, _, init_verif = _parse_turn_version_fields(
+                initial_turn,
+                actor="developer",
+                fallback_obj=payload,
+            )
+            parsed_init_findings = _extract_initial_findings_patch(payload, initial_turn)
             init_req_id = _clean_optional_request_id(initial_turn.get("request_id"))
             if create_req_id is None and init_req_id is not None:
                 create_req_id = init_req_id
@@ -2285,27 +2929,38 @@ class ReviewStore:
                 s_next,
                 details,
                 init_req_id or create_req_id or f"init-{uuid.uuid4().hex}",
+                init_base_c,
+                init_head_c,
+                init_verif,
             )
             if action == "done" and initial_message:
                 raise ValidationError(
                     "cannot create an already-closed room (action='done') with an unread initial_message"
                 )
 
+        init_turn_hash_obj: dict[str, Any] | None = None
+        if parsed_initial is not None:
+            init_turn_hash_obj = {
+                "action": parsed_initial[0],
+                "summary_primary": parsed_initial[1],
+                "summary_next": parsed_initial[2],
+                "details": parsed_initial[3],
+            }
+            if parsed_initial[5]:
+                init_turn_hash_obj["base_commit"] = parsed_initial[5]
+            if parsed_initial[6]:
+                init_turn_hash_obj["head_commit"] = parsed_initial[6]
+            if parsed_initial[7]:
+                init_turn_hash_obj["verification"] = parsed_initial[7]
+            if parsed_init_findings is not None:
+                init_turn_hash_obj["findings"] = parsed_init_findings
+
         base_create_fields: dict[str, Any] = {
             "room_id": explicit_id,
             "title": title,
             "developer_client": developer_client,
             "reviewer_client": reviewer_client,
-            "initial_turn": (
-                {
-                    "action": parsed_initial[0],
-                    "summary_primary": parsed_initial[1],
-                    "summary_next": parsed_initial[2],
-                    "details": parsed_initial[3],
-                }
-                if parsed_initial is not None
-                else None
-            ),
+            "initial_turn": init_turn_hash_obj,
         }
         if is_operator_created:
             base_create_fields["created_by"] = "operator"
@@ -2328,6 +2983,23 @@ class ReviewStore:
             accepted_create_hashes = {legacy_create_hash, _payload_digest(with_empty_subtask)}
 
         now = self._clock()
+        init_findings: list[dict[str, Any]] = []
+        if parsed_initial is not None and parsed_init_findings is not None:
+            init_findings, _ = _apply_findings_patch(
+                [],
+                parsed_init_findings,
+                actor="developer",
+                turn_seq=1,
+                eff_head_commit=parsed_initial[6],
+                now=now,
+            )
+        if parsed_initial is not None and parsed_initial[0] == "done":
+            _ensure_no_unresolved_blocking_findings(
+                init_findings,
+                actor="developer",
+                room_id=explicit_id or "<new>",
+            )
+        init_findings_json = json.dumps(init_findings, ensure_ascii=False, separators=(",", ":"))
         replayed = False
         with self._cond:
             conn = self._connect()
@@ -2384,9 +3056,9 @@ class ReviewStore:
                         room_id, title, subtask, developer_client, reviewer_client,
                         ball, turn_count, ball_claimed_turn_seq, ball_claimed_at,
                         ball_activity_at, timeout_notified_activity_at, timeout_message_id,
-                        event_seq, create_request_id, create_payload_hash,
+                        findings_json, event_seq, create_request_id, create_payload_hash,
                         created_at, updated_at, ball_updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, 0, ?, ?, ?, ?, ?)
                     """,
                     (
                         room_id,
@@ -2399,6 +3071,7 @@ class ReviewStore:
                         claimed_seq,
                         claimed_at,
                         now,
+                        init_findings_json,
                         create_req_id,
                         create_hash if create_req_id is not None else None,
                         now,
@@ -2408,22 +3081,31 @@ class ReviewStore:
                 )
 
                 if parsed_initial is not None:
-                    act, s_primary, s_next, details, turn_req_id = parsed_initial
-                    p_hash = _payload_digest(
-                        {
-                            "actor": "developer",
-                            "action": act,
-                            "summary_primary": s_primary,
-                            "summary_next": s_next,
-                            "details": details,
-                        }
-                    )
+                    act, s_primary, s_next, details, turn_req_id, init_base_c, init_head_c, init_verif = parsed_initial
+                    t_hash_dict: dict[str, Any] = {
+                        "actor": "developer",
+                        "action": act,
+                        "summary_primary": s_primary,
+                        "summary_next": s_next,
+                        "details": details,
+                    }
+                    if init_base_c:
+                        t_hash_dict["base_commit"] = init_base_c
+                    if init_head_c:
+                        t_hash_dict["head_commit"] = init_head_c
+                    if init_verif:
+                        t_hash_dict["verification"] = init_verif
+                    if parsed_init_findings is not None:
+                        t_hash_dict["findings"] = parsed_init_findings
+                    p_hash = _payload_digest(t_hash_dict)
                     conn.execute(
                         """
                         INSERT INTO turns (
                             room_id, seq, actor, client_name, action, ball_after,
-                            summary_primary, summary_next, details, request_id, payload_hash, created_at
-                        ) VALUES (?, 1, 'developer', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            summary_primary, summary_next, details,
+                            base_commit, head_commit, reviewed_commit, verification,
+                            request_id, payload_hash, created_at
+                        ) VALUES (?, 1, 'developer', ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?)
                         """,
                         (
                             room_id,
@@ -2433,6 +3115,9 @@ class ReviewStore:
                             s_primary,
                             s_next,
                             details,
+                            init_base_c,
+                            init_head_c,
+                            init_verif,
                             turn_req_id,
                             p_hash,
                             now,
@@ -2838,6 +3523,16 @@ class ReviewStore:
                 raise ValidationError("final_review must be a boolean")
             final_rev_edit = payload["final_review"]
 
+        base_commit, head_commit, reviewed_commit, verification = _parse_turn_version_fields(
+            payload,
+            actor=actor,
+        )
+        parsed_findings_edit: list[dict[str, Any]] | None = (
+            _parse_findings_patch(payload["findings"])
+            if "findings" in payload and payload.get("findings") is not None
+            else None
+        )
+
         hash_input: dict[str, Any] = {
             "actor": actor,
             "action": action,
@@ -2845,6 +3540,16 @@ class ReviewStore:
             "summary_next": summary_next,
             "details": details,
         }
+        if base_commit:
+            hash_input["base_commit"] = base_commit
+        if head_commit:
+            hash_input["head_commit"] = head_commit
+        if reviewed_commit:
+            hash_input["reviewed_commit"] = reviewed_commit
+        if verification:
+            hash_input["verification"] = verification
+        if parsed_findings_edit is not None:
+            hash_input["findings"] = parsed_findings_edit
         if has_subtask:
             hash_input["subtask"] = cleaned_subtask
         if has_map_edit:
@@ -3033,6 +3738,27 @@ class ReviewStore:
                     else []
                 )
                 reviewer_ver_changed = False
+                next_seq = current_turn_count + 1
+                cur_findings = _load_stored_findings(room_row["findings_json"])
+                next_findings, _ = _apply_findings_patch(
+                    cur_findings,
+                    parsed_findings_edit,
+                    actor=actor,
+                    turn_seq=next_seq,
+                    pending_progress_seq=current_turn_count,
+                    eff_head_commit=head_commit,
+                    eff_reviewed_commit=reviewed_commit,
+                    now=now,
+                )
+                if action == "done":
+                    _ensure_no_unresolved_blocking_findings(
+                        next_findings,
+                        actor=actor,
+                        room_id=room_id,
+                    )
+                next_findings_json = json.dumps(
+                    next_findings, ensure_ascii=False, separators=(",", ":")
+                )
 
                 if proj_row is not None and has_map_edit:
                     cur_done = [str(x) for x in _safe_json_list(proj_row["done_items_json"])]
@@ -3149,13 +3875,14 @@ class ReviewStore:
                                 separators=(",", ":"),
                             )
 
-                next_seq = current_turn_count + 1
                 conn.execute(
                     """
                     INSERT INTO turns (
                         room_id, seq, actor, client_name, action, ball_after,
-                        summary_primary, summary_next, details, request_id, payload_hash, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        summary_primary, summary_next, details,
+                        base_commit, head_commit, reviewed_commit, verification,
+                        request_id, payload_hash, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         room_id,
@@ -3167,6 +3894,10 @@ class ReviewStore:
                         summary_primary,
                         summary_next,
                         details,
+                        base_commit,
+                        head_commit,
+                        reviewed_commit,
+                        verification,
                         request_id,
                         p_hash,
                         now,
@@ -3179,7 +3910,7 @@ class ReviewStore:
                         f"""
                         UPDATE rooms
                         SET {role_col} = ?, subtask = ?, ball = ?, turn_count = ?,
-                            is_final_review = ?, map_snapshot_json = ?,
+                            is_final_review = ?, map_snapshot_json = ?, findings_json = ?,
                             ball_claimed_turn_seq = NULL, ball_claimed_at = NULL,
                             ball_activity_at = ?, timeout_notified_activity_at = NULL,
                             pickup_notified_activity_at = NULL, pickup_timeout_message_id = NULL,
@@ -3194,6 +3925,7 @@ class ReviewStore:
                             next_seq,
                             1 if next_is_final else 0,
                             next_map_snap_json,
+                            next_findings_json,
                             now,
                             now,
                             now,
@@ -3205,7 +3937,7 @@ class ReviewStore:
                         """
                         UPDATE rooms
                         SET subtask = ?, ball = ?, turn_count = ?,
-                            is_final_review = ?, map_snapshot_json = ?,
+                            is_final_review = ?, map_snapshot_json = ?, findings_json = ?,
                             ball_claimed_turn_seq = NULL, ball_claimed_at = NULL,
                             ball_activity_at = ?, timeout_notified_activity_at = NULL,
                             pickup_notified_activity_at = NULL, pickup_timeout_message_id = NULL,
@@ -3219,6 +3951,7 @@ class ReviewStore:
                             next_seq,
                             1 if next_is_final else 0,
                             next_map_snap_json,
+                            next_findings_json,
                             now,
                             now,
                             now,
@@ -3443,6 +4176,21 @@ class ReviewStore:
                 raise ValidationError("final_review must be a boolean")
             final_rev_edit = payload["final_review"]
 
+        disallowed_prog_ver = [
+            k
+            for k in ("base_commit", "head_commit", "reviewed_commit", "verification")
+            if k in payload and payload.get(k) is not None
+        ]
+        if disallowed_prog_ver:
+            raise ValidationError(
+                f"{', '.join(disallowed_prog_ver)} belong on review turns ('send' or 'start'), not 'progress'"
+            )
+        parsed_findings_edit: list[dict[str, Any]] | None = (
+            _parse_findings_patch(payload["findings"])
+            if "findings" in payload and payload.get("findings") is not None
+            else None
+        )
+
         now = self._clock()
         role_flag = "author" if actor == "developer" else "reviewer"
         with self._cond:
@@ -3605,14 +4353,43 @@ class ReviewStore:
                     )
                     map_changed = True
 
+                cur_findings = _load_stored_findings(room_row["findings_json"])
+                next_findings = cur_findings
+                findings_changed = False
+                if parsed_findings_edit is not None:
+                    next_findings, findings_changed = _apply_findings_patch(
+                        cur_findings,
+                        parsed_findings_edit,
+                        actor=actor,
+                        turn_seq=current_turn_count,
+                        now=now,
+                    )
+                next_findings_json = json.dumps(
+                    next_findings, ensure_ascii=False, separators=(",", ":")
+                )
+
                 name_changed = bool(explicit_client and next_client != stored_client)
                 subtask_changed = bool(has_subtask and next_subtask != (room_row["subtask"] or ""))
                 is_now_claimed = next_claimed_seq is not None and int(next_claimed_seq) == current_turn_count
-                did_real_work = should_claim or subtask_changed or map_changed or is_now_claimed or current_turn_count == 0
+                did_real_work = (
+                    should_claim
+                    or subtask_changed
+                    or map_changed
+                    or findings_changed
+                    or is_now_claimed
+                    or current_turn_count == 0
+                )
                 had_opp_timeout = bool(did_real_work and room_row["timeout_notified_activity_at"] is not None)
                 had_pickup_timeout = bool(is_now_claimed and room_row["pickup_notified_activity_at"] is not None)
                 was_timed_out = had_opp_timeout or had_pickup_timeout
-                changed = should_claim or name_changed or subtask_changed or was_timed_out or map_changed
+                changed = (
+                    should_claim
+                    or name_changed
+                    or subtask_changed
+                    or was_timed_out
+                    or map_changed
+                    or findings_changed
+                )
 
                 if changed:
                     next_act_at = now if did_real_work else room_row["ball_activity_at"]
@@ -3629,6 +4406,7 @@ class ReviewStore:
                         f"""
                         UPDATE rooms
                         SET {role_col} = ?, subtask = ?, is_final_review = ?, map_snapshot_json = ?,
+                            findings_json = ?,
                             ball_claimed_turn_seq = ?, ball_claimed_at = ?,
                             ball_activity_at = ?, timeout_notified_activity_at = ?,
                             pickup_notified_activity_at = ?, pickup_timeout_message_id = ?,
@@ -3641,6 +4419,7 @@ class ReviewStore:
                             next_subtask,
                             1 if next_is_final else 0,
                             next_map_snap_json,
+                            next_findings_json,
                             next_claimed_seq,
                             next_claimed_at,
                             next_act_at,
@@ -3660,7 +4439,13 @@ class ReviewStore:
                         )
                     ev_type = (
                         "ball_claimed"
-                        if (should_claim and not subtask_changed and not was_timed_out and not map_changed)
+                        if (
+                            should_claim
+                            and not subtask_changed
+                            and not was_timed_out
+                            and not map_changed
+                            and not findings_changed
+                        )
                         else "progress_updated"
                     )
                     self._record_event(
@@ -4035,7 +4820,12 @@ class ReviewStore:
             explicit_rid = explicit_rid.strip()
 
         create_req_id = _clean_optional_request_id(payload.get("request_id"))
-        parsed_initial: tuple[str, str, str, str, str] | None = None
+        if initial_turn is None:
+            _reject_version_or_findings_without_turn(
+                payload, context="create_project without initial_turn"
+            )
+        parsed_initial: tuple[str, str, str, str, str, str, str, str] | None = None
+        parsed_init_findings: list[dict[str, Any]] | None = None
         if initial_turn is not None:
             if not isinstance(initial_turn, dict):
                 raise ValidationError("initial_turn must be an object")
@@ -4057,6 +4847,12 @@ class ReviewStore:
                 "details",
                 MAX_DETAILS_CHARS,
             )
+            init_base_c, init_head_c, _, init_verif = _parse_turn_version_fields(
+                initial_turn,
+                actor="developer",
+                fallback_obj=payload,
+            )
+            parsed_init_findings = _extract_initial_findings_patch(payload, initial_turn)
             init_req_id = _clean_optional_request_id(initial_turn.get("request_id"))
             if create_req_id is None and init_req_id is not None:
                 create_req_id = init_req_id
@@ -4066,7 +4862,27 @@ class ReviewStore:
                 s_next,
                 details,
                 init_req_id or create_req_id or f"init-{uuid.uuid4().hex}",
+                init_base_c,
+                init_head_c,
+                init_verif,
             )
+
+        init_proj_turn_hash_obj: dict[str, Any] | None = None
+        if parsed_initial is not None:
+            init_proj_turn_hash_obj = {
+                "action": parsed_initial[0],
+                "summary_primary": parsed_initial[1],
+                "summary_next": parsed_initial[2],
+                "details": parsed_initial[3],
+            }
+            if parsed_initial[5]:
+                init_proj_turn_hash_obj["base_commit"] = parsed_initial[5]
+            if parsed_initial[6]:
+                init_proj_turn_hash_obj["head_commit"] = parsed_initial[6]
+            if parsed_initial[7]:
+                init_proj_turn_hash_obj["verification"] = parsed_initial[7]
+            if parsed_init_findings is not None:
+                init_proj_turn_hash_obj["findings"] = parsed_init_findings
 
         create_hash_fields: dict[str, Any] = {
             "op": "create_project",
@@ -4083,16 +4899,7 @@ class ReviewStore:
             "remaining_items": remaining_items,
             "deferred_items": deferred_items,
             "final_review": raw_final_rev,
-            "initial_turn": (
-                {
-                    "action": parsed_initial[0],
-                    "summary_primary": parsed_initial[1],
-                    "summary_next": parsed_initial[2],
-                    "details": parsed_initial[3],
-                }
-                if parsed_initial is not None
-                else None
-            ),
+            "initial_turn": init_proj_turn_hash_obj,
         }
         if is_operator_created:
             create_hash_fields["created_by"] = "operator"
@@ -4111,6 +4918,19 @@ class ReviewStore:
         init_artifacts, _ = _apply_author_artifacts_update([], parsed_init_artifacts, now)
         if raw_final_rev:
             _ensure_no_unfinished_artifacts(init_artifacts, context="open final_review")
+        init_proj_findings: list[dict[str, Any]] = []
+        if parsed_initial is not None and parsed_init_findings is not None:
+            init_proj_findings, _ = _apply_findings_patch(
+                [],
+                parsed_init_findings,
+                actor="developer",
+                turn_seq=1,
+                eff_head_commit=parsed_initial[6],
+                now=now,
+            )
+        init_proj_findings_json = json.dumps(
+            init_proj_findings, ensure_ascii=False, separators=(",", ":")
+        )
         replayed = False
         with self._cond:
             conn = self._connect()
@@ -4193,7 +5013,7 @@ class ReviewStore:
                 )
 
                 if parsed_initial is not None and room_id is not None:
-                    act, s_primary, s_next, details, turn_req_id = parsed_initial
+                    act, s_primary, s_next, details, turn_req_id, init_base_c, init_head_c, init_verif = parsed_initial
                     initial_ball = "reviewer" if act == "review" else "operator_dev"
                     map_snap_str = json.dumps(
                         _build_map_snapshot_dict(
@@ -4217,10 +5037,10 @@ class ReviewStore:
                             ball, turn_count, ball_claimed_turn_seq, ball_claimed_at,
                             ball_activity_at, timeout_notified_activity_at, pickup_notified_activity_at,
                             timeout_message_id, timeout_kind,
-                            project_id, review_number, is_final_review, map_snapshot_json,
+                            project_id, review_number, is_final_review, map_snapshot_json, findings_json,
                             event_seq, create_request_id, create_payload_hash,
                             created_at, updated_at, ball_updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, 1, NULL, NULL, ?, NULL, NULL, NULL, NULL, ?, 1, ?, ?, 0, NULL, NULL, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, 1, NULL, NULL, ?, NULL, NULL, NULL, NULL, ?, 1, ?, ?, ?, 0, NULL, NULL, ?, ?, ?)
                         """,
                         (
                             room_id,
@@ -4233,26 +5053,36 @@ class ReviewStore:
                             project_id,
                             1 if raw_final_rev else 0,
                             map_snap_str,
+                            init_proj_findings_json,
                             now,
                             now,
                             now,
                         ),
                     )
-                    t_hash = _payload_digest(
-                        {
-                            "actor": "developer",
-                            "action": act,
-                            "summary_primary": s_primary,
-                            "summary_next": s_next,
-                            "details": details,
-                        }
-                    )
+                    t_hash_obj: dict[str, Any] = {
+                        "actor": "developer",
+                        "action": act,
+                        "summary_primary": s_primary,
+                        "summary_next": s_next,
+                        "details": details,
+                    }
+                    if init_base_c:
+                        t_hash_obj["base_commit"] = init_base_c
+                    if init_head_c:
+                        t_hash_obj["head_commit"] = init_head_c
+                    if init_verif:
+                        t_hash_obj["verification"] = init_verif
+                    if parsed_init_findings is not None:
+                        t_hash_obj["findings"] = parsed_init_findings
+                    t_hash = _payload_digest(t_hash_obj)
                     conn.execute(
                         """
                         INSERT INTO turns (
                             room_id, seq, actor, client_name, action, ball_after,
-                            summary_primary, summary_next, details, request_id, payload_hash, created_at
-                        ) VALUES (?, 1, 'developer', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            summary_primary, summary_next, details,
+                            base_commit, head_commit, reviewed_commit, verification,
+                            request_id, payload_hash, created_at
+                        ) VALUES (?, 1, 'developer', ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?)
                         """,
                         (
                             room_id,
@@ -4262,6 +5092,9 @@ class ReviewStore:
                             s_primary,
                             s_next,
                             details,
+                            init_base_c,
+                            init_head_c,
+                            init_verif,
                             turn_req_id,
                             t_hash,
                             now,
@@ -4639,6 +5472,12 @@ class ReviewStore:
             "details",
             MAX_DETAILS_CHARS,
         )
+        rev_base_c, rev_head_c, _, rev_verif = _parse_turn_version_fields(
+            initial_turn,
+            actor="developer",
+            fallback_obj=payload,
+        )
+        parsed_rev_findings = _extract_initial_findings_patch(payload, initial_turn)
 
         explicit_title = _clean_optional_text(payload.get("title"), "title", MAX_TITLE_CHARS)
         raw_subtask = _clean_optional_text(payload.get("subtask"), "subtask", MAX_SUBTASK_CHARS)
@@ -4660,6 +5499,20 @@ class ReviewStore:
             explicit_rid = explicit_rid.strip()
 
         req_id = _clean_request_id(payload.get("request_id") or initial_turn.get("request_id"))
+        rev_init_turn_hash: dict[str, Any] = {
+            "action": act,
+            "summary_primary": s_primary,
+            "summary_next": s_next,
+            "details": details,
+        }
+        if rev_base_c:
+            rev_init_turn_hash["base_commit"] = rev_base_c
+        if rev_head_c:
+            rev_init_turn_hash["head_commit"] = rev_head_c
+        if rev_verif:
+            rev_init_turn_hash["verification"] = rev_verif
+        if parsed_rev_findings is not None:
+            rev_init_turn_hash["findings"] = parsed_rev_findings
         req_hash_fields: dict[str, Any] = {
             "op": "start_project_review",
             "project_id": project_id,
@@ -4672,12 +5525,7 @@ class ReviewStore:
             "remaining_items": remaining_items,
             "deferred_items": deferred_items_in,
             "final_review": raw_final_rev,
-            "initial_turn": {
-                "action": act,
-                "summary_primary": s_primary,
-                "summary_next": s_next,
-                "details": details,
-            },
+            "initial_turn": rev_init_turn_hash,
         }
         if goal_in is not None:
             req_hash_fields["goal"] = goal_in
@@ -4688,6 +5536,19 @@ class ReviewStore:
         req_hash = _payload_digest(req_hash_fields)
 
         now = self._clock()
+        init_rev_findings: list[dict[str, Any]] = []
+        if parsed_rev_findings is not None:
+            init_rev_findings, _ = _apply_findings_patch(
+                [],
+                parsed_rev_findings,
+                actor="developer",
+                turn_seq=1,
+                eff_head_commit=rev_head_c,
+                now=now,
+            )
+        init_rev_findings_json = json.dumps(
+            init_rev_findings, ensure_ascii=False, separators=(",", ":")
+        )
         replayed = False
         with self._cond:
             conn = self._connect()
@@ -4829,10 +5690,10 @@ class ReviewStore:
                         ball, turn_count, ball_claimed_turn_seq, ball_claimed_at,
                         ball_activity_at, timeout_notified_activity_at, pickup_notified_activity_at,
                         timeout_message_id, timeout_kind,
-                        project_id, review_number, is_final_review, map_snapshot_json,
+                        project_id, review_number, is_final_review, map_snapshot_json, findings_json,
                         event_seq, create_request_id, create_payload_hash,
                         created_at, updated_at, ball_updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, 1, NULL, NULL, ?, NULL, NULL, NULL, NULL, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, 1, NULL, NULL, ?, NULL, NULL, NULL, NULL, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
                     """,
                     (
                         room_id,
@@ -4846,6 +5707,7 @@ class ReviewStore:
                         next_rev_num,
                         1 if raw_final_rev else 0,
                         map_snap_str,
+                        init_rev_findings_json,
                         req_id,
                         req_hash,
                         now,
@@ -4854,21 +5716,30 @@ class ReviewStore:
                     ),
                 )
 
-                t_hash = _payload_digest(
-                    {
-                        "actor": "developer",
-                        "action": act,
-                        "summary_primary": s_primary,
-                        "summary_next": s_next,
-                        "details": details,
-                    }
-                )
+                t_hash_obj_rev: dict[str, Any] = {
+                    "actor": "developer",
+                    "action": act,
+                    "summary_primary": s_primary,
+                    "summary_next": s_next,
+                    "details": details,
+                }
+                if rev_base_c:
+                    t_hash_obj_rev["base_commit"] = rev_base_c
+                if rev_head_c:
+                    t_hash_obj_rev["head_commit"] = rev_head_c
+                if rev_verif:
+                    t_hash_obj_rev["verification"] = rev_verif
+                if parsed_rev_findings is not None:
+                    t_hash_obj_rev["findings"] = parsed_rev_findings
+                t_hash = _payload_digest(t_hash_obj_rev)
                 conn.execute(
                     """
                     INSERT INTO turns (
                         room_id, seq, actor, client_name, action, ball_after,
-                        summary_primary, summary_next, details, request_id, payload_hash, created_at
-                    ) VALUES (?, 1, 'developer', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        summary_primary, summary_next, details,
+                        base_commit, head_commit, reviewed_commit, verification,
+                        request_id, payload_hash, created_at
+                    ) VALUES (?, 1, 'developer', ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?)
                     """,
                     (
                         room_id,
@@ -4878,6 +5749,9 @@ class ReviewStore:
                         s_primary,
                         s_next,
                         details,
+                        rev_base_c,
+                        rev_head_c,
+                        rev_verif,
                         req_id,
                         t_hash,
                         now,
@@ -4973,6 +5847,10 @@ class ReviewStore:
 
         if payload.get("expected_turn_seq") is not None:
             raise ValidationError("room_id is required when expected_turn_seq is provided on a project")
+        _reject_version_or_findings_without_turn(
+            payload,
+            context="project progress between reviews (pass room_id and expected_turn_seq for room findings, or use 'send' for commits)",
+        )
         actor = normalize_role(payload.get("actor") or "author", "actor")
         if actor != "developer":
             raise ValidationError("reviewer progress requires room_id and expected_turn_seq")
@@ -5208,6 +6086,11 @@ class ReviewStore:
                 "goal_spec",
                 "artifacts",
                 "verified_artifact_keys",
+                "findings",
+                "base_commit",
+                "head_commit",
+                "reviewed_commit",
+                "verification",
                 "current_stage",
                 "subtask",
                 "final_review",

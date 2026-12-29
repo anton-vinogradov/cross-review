@@ -282,6 +282,11 @@ START_PAYLOAD_KEYS = frozenset(
         "artifacts",
         "artifacts_file",
         "empty_artifacts",
+        "findings",
+        "findings_file",
+        "base_commit",
+        "head_commit",
+        "verification",
         "current_stage",
         "subtask",
         "done_items",
@@ -339,6 +344,8 @@ PROGRESS_PAYLOAD_KEYS = frozenset(
         "artifacts",
         "artifacts_file",
         "empty_artifacts",
+        "findings",
+        "findings_file",
         "subtask",
         "current_stage",
         "done_items",
@@ -370,6 +377,12 @@ SEND_PAYLOAD_KEYS = frozenset(
         "artifacts_file",
         "empty_artifacts",
         "verified_artifact_keys",
+        "findings",
+        "findings_file",
+        "base_commit",
+        "head_commit",
+        "reviewed_commit",
+        "verification",
         "subtask",
         "current_stage",
         "done_items",
@@ -1110,6 +1123,121 @@ def _pick_opt_artifacts_list(
     return [dict(item) for item in raw_val]
 
 
+def _parse_open_finding_flag(raw: str) -> dict[str, Any]:
+    if "::" not in raw:
+        raise ValueError(
+            f"--finding must have format 'key::title' or 'key::(blocking|non_blocking)::title', got {raw!r}"
+        )
+    key_part, rest = raw.split("::", 1)
+    key = key_part.strip()
+    severity = "blocking"
+    title = rest.strip()
+    if "::" in rest:
+        maybe_sev, after_sev = rest.split("::", 1)
+        if maybe_sev.strip() in ("blocking", "non_blocking"):
+            severity = maybe_sev.strip()
+            title = after_sev.strip()
+    if not key or not title:
+        raise ValueError(
+            f"--finding requires non-empty key and title, got {raw!r}"
+        )
+    return {"key": key, "severity": severity, "title": title, "status": "open"}
+
+
+def _parse_key_and_required_note_flag(raw: str, flag_name: str, status: str) -> dict[str, Any]:
+    if "::" not in raw:
+        raise ValueError(f"{flag_name} must have format 'key::resolution', got {raw!r}")
+    key_part, note_part = raw.split("::", 1)
+    key = key_part.strip()
+    note = note_part.strip()
+    if not key or not note:
+        raise ValueError(f"{flag_name} requires non-empty key and resolution, got {raw!r}")
+    return {"key": key, "status": status, "resolution": note}
+
+
+def _parse_key_and_optional_note_flag(raw: str, flag_name: str, status: str) -> dict[str, Any]:
+    if "::" in raw:
+        key_part, note_part = raw.split("::", 1)
+        key = key_part.strip()
+        note = note_part.strip()
+        if not key:
+            raise ValueError(f"{flag_name} requires a non-empty key, got {raw!r}")
+        item: dict[str, Any] = {"key": key, "status": status}
+        if note:
+            item["resolution"] = note
+        return item
+    key = raw.strip()
+    if not key:
+        raise ValueError(f"{flag_name} requires a non-empty key, got {raw!r}")
+    return {"key": key, "status": status}
+
+
+def _pick_opt_findings_patch(
+    args: argparse.Namespace,
+    payload: dict[str, Any],
+) -> list[dict[str, Any]] | None:
+    items: list[dict[str, Any]] = []
+    has_any = False
+
+    cli_file = getattr(args, "findings_file", None)
+    if cli_file:
+        has_any = True
+        source_label = f"--findings-file {cli_file!r}"
+        try:
+            parsed = json.loads(Path(cli_file).expanduser().read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"invalid JSON in {source_label}: {exc}") from exc
+        if not isinstance(parsed, list) or any(not isinstance(x, dict) for x in parsed):
+            raise ValueError(f"{source_label} must be a JSON array of finding objects")
+        items.extend(dict(x) for x in parsed)
+    elif "findings" in payload and payload["findings"] is not None:
+        has_any = True
+        raw_val = payload["findings"]
+        if not isinstance(raw_val, list) or any(not isinstance(x, dict) for x in raw_val):
+            raise ValueError("findings must be a JSON array of finding objects")
+        items.extend(dict(x) for x in raw_val)
+    elif "findings_file" in payload and payload["findings_file"] is not None:
+        has_any = True
+        fval = payload["findings_file"]
+        if not isinstance(fval, str) or not fval.strip():
+            raise ValueError("payload field 'findings_file' must be a file path string")
+        source_label = f"findings_file {fval!r}"
+        try:
+            parsed = json.loads(Path(fval).expanduser().read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"invalid JSON in {source_label}: {exc}") from exc
+        if not isinstance(parsed, list) or any(not isinstance(x, dict) for x in parsed):
+            raise ValueError(f"{source_label} must be a JSON array of finding objects")
+        items.extend(dict(x) for x in parsed)
+
+    for raw_open in getattr(args, "open_findings", None) or []:
+        has_any = True
+        items.append(_parse_open_finding_flag(raw_open))
+    for raw_addr in getattr(args, "addressed_findings", None) or []:
+        has_any = True
+        items.append(_parse_key_and_required_note_flag(raw_addr, "--address-finding", "addressed"))
+    for raw_ver in getattr(args, "verified_findings", None) or []:
+        has_any = True
+        items.append(_parse_key_and_optional_note_flag(raw_ver, "--verify-finding", "verified"))
+    for raw_reopen in getattr(args, "reopened_findings", None) or []:
+        has_any = True
+        items.append(_parse_key_and_optional_note_flag(raw_reopen, "--reopen-finding", "open"))
+    for raw_dis in getattr(args, "dismissed_findings", None) or []:
+        has_any = True
+        items.append(_parse_key_and_required_note_flag(raw_dis, "--dismiss-finding", "dismissed"))
+
+    if not has_any:
+        return None
+    seen: set[str] = set()
+    for entry in items:
+        k = str(entry.get("key") or "").strip()
+        if k:
+            if k in seen:
+                raise ValueError(f"duplicate finding key in findings patch: {k!r}")
+            seen.add(k)
+    return items
+
+
 def _pick_target_and_default_kind(
     cli_room: str | None,
     cli_project: str | None,
@@ -1135,18 +1263,38 @@ def _pick_target_and_default_kind(
     return None, "room"
 
 
+def _strip_empty_turn_version_fields(turn: dict[str, Any]) -> dict[str, Any]:
+    return {
+        k: v
+        for k, v in turn.items()
+        if not (
+            k in ("base_commit", "head_commit", "reviewed_commit", "verification")
+            and not v
+        )
+    }
+
+
 def _compact_room_summary(room: Any) -> dict[str, Any] | None:
     if not isinstance(room, dict):
         return None
     out = {
         k: v
         for k, v in room.items()
-        if k not in ("turns", "operator_messages", "map_snapshot")
+        if k not in ("turns", "operator_messages", "map_snapshot", "findings")
     }
+    fs = out.get("findings_summary")
+    if isinstance(fs, dict) and not int(fs.get("total") or 0):
+        out.pop("findings_summary", None)
+    vb = out.get("version_binding")
+    if isinstance(vb, dict) and not vb.get("has_version_info"):
+        out.pop("version_binding", None)
     lt = out.get("latest_turn")
-    if isinstance(lt, dict) and "details" in lt:
-        lt_slim = {k: v for k, v in lt.items() if k != "details"}
-        lt_slim["has_details"] = bool(lt.get("details"))
+    if isinstance(lt, dict):
+        lt_slim = _strip_empty_turn_version_fields(
+            {k: v for k, v in lt.items() if k != "details"}
+        )
+        if "details" in lt:
+            lt_slim["has_details"] = bool(lt.get("details"))
         out["latest_turn"] = lt_slim
     return out
 
@@ -1155,14 +1303,24 @@ def _compact_primary_room(room: dict[str, Any]) -> dict[str, Any]:
     if not room.get("project_id"):
         return room
     out = dict(room)
+    fs = out.get("findings_summary")
+    if isinstance(fs, dict) and not int(fs.get("total") or 0):
+        out.pop("findings_summary", None)
+    vb = out.get("version_binding")
+    if isinstance(vb, dict) and not vb.get("has_version_info"):
+        out.pop("version_binding", None)
+    lt = out.get("latest_turn")
+    if isinstance(lt, dict):
+        out["latest_turn"] = _strip_empty_turn_version_fields(lt)
     turns = out.get("turns")
     if isinstance(turns, list):
         slim_turns: list[dict[str, Any]] = []
         for t in turns:
-            if isinstance(t, dict) and "details" in t:
-                t_slim = {k: v for k, v in t.items() if k != "details"}
-                t_slim["has_details"] = bool(t.get("details"))
-                slim_turns.append(t_slim)
+            if isinstance(t, dict):
+                t_base = {k: v for k, v in t.items() if k != "details"}
+                if "details" in t:
+                    t_base["has_details"] = bool(t.get("details"))
+                slim_turns.append(_strip_empty_turn_version_fields(t_base))
             else:
                 slim_turns.append(t)
         out["turns"] = slim_turns
@@ -1443,6 +1601,10 @@ def cmd_start(args: argparse.Namespace) -> int:
         bool(getattr(args, "empty_artifacts", False)),
         payload,
     )
+    findings = _pick_opt_findings_patch(args, payload)
+    base_commit = _pick_opt_str(getattr(args, "base_commit", None), payload, ("base_commit",))
+    head_commit = _pick_opt_str(getattr(args, "head_commit", None), payload, ("head_commit",))
+    verification = _pick_opt_str(getattr(args, "verification", None), payload, ("verification",))
     current_stage = _pick_opt_str(getattr(args, "current_stage", None), payload, ("current_stage",))
     review_title = _pick_opt_str(getattr(args, "review_title", None), payload, ("review_title",))
     done_items = _pick_opt_str_list(
@@ -1547,6 +1709,14 @@ def cmd_start(args: argparse.Namespace) -> int:
             rev_intent["goal_spec"] = goal_spec
         if artifacts is not None:
             rev_intent["artifacts"] = artifacts
+        if findings is not None:
+            rev_intent["findings"] = findings
+        if base_commit is not None:
+            rev_intent["base_commit"] = base_commit
+        if head_commit is not None:
+            rev_intent["head_commit"] = head_commit
+        if verification is not None:
+            rev_intent["verification"] = verification
         req_id, journal_path, reused_rev_j = acquire_durable_request_id(
             intent=rev_intent,
             explicit_request_id=explicit_req_id,
@@ -1572,6 +1742,10 @@ def cmd_start(args: argparse.Namespace) -> int:
                 goal=goal,
                 goal_spec=goal_spec,
                 artifacts=artifacts,
+                findings=findings,
+                base_commit=base_commit,
+                head_commit=head_commit,
+                verification=verification,
                 current_stage=current_stage,
                 subtask=subtask,
                 title=opt_title,
@@ -1672,6 +1846,10 @@ def cmd_start(args: argparse.Namespace) -> int:
                 "summary_next": next_step,
                 "details": details_text,
             }
+        elif any(v is not None for v in (findings, base_commit, head_commit, verification)):
+            raise ValueError(
+                "--summary and --next (an initial review turn) are required when passing findings or commit/verification fields to 'start'"
+            )
 
         proj_intent: dict[str, Any] = {
             "op": "start_project",
@@ -1696,6 +1874,14 @@ def cmd_start(args: argparse.Namespace) -> int:
             proj_intent["goal_spec"] = goal_spec
         if artifacts is not None:
             proj_intent["artifacts"] = artifacts
+        if findings is not None:
+            proj_intent["findings"] = findings
+        if base_commit is not None:
+            proj_intent["base_commit"] = base_commit
+        if head_commit is not None:
+            proj_intent["head_commit"] = head_commit
+        if verification is not None:
+            proj_intent["verification"] = verification
         req_id, journal_path, reused_proj_j = acquire_durable_request_id(
             intent=proj_intent,
             explicit_request_id=explicit_req_id,
@@ -1719,6 +1905,10 @@ def cmd_start(args: argparse.Namespace) -> int:
                 deferred_items=deferred_items,
                 goal_spec=goal_spec,
                 artifacts=artifacts,
+                findings=findings,
+                base_commit=base_commit,
+                head_commit=head_commit,
+                verification=verification,
                 current_stage=current_stage,
                 subtask=subtask,
                 developer_client=eff_client,
@@ -1849,6 +2039,9 @@ def cmd_start(args: argparse.Namespace) -> int:
 
     details_text = _read_details(args, payload, used_pf) if (summary or next_step) else ""
     initial_turn: dict[str, Any] | None = None
+    has_start_turn_ext = any(
+        v is not None for v in (findings, base_commit, head_commit, verification)
+    )
     if summary or next_step:
         if not (summary and next_step):
             raise ValueError("--summary and --next must be provided together for an initial turn")
@@ -1858,6 +2051,10 @@ def cmd_start(args: argparse.Namespace) -> int:
             "summary_next": next_step,
             "details": details_text,
         }
+    elif has_start_turn_ext:
+        raise ValueError(
+            "--summary and --next (an initial turn) are required when passing findings or commit/verification fields to 'start'"
+        )
 
     base_start_intent: dict[str, Any] = {
         "op": "start",
@@ -1871,21 +2068,32 @@ def cmd_start(args: argparse.Namespace) -> int:
     intent = dict(base_start_intent)
     if subtask:
         intent["subtask"] = subtask
+    if findings is not None:
+        intent["findings"] = findings
+    if base_commit is not None:
+        intent["base_commit"] = base_commit
+    if head_commit is not None:
+        intent["head_commit"] = head_commit
+    if verification is not None:
+        intent["verification"] = verification
     intent["session"] = session_id
 
-    legacy_1cf_start = dict(base_start_intent)
-    if subtask:
-        legacy_1cf_start["subtask"] = subtask
-
-    legacy_f83_start = dict(base_start_intent)
-    legacy_f83_start["subtask"] = subtask or ""
-
+    legacy_1cf_start: dict[str, Any] | None = None
+    legacy_f83_start: dict[str, Any] | None = None
     legacy_2f6_start: tuple[str, dict[str, Any]] | None = None
-    if not subtask:
-        legacy_2f6_start = (
-            f"start|{server_url}|{title}|{room_id or ''}",
-            dict(base_start_intent),
-        )
+    if not has_start_turn_ext:
+        legacy_1cf_start = dict(base_start_intent)
+        if subtask:
+            legacy_1cf_start["subtask"] = subtask
+
+        legacy_f83_start = dict(base_start_intent)
+        legacy_f83_start["subtask"] = subtask or ""
+
+        if not subtask:
+            legacy_2f6_start = (
+                f"start|{server_url}|{title}|{room_id or ''}",
+                dict(base_start_intent),
+            )
 
     req_id, journal_path, reused_room_j = acquire_durable_request_id(
         intent=intent,
@@ -1913,6 +2121,10 @@ def cmd_start(args: argparse.Namespace) -> int:
             subtask=subtask,
             initial_turn=initial_turn,
             request_id=req_id,
+            findings=findings,
+            base_commit=base_commit,
+            head_commit=head_commit,
+            verification=verification,
         )
     except RemoteAPIError as exc:
         _handle_journal_on_remote_error(exc, journal_path, reused_room_j, server_url)
@@ -2293,6 +2505,7 @@ def cmd_progress(args: argparse.Namespace) -> int:
         bool(getattr(args, "empty_artifacts", False)),
         payload,
     )
+    findings_prog = _pick_opt_findings_patch(args, payload)
     explicit_room_id = _pick_opt_str(getattr(args, "room_id", None), payload, ("room_id",))
     expected_state_ver = _pick_opt_int(
         getattr(args, "expected_state_version", None),
@@ -2348,6 +2561,10 @@ def cmd_progress(args: argparse.Namespace) -> int:
                 raise ValueError(
                     "--room-id (room_id) is required alongside --expected-seq when updating turn progress on a project"
                 )
+            if findings_prog is not None:
+                raise ValueError(
+                    "--room-id (room_id) and --expected-seq are required when updating room findings on a project"
+                )
             if expected_state_ver is None:
                 raise ValueError(
                     "--expected-state-version (or --room-id with --expected-seq) is required for project progress"
@@ -2364,6 +2581,7 @@ def cmd_progress(args: argparse.Namespace) -> int:
             goal=goal,
             goal_spec=goal_spec,
             artifacts=artifacts,
+            findings=findings_prog,
             done_items=done_items,
             remaining_items=remaining_items,
             deferred_items=deferred_items,
@@ -2422,6 +2640,7 @@ def cmd_progress(args: argparse.Namespace) -> int:
         goal=goal,
         goal_spec=goal_spec,
         artifacts=artifacts,
+        findings=findings_prog,
         done_items=done_items,
         remaining_items=remaining_items,
         deferred_items=deferred_items,
@@ -2509,6 +2728,15 @@ def cmd_send(args: argparse.Namespace) -> int:
         payload,
         "verified_artifact_keys",
     )
+    findings = _pick_opt_findings_patch(args, payload)
+    base_commit = _pick_opt_str(getattr(args, "base_commit", None), payload, ("base_commit",))
+    head_commit = _pick_opt_str(getattr(args, "head_commit", None), payload, ("head_commit",))
+    reviewed_commit = _pick_opt_str(
+        getattr(args, "reviewed_commit", None),
+        payload,
+        ("reviewed_commit",),
+    )
+    verification = _pick_opt_str(getattr(args, "verification", None), payload, ("verification",))
     explicit_room_id = _pick_opt_str(getattr(args, "room_id", None), payload, ("room_id",))
     expected_state_ver = _pick_opt_int(
         getattr(args, "expected_state_version", None),
@@ -2577,6 +2805,11 @@ def cmd_send(args: argparse.Namespace) -> int:
                 ("goal_spec", goal_spec),
                 ("artifacts", artifacts),
                 ("verified_artifact_keys", verified_artifact_keys),
+                ("findings", findings),
+                ("base_commit", base_commit),
+                ("head_commit", head_commit),
+                ("reviewed_commit", reviewed_commit),
+                ("verification", verification),
                 ("current_stage", current_stage),
                 ("subtask", subtask),
                 ("final_review", final_review_opt),
@@ -2697,6 +2930,10 @@ def cmd_send(args: argparse.Namespace) -> int:
             final_review_opt,
         )
     )
+    has_turn_ext_fields = any(
+        val is not None
+        for val in (findings, base_commit, head_commit, reviewed_commit, verification)
+    )
     base_send_intent: dict[str, Any] = {
         "op": "send",
         "server": server_url,
@@ -2711,7 +2948,7 @@ def cmd_send(args: argparse.Namespace) -> int:
     legacy_f83_send: dict[str, Any] | None = None
     legacy_2f6_send: tuple[str, dict[str, Any]] | None = None
 
-    if project_id_for_turn is None and not has_map_fields:
+    if project_id_for_turn is None and not has_map_fields and not has_turn_ext_fields:
         legacy_f83_send = dict(base_send_intent)
         if subtask is not None:
             legacy_f83_send["subtask"] = subtask
@@ -2728,6 +2965,16 @@ def cmd_send(args: argparse.Namespace) -> int:
             intent["subtask"] = subtask
         if project_id_for_turn is not None:
             intent["project_id"] = project_id_for_turn
+        if findings is not None:
+            intent["findings"] = findings
+        if base_commit is not None:
+            intent["base_commit"] = base_commit
+        if head_commit is not None:
+            intent["head_commit"] = head_commit
+        if reviewed_commit is not None:
+            intent["reviewed_commit"] = reviewed_commit
+        if verification is not None:
+            intent["verification"] = verification
         if has_map_fields:
             map_edit_intent: dict[str, Any] = {
                 "expected_state_version": expected_state_ver,
@@ -2781,6 +3028,11 @@ def cmd_send(args: argparse.Namespace) -> int:
                 goal_spec=goal_spec,
                 artifacts=artifacts,
                 verified_artifact_keys=verified_artifact_keys,
+                findings=findings,
+                base_commit=base_commit,
+                head_commit=head_commit,
+                reviewed_commit=reviewed_commit,
+                verification=verification,
                 done_items=done_items,
                 remaining_items=remaining_items,
                 deferred_items=deferred_items,
@@ -2805,6 +3057,11 @@ def cmd_send(args: argparse.Namespace) -> int:
                 goal_spec=goal_spec,
                 artifacts=artifacts,
                 verified_artifact_keys=verified_artifact_keys,
+                findings=findings,
+                base_commit=base_commit,
+                head_commit=head_commit,
+                reviewed_commit=reviewed_commit,
+                verification=verification,
                 done_items=done_items,
                 remaining_items=remaining_items,
                 deferred_items=deferred_items,
@@ -2841,6 +3098,12 @@ def cmd_send(args: argparse.Namespace) -> int:
         "request_id": req_id,
         "last_operator_msg_id": last_op_id,
     }
+    fs_out = room.get("findings_summary")
+    if isinstance(fs_out, dict) and int(fs_out.get("total") or 0) > 0:
+        sent_receipt["findings_summary"] = fs_out
+    vb_out = room.get("version_binding")
+    if isinstance(vb_out, dict) and vb_out.get("has_version_info"):
+        sent_receipt["version_binding"] = vb_out
     if proj_after is not None:
         sent_receipt.update(_project_view_fields(server_url, proj_after, room))
 
@@ -3514,6 +3777,11 @@ def main(argv: list[str] | None = None) -> int:
     p_start.add_argument("--goal-spec-file", default=None, help="Read formal goal specification from file")
     p_start.add_argument("--artifacts-file", default=None, help="Read JSON list of project artifacts from file")
     p_start.add_argument("--empty-artifacts", action="store_true", default=False)
+    p_start.add_argument("--findings-file", default=None, help="Read JSON list of initial room findings from file")
+    p_start.add_argument("--finding", dest="open_findings", action="append", default=None, help="Open room finding as 'key::title' or 'key::(blocking|non_blocking)::title' (repeatable)")
+    p_start.add_argument("--base-commit", default=None, help="Base Git commit SHA or ref for this review")
+    p_start.add_argument("--head-commit", default=None, help="Head Git commit SHA or ref submitted by author")
+    p_start.add_argument("--verification", default=None, help="1-line verification summary (tests/checks executed)")
     p_start.add_argument("--current-stage", default=None, help="Current project stage")
     p_start.add_argument("--subtask", default=None, help="Initial active subtask")
     p_start.add_argument("--done-item", dest="done_items", action="append", default=None, help="Completed roadmap item (repeatable)")
@@ -3571,6 +3839,12 @@ def main(argv: list[str] | None = None) -> int:
     p_prog.add_argument("--goal-spec-file", default=None, help="Read formal goal specification from file")
     p_prog.add_argument("--artifacts-file", default=None, help="Read JSON list of project artifacts from file")
     p_prog.add_argument("--empty-artifacts", action="store_true", default=False)
+    p_prog.add_argument("--findings-file", default=None, help="Read JSON list of room finding updates from file")
+    p_prog.add_argument("--finding", dest="open_findings", action="append", default=None, help="Open room finding as 'key::title' or 'key::(blocking|non_blocking)::title'")
+    p_prog.add_argument("--address-finding", dest="addressed_findings", action="append", default=None, help="Mark finding addressed by author as 'key::resolution'")
+    p_prog.add_argument("--verify-finding", dest="verified_findings", action="append", default=None, help="Mark finding verified by reviewer as 'key' or 'key::note'")
+    p_prog.add_argument("--reopen-finding", dest="reopened_findings", action="append", default=None, help="Reopen finding by reviewer as 'key' or 'key::reason'")
+    p_prog.add_argument("--dismiss-finding", dest="dismissed_findings", action="append", default=None, help="Dismiss finding by reviewer as 'key::reason'")
     p_prog.add_argument("--done-item", dest="done_items", action="append", default=None)
     p_prog.add_argument("--empty-done", action="store_true", default=False)
     p_prog.add_argument("--remaining-item", dest="remaining_items", action="append", default=None)
@@ -3605,6 +3879,16 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Artifact key verified by reviewer (repeatable)",
     )
+    p_send.add_argument("--findings-file", default=None, help="Read JSON list of room finding updates from file")
+    p_send.add_argument("--finding", dest="open_findings", action="append", default=None, help="Open room finding as 'key::title' or 'key::(blocking|non_blocking)::title'")
+    p_send.add_argument("--address-finding", dest="addressed_findings", action="append", default=None, help="Mark finding addressed by author as 'key::resolution'")
+    p_send.add_argument("--verify-finding", dest="verified_findings", action="append", default=None, help="Mark finding verified by reviewer as 'key' or 'key::note'")
+    p_send.add_argument("--reopen-finding", dest="reopened_findings", action="append", default=None, help="Reopen finding by reviewer as 'key' or 'key::reason'")
+    p_send.add_argument("--dismiss-finding", dest="dismissed_findings", action="append", default=None, help="Dismiss finding by reviewer as 'key::reason'")
+    p_send.add_argument("--base-commit", default=None, help="Base Git commit SHA or ref (author)")
+    p_send.add_argument("--head-commit", default=None, help="Head Git commit SHA or ref submitted by author")
+    p_send.add_argument("--reviewed-commit", default=None, help="Git commit SHA or ref verified by reviewer")
+    p_send.add_argument("--verification", default=None, help="1-line verification summary (tests/checks executed)")
     p_send.add_argument("--done-item", dest="done_items", action="append", default=None)
     p_send.add_argument("--empty-done", action="store_true", default=False)
     p_send.add_argument("--remaining-item", dest="remaining_items", action="append", default=None)

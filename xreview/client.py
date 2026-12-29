@@ -655,14 +655,23 @@ class ReviewClient:
                 if feat not in missing:
                     missing.append(feat)
         pdict = project_obj if isinstance(project_obj, dict) else {}
+        rdict = room_obj if isinstance(room_obj, dict) else {}
+        cand_r = rdict
+        if not cand_r and isinstance(pdict.get("active_room"), dict):
+            cand_r = pdict["active_room"]
+        if not cand_r and isinstance(pdict.get("latest_room"), dict):
+            cand_r = pdict["latest_room"]
         if "goal_spec" in required_features and "goal_spec" not in pdict and "goal_spec" not in missing:
             missing.append("goal_spec")
         if "artifacts" in required_features and "artifacts" not in pdict and "artifacts" not in missing:
             missing.append("artifacts")
         if "project_pause" in required_features and "operator_paused" not in pdict and "project_pause" not in missing:
             missing.append("project_pause")
+        if "room_findings" in required_features and cand_r and "findings" not in cand_r and "room_findings" not in missing:
+            missing.append("room_findings")
+        if "version_binding" in required_features and cand_r and "version_binding" not in cand_r and "version_binding" not in missing:
+            missing.append("version_binding")
         if missing:
-            rdict = room_obj if isinstance(room_obj, dict) else {}
             pid = pdict.get("project_id") or rdict.get("project_id")
             rid = (
                 (pdict.get("active_room") or {}).get("room_id")
@@ -759,7 +768,29 @@ class ReviewClient:
         subtask: str | None = None,
         initial_turn: dict[str, Any] | None = None,
         request_id: str | None = None,
+        *,
+        findings: list[dict[str, Any]] | None = None,
+        base_commit: str | None = None,
+        head_commit: str | None = None,
+        verification: str | None = None,
     ) -> dict[str, Any]:
+        req_caps: set[str] = set()
+        if findings is not None or (isinstance(initial_turn, dict) and initial_turn.get("findings") is not None):
+            req_caps.add("room_findings")
+        if any(
+            val is not None
+            for val in (
+                base_commit,
+                head_commit,
+                verification,
+                initial_turn.get("base_commit") if isinstance(initial_turn, dict) else None,
+                initial_turn.get("head_commit") if isinstance(initial_turn, dict) else None,
+                initial_turn.get("verification") if isinstance(initial_turn, dict) else None,
+            )
+        ):
+            req_caps.add("version_binding")
+        self.ensure_server_supports_features(req_caps)
+
         payload: dict[str, Any] = {
             "title": title,
             "developer_client": developer_client,
@@ -771,10 +802,30 @@ class ReviewClient:
         if room_id is not None:
             payload["room_id"] = room_id
         if initial_turn is not None:
-            payload["initial_turn"] = initial_turn
+            patched_init = dict(initial_turn)
+            if base_commit is not None:
+                patched_init["base_commit"] = base_commit
+            if head_commit is not None:
+                patched_init["head_commit"] = head_commit
+            if verification is not None:
+                patched_init["verification"] = verification
+            if findings is not None:
+                patched_init["findings"] = findings
+            payload["initial_turn"] = patched_init
+        else:
+            if findings is not None:
+                payload["findings"] = findings
+            if base_commit is not None:
+                payload["base_commit"] = base_commit
+            if head_commit is not None:
+                payload["head_commit"] = head_commit
+            if verification is not None:
+                payload["verification"] = verification
         if request_id is not None:
             payload["request_id"] = request_id
-        return self._request("POST", "/api/rooms", payload=payload)["room"]
+        room = self._request("POST", "/api/rooms", payload=payload)["room"]
+        self._verify_post_response_features(req_caps, None, room)
+        return room
 
     def join_room(
         self,
@@ -816,12 +867,15 @@ class ReviewClient:
         deferred_items: list[dict[str, str]] | None = None,
         current_stage: str | None = None,
         final_review: bool | None = None,
+        findings: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         req_caps: set[str] = set()
         if goal is not None or goal_spec is not None:
             req_caps.add("goal_spec")
         if artifacts is not None:
             req_caps.add("artifacts")
+        if findings is not None:
+            req_caps.add("room_findings")
         self.ensure_server_supports_features(req_caps, timeout=min(10.0, timeout))
 
         payload: dict[str, Any] = {
@@ -841,6 +895,8 @@ class ReviewClient:
             payload["goal_spec"] = goal_spec
         if artifacts is not None:
             payload["artifacts"] = artifacts
+        if findings is not None:
+            payload["findings"] = findings
         if done_items is not None:
             payload["done_items"] = done_items
         if remaining_items is not None:
@@ -884,12 +940,24 @@ class ReviewClient:
         deferred_items: list[dict[str, str]] | None = None,
         current_stage: str | None = None,
         final_review: bool | None = None,
+        findings: list[dict[str, Any]] | None = None,
+        base_commit: str | None = None,
+        head_commit: str | None = None,
+        reviewed_commit: str | None = None,
+        verification: str | None = None,
     ) -> dict[str, Any]:
         req_caps: set[str] = set()
         if goal is not None or goal_spec is not None:
             req_caps.add("goal_spec")
         if artifacts is not None or verified_artifact_keys is not None:
             req_caps.add("artifacts")
+        if findings is not None:
+            req_caps.add("room_findings")
+        if any(
+            val is not None
+            for val in (base_commit, head_commit, reviewed_commit, verification)
+        ):
+            req_caps.add("version_binding")
         self.ensure_server_supports_features(req_caps)
 
         payload: dict[str, Any] = {
@@ -918,6 +986,16 @@ class ReviewClient:
             payload["artifacts"] = artifacts
         if verified_artifact_keys is not None:
             payload["verified_artifact_keys"] = verified_artifact_keys
+        if findings is not None:
+            payload["findings"] = findings
+        if base_commit is not None:
+            payload["base_commit"] = base_commit
+        if head_commit is not None:
+            payload["head_commit"] = head_commit
+        if reviewed_commit is not None:
+            payload["reviewed_commit"] = reviewed_commit
+        if verification is not None:
+            payload["verification"] = verification
         if done_items is not None:
             payload["done_items"] = done_items
         if remaining_items is not None:
@@ -975,12 +1053,30 @@ class ReviewClient:
         *,
         goal_spec: str | None = None,
         artifacts: list[dict[str, Any]] | None = None,
+        findings: list[dict[str, Any]] | None = None,
+        base_commit: str | None = None,
+        head_commit: str | None = None,
+        verification: str | None = None,
     ) -> dict[str, Any]:
         req_caps: set[str] = set()
         if goal_spec is not None:
             req_caps.add("goal_spec")
         if artifacts is not None:
             req_caps.add("artifacts")
+        if findings is not None or (isinstance(initial_turn, dict) and initial_turn.get("findings") is not None):
+            req_caps.add("room_findings")
+        if any(
+            val is not None
+            for val in (
+                base_commit,
+                head_commit,
+                verification,
+                initial_turn.get("base_commit") if isinstance(initial_turn, dict) else None,
+                initial_turn.get("head_commit") if isinstance(initial_turn, dict) else None,
+                initial_turn.get("verification") if isinstance(initial_turn, dict) else None,
+            )
+        ):
+            req_caps.add("version_binding")
         self.ensure_server_supports_features(req_caps)
 
         payload: dict[str, Any] = {
@@ -1011,7 +1107,25 @@ class ReviewClient:
         if review_title is not None:
             payload["review_title"] = review_title
         if initial_turn is not None:
-            payload["initial_turn"] = initial_turn
+            patched_init_p = dict(initial_turn)
+            if base_commit is not None:
+                patched_init_p["base_commit"] = base_commit
+            if head_commit is not None:
+                patched_init_p["head_commit"] = head_commit
+            if verification is not None:
+                patched_init_p["verification"] = verification
+            if findings is not None:
+                patched_init_p["findings"] = findings
+            payload["initial_turn"] = patched_init_p
+        else:
+            if findings is not None:
+                payload["findings"] = findings
+            if base_commit is not None:
+                payload["base_commit"] = base_commit
+            if head_commit is not None:
+                payload["head_commit"] = head_commit
+            if verification is not None:
+                payload["verification"] = verification
         if request_id is not None:
             payload["request_id"] = request_id
         proj = self._request("POST", "/api/projects", payload=payload)["project"]
@@ -1057,28 +1171,45 @@ class ReviewClient:
         goal: str | None = None,
         goal_spec: str | None = None,
         artifacts: list[dict[str, Any]] | None = None,
+        findings: list[dict[str, Any]] | None = None,
+        base_commit: str | None = None,
+        head_commit: str | None = None,
+        verification: str | None = None,
     ) -> dict[str, Any]:
         req_caps: set[str] = set()
         if goal is not None or goal_spec is not None:
             req_caps.add("goal_spec")
         if artifacts is not None:
             req_caps.add("artifacts")
+        if findings is not None:
+            req_caps.add("room_findings")
+        if any(val is not None for val in (base_commit, head_commit, verification)):
+            req_caps.add("version_binding")
         self.ensure_server_supports_features(req_caps)
 
         req_id = request_id or f"rev-{uuid.uuid4().hex}"
+        init_turn_dict: dict[str, Any] = {
+            "action": action,
+            "summary_primary": summary_primary,
+            "summary_next": summary_next,
+            "details": details,
+            "request_id": req_id,
+        }
+        if base_commit is not None:
+            init_turn_dict["base_commit"] = base_commit
+        if head_commit is not None:
+            init_turn_dict["head_commit"] = head_commit
+        if verification is not None:
+            init_turn_dict["verification"] = verification
+        if findings is not None:
+            init_turn_dict["findings"] = findings
         payload: dict[str, Any] = {
             "expected_state_version": expected_state_version,
             "done_items": done_items,
             "remaining_items": remaining_items,
             "final_review": final_review,
             "request_id": req_id,
-            "initial_turn": {
-                "action": action,
-                "summary_primary": summary_primary,
-                "summary_next": summary_next,
-                "details": details,
-                "request_id": req_id,
-            },
+            "initial_turn": init_turn_dict,
         }
         if goal is not None:
             payload["goal"] = goal
@@ -1122,12 +1253,15 @@ class ReviewClient:
         goal: str | None = None,
         goal_spec: str | None = None,
         artifacts: list[dict[str, Any]] | None = None,
+        findings: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         req_caps: set[str] = set()
         if goal is not None or goal_spec is not None:
             req_caps.add("goal_spec")
         if artifacts is not None:
             req_caps.add("artifacts")
+        if findings is not None:
+            req_caps.add("room_findings")
         self.ensure_server_supports_features(req_caps, timeout=min(10.0, timeout))
 
         payload: dict[str, Any] = {
@@ -1150,6 +1284,8 @@ class ReviewClient:
             payload["goal_spec"] = goal_spec
         if artifacts is not None:
             payload["artifacts"] = artifacts
+        if findings is not None:
+            payload["findings"] = findings
         if done_items is not None:
             payload["done_items"] = done_items
         if remaining_items is not None:
@@ -1194,12 +1330,24 @@ class ReviewClient:
         goal_spec: str | None = None,
         artifacts: list[dict[str, Any]] | None = None,
         verified_artifact_keys: list[str] | None = None,
+        findings: list[dict[str, Any]] | None = None,
+        base_commit: str | None = None,
+        head_commit: str | None = None,
+        reviewed_commit: str | None = None,
+        verification: str | None = None,
     ) -> dict[str, Any]:
         req_caps: set[str] = set()
         if goal is not None or goal_spec is not None:
             req_caps.add("goal_spec")
         if artifacts is not None or verified_artifact_keys is not None:
             req_caps.add("artifacts")
+        if findings is not None:
+            req_caps.add("room_findings")
+        if any(
+            val is not None
+            for val in (base_commit, head_commit, reviewed_commit, verification)
+        ):
+            req_caps.add("version_binding")
         self.ensure_server_supports_features(req_caps)
 
         payload: dict[str, Any] = {
@@ -1229,6 +1377,16 @@ class ReviewClient:
             payload["artifacts"] = artifacts
         if verified_artifact_keys is not None:
             payload["verified_artifact_keys"] = verified_artifact_keys
+        if findings is not None:
+            payload["findings"] = findings
+        if base_commit is not None:
+            payload["base_commit"] = base_commit
+        if head_commit is not None:
+            payload["head_commit"] = head_commit
+        if reviewed_commit is not None:
+            payload["reviewed_commit"] = reviewed_commit
+        if verification is not None:
+            payload["verification"] = verification
         if done_items is not None:
             payload["done_items"] = done_items
         if remaining_items is not None:

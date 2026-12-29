@@ -1340,6 +1340,156 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       gap: 8px;
       margin-bottom: 6px;
     }
+    .room-version-strip {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px 12px;
+      flex-wrap: wrap;
+      margin-top: 10px;
+      padding: 8px 11px;
+      background: #0d1320;
+      border: 1px solid #1f2e45;
+      border-radius: 10px;
+      font-size: 12px;
+    }
+    .comm-chapter .room-version-strip {
+      margin-top: 0;
+      margin-bottom: 10px;
+    }
+    .version-chips-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      flex-wrap: wrap;
+      min-width: 0;
+    }
+    .version-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 7px;
+      background: #141d2d;
+      border: 1px solid #283852;
+      color: #cfe0f5;
+      word-break: break-word;
+    }
+    .version-chip.is-head {
+      background: #102033;
+      border-color: #214975;
+      color: #8cc6ff;
+    }
+    .version-chip.is-verified,
+    .version-chip.is-reviewed {
+      background: #0e2418;
+      border-color: #216137;
+      color: #85ed92;
+    }
+    .version-chip.is-stale {
+      background: #271b0d;
+      border-color: #7c5616;
+      color: #f6cf7d;
+    }
+    .version-chip.is-pending {
+      background: #151e2c;
+      border-color: #30415c;
+      color: #a9bbd3;
+    }
+    .version-chip.is-verif {
+      background: #111c29;
+      border-color: #253b54;
+      color: #b8cde8;
+      font-weight: 550;
+    }
+    .turn-version-bar {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      flex-wrap: wrap;
+      margin-top: 7px;
+      margin-bottom: 2px;
+    }
+    .room-findings-card {
+      background: #111826;
+      border: 1px solid #24334a;
+      border-radius: 13px;
+      padding: 12px 15px;
+      margin-top: 12px;
+    }
+    .comm-chapter .room-findings-card {
+      margin-top: 0;
+      margin-bottom: 12px;
+      background: #0b101a;
+      border-color: #1e2c42;
+    }
+    .findings-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      margin-top: 9px;
+    }
+    .finding-item {
+      background: #0c111b;
+      border: 1px solid #1e2a3d;
+      border-radius: 10px;
+      padding: 9px 12px;
+    }
+    .finding-item.is-finding-open-blocking {
+      border-left: 3px solid #e3b341;
+      background: #141210;
+    }
+    .finding-item.is-finding-open-nonblocking {
+      border-left: 3px solid #6e7681;
+    }
+    .finding-item.is-finding-addressed {
+      border-left: 3px solid #58a6ff;
+      background: #0d1522;
+    }
+    .finding-item.is-finding-verified {
+      border-left: 3px solid #3fb950;
+    }
+    .finding-item.is-finding-dismissed {
+      border-left: 3px solid #4b5563;
+      opacity: 0.86;
+    }
+    .finding-sev-pill {
+      font-size: 10.8px;
+      font-weight: 700;
+      padding: 1px 6px;
+      border-radius: 5px;
+      text-transform: uppercase;
+      letter-spacing: 0.02em;
+    }
+    .finding-sev-pill.is-blocking {
+      background: #2b1d11;
+      border: 1px solid #8a571c;
+      color: #f7c873;
+    }
+    .finding-sev-pill.is-non-blocking {
+      background: #161f2d;
+      border: 1px solid #2e4059;
+      color: #9fb2ca;
+    }
+    .finding-resolution {
+      font-size: 12.5px;
+      color: #c5d3e6;
+      line-height: 1.45;
+      margin-top: 5px;
+      word-break: break-word;
+    }
+    .stat-pill.is-addressed-pill {
+      background: #102036;
+      border-color: #255285;
+      color: #8cc6ff;
+    }
+    .stat-pill.is-ok-pill {
+      background: #0e2418;
+      border-color: #216137;
+      color: #85ed92;
+    }
     .room-foot-right {
       display: inline-flex;
       align-items: center;
@@ -4479,6 +4629,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const rNum = Number(sess.review_number || 1);
       const baseLabel = "Сессия № " + rNum + (sess.is_final_review ? " (финал)" : "");
       const turnsSuffix = " · " + Number(sess.turn_count || 0) + " пер.";
+      const fNote = formatFindingsChipSuffix(sess && sess.findings_summary);
       const isLiveInProj = Boolean(
         !proj
         || (
@@ -4492,25 +4643,25 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         if (isReviewerApprovedDone(sess)) {
           return {
             cls: "is-done-approved",
-            text: baseLabel + " · Одобрено ✓" + turnsSuffix
+            text: baseLabel + " · Одобрено ✓" + turnsSuffix + fNote
           };
         }
         const lt = sess.latest_turn;
         if (sess.ball === "done" && lt && lt.actor === "developer" && lt.action === "done") {
           return {
             cls: "is-done-author",
-            text: baseLabel + " · Закрыто автором" + turnsSuffix
+            text: baseLabel + " · Закрыто автором" + turnsSuffix + fNote
           };
         }
         return {
           cls: "",
-          text: baseLabel + " · Закрыта" + turnsSuffix
+          text: baseLabel + " · Закрыта" + turnsSuffix + fNote
         };
       }
       const bInfo = describeBall(sess);
       return {
         cls: bInfo.tone,
-        text: baseLabel + " · " + bInfo.badge + turnsSuffix
+        text: baseLabel + " · " + bInfo.badge + turnsSuffix + fNote
       };
     }
 
@@ -5203,7 +5354,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           const foot = document.createElement("div");
           foot.className = "room-foot";
           const fLeft = document.createElement("span");
-          fLeft.textContent = "Обновлено в " + formatClock(room.updated_at) + " · переходов: " + room.turn_count;
+          const roomFindingsFoot = formatFindingsChipSuffix(room.findings_summary);
+          fLeft.textContent = "Обновлено в " + formatClock(room.updated_at) + " · переходов: " + room.turn_count + roomFindingsFoot;
           const fRight = document.createElement("span");
           fRight.className = "drill-link";
           fRight.textContent = "Открыть переписку →";
@@ -5347,6 +5499,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
       banner.append(bLeft, bRight);
       headerCard.append(h1, banner);
+      const roomVerStrip = makeRoomVersionStrip(room);
+      if (roomVerStrip) {
+        headerCard.appendChild(roomVerStrip);
+      }
       headerArea.appendChild(headerCard);
       const isLinkedProjectRoom = Boolean(room.project_id);
       const projForRoom = isLinkedProjectRoom ? mergeProjectForDetailView(room.project_id) : null;
@@ -5370,6 +5526,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           operatorPaused: Boolean(projForRoom && projForRoom.operator_paused),
           hasOpenReview: linkedHasOpenRev
         }));
+      }
+      const roomFindingsBox = makeRoomFindingsBox(room);
+      if (roomFindingsBox) {
+        headerArea.appendChild(roomFindingsBox);
       }
 
       if (historyLoadError) {
@@ -5887,7 +6047,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           meta.rightLabel,
           t.summary_next
         );
-        card.append(head, grid);
+        card.appendChild(head);
+        const turnVerBar = makeTurnVersionMetaNode(t);
+        if (turnVerBar) card.appendChild(turnVerBar);
+        card.appendChild(grid);
 
         if (t.details) {
           const detKey = room.room_id + ":" + t.seq;
@@ -6098,6 +6261,335 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         card.appendChild(defBox);
       }
 
+      return card;
+    }
+
+    function shortCommitRef(ref) {
+      const s = String(ref || "").trim();
+      if (!s) return "";
+      if (/^[0-9a-f]{13,64}$/i.test(s)) return s.slice(0, 12);
+      return s.length > 28 ? (s.slice(0, 25) + "…") : s;
+    }
+
+    function formatFindingsChipSuffix(fs) {
+      if (!fs || !Number(fs.total)) return "";
+      const openB = Number(fs.open_blocking || 0);
+      const addrB = Number(fs.addressed_blocking || 0);
+      const blkTot = Number(fs.blocking_total || 0);
+      if (openB > 0 && addrB > 0) {
+        return " · блокеры: " + openB + " откр., " + addrB + " испр. автором";
+      }
+      if (openB > 0) {
+        return " · блокеры: " + openB + " откр.";
+      }
+      if (addrB > 0) {
+        return " · блокеры: " + addrB + " испр. автором (ждут ревьюера)";
+      }
+      if (blkTot > 0) {
+        const closedB = Number(fs.verified_blocking || 0) + Number(fs.dismissed_blocking || 0);
+        return " · блокеры: " + closedB + "/" + blkTot + " проверено ✓";
+      }
+      return " · замечания: " + Number(fs.total);
+    }
+
+    function makeTurnVersionMetaNode(t) {
+      if (!t) return null;
+      const baseC = String(t.base_commit || "").trim();
+      const headC = String(t.head_commit || "").trim();
+      const revC = String(t.reviewed_commit || "").trim();
+      const verif = String(t.verification || "").trim();
+      if (!baseC && !headC && !revC && !verif) return null;
+
+      const bar = document.createElement("div");
+      bar.className = "turn-version-bar";
+      if (baseC && headC) {
+        const chip = document.createElement("span");
+        chip.className = "version-chip is-head mono";
+        chip.title = baseC + ".." + headC;
+        chip.textContent = "Код: " + shortCommitRef(baseC) + " → " + shortCommitRef(headC);
+        bar.appendChild(chip);
+      } else if (headC) {
+        const chip = document.createElement("span");
+        chip.className = "version-chip is-head mono";
+        chip.title = headC;
+        chip.textContent = "Коммит автора: " + shortCommitRef(headC);
+        bar.appendChild(chip);
+      } else if (baseC) {
+        const chip = document.createElement("span");
+        chip.className = "version-chip mono";
+        chip.title = baseC;
+        chip.textContent = "База: " + shortCommitRef(baseC);
+        bar.appendChild(chip);
+      }
+      if (revC) {
+        const chip = document.createElement("span");
+        chip.className = "version-chip is-reviewed mono";
+        chip.title = revC;
+        chip.textContent = "Проверен коммит: " + shortCommitRef(revC);
+        bar.appendChild(chip);
+      }
+      if (verif) {
+        const chip = document.createElement("span");
+        chip.className = "version-chip is-verif";
+        chip.textContent = "Проверки: " + verif;
+        bar.appendChild(chip);
+      }
+      return bar;
+    }
+
+    function makeRoomVersionStrip(room) {
+      const vb = room && room.version_binding;
+      if (!vb || !vb.has_version_info) return null;
+
+      const baseC = String(vb.base_commit || "").trim();
+      const headC = String(vb.head_commit || "").trim();
+      const revC = String(vb.reviewed_commit || "").trim();
+      const authVer = String(vb.author_verification || "").trim();
+      const revVer = String(vb.reviewer_verification || "").trim();
+
+      const strip = document.createElement("div");
+      strip.id = "roomVersionStrip_" + room.room_id;
+      strip.className = "room-version-strip";
+
+      const leftGroup = document.createElement("div");
+      leftGroup.className = "version-chips-group";
+
+      if (headC) {
+        const hChip = document.createElement("span");
+        hChip.className = "version-chip is-head mono";
+        hChip.title = baseC ? (baseC + ".." + headC) : headC;
+        hChip.textContent = baseC
+          ? ("Версия автора: " + shortCommitRef(baseC) + " → " + shortCommitRef(headC))
+          : ("Версия автора: " + shortCommitRef(headC));
+        leftGroup.appendChild(hChip);
+      } else if (baseC) {
+        const bChip = document.createElement("span");
+        bChip.className = "version-chip mono";
+        bChip.title = baseC;
+        bChip.textContent = "База: " + shortCommitRef(baseC);
+        leftGroup.appendChild(bChip);
+      }
+
+      if (vb.head_verified && revC) {
+        const rChip = document.createElement("span");
+        rChip.className = "version-chip is-verified mono";
+        rChip.title = revC;
+        rChip.textContent = "Проверено ревьюером: " + shortCommitRef(revC) + " ✓";
+        leftGroup.appendChild(rChip);
+      } else if (headC && revC && headC !== revC) {
+        const sChip = document.createElement("span");
+        sChip.className = "version-chip is-stale mono";
+        sChip.title = "автор=" + headC + ", проверено=" + revC;
+        sChip.textContent = "Новая версия ждёт проверки (ревьюер проверял " + shortCommitRef(revC) + ")";
+        leftGroup.appendChild(sChip);
+      } else if (headC && !revC) {
+        const pChip = document.createElement("span");
+        pChip.className = "version-chip is-pending";
+        pChip.textContent = "Ждёт подтверждения версии ревьюером";
+        leftGroup.appendChild(pChip);
+      } else if (revC) {
+        const rOnly = document.createElement("span");
+        rOnly.className = "version-chip is-verified mono";
+        rOnly.title = revC;
+        rOnly.textContent = "Проверено ревьюером: " + shortCommitRef(revC) + " ✓";
+        leftGroup.appendChild(rOnly);
+      }
+      strip.appendChild(leftGroup);
+
+      if (revVer || authVer) {
+        const rightGroup = document.createElement("div");
+        rightGroup.className = "version-chips-group";
+        if (authVer && (!vb.head_verified || !revVer)) {
+          const avChip = document.createElement("span");
+          avChip.className = "version-chip is-verif";
+          avChip.textContent = "Проверки автора: " + authVer;
+          rightGroup.appendChild(avChip);
+        }
+        if (revVer) {
+          const rvChip = document.createElement("span");
+          rvChip.className = "version-chip is-verif";
+          rvChip.textContent = (vb.head_verified || !headC || !revC)
+            ? ("Проверки ревьюера: " + revVer)
+            : ("Ревьюер @ " + shortCommitRef(revC) + ": " + revVer);
+          rightGroup.appendChild(rvChip);
+        }
+        strip.appendChild(rightGroup);
+      }
+      return strip;
+    }
+
+    function describeFindingStatusMeta(finding) {
+      const st = String((finding && finding.status) || "open");
+      const sev = String((finding && finding.severity) || "blocking");
+      if (st === "verified") {
+        return {
+          pillCls: "role-pill role-done",
+          label: "Проверено ревьюером ✓",
+          itemCls: "is-finding-verified",
+          resPrefix: "Как исправлено: "
+        };
+      }
+      if (st === "dismissed") {
+        return {
+          pillCls: "role-pill",
+          label: "Снято ревьюером",
+          itemCls: "is-finding-dismissed",
+          resPrefix: "Причина снятия: "
+        };
+      }
+      if (st === "addressed") {
+        return {
+          pillCls: "role-pill role-dev",
+          label: "Исправлено автором · ждёт проверки",
+          itemCls: "is-finding-addressed",
+          resPrefix: "Исправление автора: "
+        };
+      }
+      if (sev === "non_blocking") {
+        return {
+          pillCls: "role-pill role-user-msg",
+          label: "Открыто · неблокер",
+          itemCls: "is-finding-open-nonblocking",
+          resPrefix: "Комментарий: "
+        };
+      }
+      return {
+        pillCls: "role-pill role-op",
+        label: "Открыто · блокер",
+        itemCls: "is-finding-open-blocking",
+        resPrefix: "Комментарий: "
+      };
+    }
+
+    function makeRoomFindingsBox(room) {
+      const findings = Array.isArray(room && room.findings) ? room.findings : [];
+      if (findings.length === 0) return null;
+
+      const fs = room.findings_summary || {};
+      const openBlocking = findings.filter((f) => f && f.severity !== "non_blocking" && f.status === "open").length;
+      const addrBlocking = findings.filter((f) => f && f.severity !== "non_blocking" && f.status === "addressed").length;
+      const verBlocking = findings.filter((f) => f && f.severity !== "non_blocking" && f.status === "verified").length;
+      const disBlocking = findings.filter((f) => f && f.severity !== "non_blocking" && f.status === "dismissed").length;
+      const blkTotal = Number(fs.blocking_total !== undefined ? fs.blocking_total : (openBlocking + addrBlocking + verBlocking + disBlocking));
+      const nonBlkTotal = findings.length - blkTotal;
+
+      const card = document.createElement("div");
+      card.id = "roomFindingsCard_" + room.room_id;
+      card.className = "room-findings-card";
+
+      const head = document.createElement("div");
+      head.className = "map-head";
+      const h2 = document.createElement("h2");
+      h2.className = "map-title";
+      h2.textContent = "Реестр замечаний сессии (" + findings.length + ")";
+
+      const headRight = document.createElement("div");
+      headRight.className = "artifacts-head-right";
+
+      if (openBlocking > 0) {
+        const pOpen = document.createElement("span");
+        pOpen.className = "stat-pill is-alert";
+        pOpen.textContent = "Открыто блокеров: " + openBlocking;
+        headRight.appendChild(pOpen);
+      }
+      if (addrBlocking > 0) {
+        const pAddr = document.createElement("span");
+        pAddr.className = "stat-pill is-addressed-pill";
+        pAddr.textContent = "Исправлено автором (ждёт ревьюера): " + addrBlocking;
+        headRight.appendChild(pAddr);
+      }
+      if (blkTotal > 0 && (verBlocking + disBlocking) > 0) {
+        const pVer = document.createElement("span");
+        pVer.className = (openBlocking === 0 && addrBlocking === 0) ? "stat-pill is-ok-pill" : "stat-pill";
+        pVer.textContent = "Проверено ревьюером: " + (verBlocking + disBlocking) + " из " + blkTotal
+          + ((openBlocking === 0 && addrBlocking === 0) ? " ✓" : "");
+        headRight.appendChild(pVer);
+      }
+      if (nonBlkTotal > 0) {
+        const pNb = document.createElement("span");
+        pNb.className = "stat-pill";
+        pNb.textContent = "Неблокеры: " + nonBlkTotal;
+        headRight.appendChild(pNb);
+      }
+
+      head.append(h2, headRight);
+      card.appendChild(head);
+
+      const list = document.createElement("div");
+      list.className = "findings-list";
+
+      findings.forEach((f) => {
+        if (!f || !f.key) return;
+        const stMeta = describeFindingStatusMeta(f);
+        const isBlk = f.severity !== "non_blocking";
+
+        const item = document.createElement("div");
+        item.id = "roomFinding_" + room.room_id + "_" + f.key;
+        item.className = "finding-item " + stMeta.itemCls;
+
+        const itemHead = document.createElement("div");
+        itemHead.className = "artifact-item-head";
+
+        const titleRow = document.createElement("div");
+        titleRow.className = "artifact-title-row";
+
+        const sevPill = document.createElement("span");
+        sevPill.className = "finding-sev-pill " + (isBlk ? "is-blocking" : "is-non-blocking");
+        sevPill.textContent = isBlk ? "Блокер" : "Неблокер";
+
+        const titleEl = document.createElement("span");
+        titleEl.className = "artifact-title";
+        titleEl.textContent = f.title || f.key;
+
+        const keyEl = document.createElement("span");
+        keyEl.className = "artifact-key-pill mono";
+        keyEl.textContent = f.key;
+
+        titleRow.append(sevPill, titleEl, keyEl);
+
+        if (f.location) {
+          const locEl = document.createElement("span");
+          locEl.className = "artifact-loc-pill mono";
+          locEl.textContent = f.location;
+          titleRow.appendChild(locEl);
+        }
+
+        const metaRight = document.createElement("div");
+        metaRight.className = "artifact-meta-right";
+
+        if (f.status === "verified" && f.verified_commit) {
+          const vcChip = document.createElement("span");
+          vcChip.className = "version-chip is-verified mono";
+          vcChip.title = f.verified_commit;
+          vcChip.textContent = "@ " + shortCommitRef(f.verified_commit);
+          metaRight.appendChild(vcChip);
+        } else if (f.status === "addressed" && f.addressed_commit) {
+          const acChip = document.createElement("span");
+          acChip.className = "version-chip is-head mono";
+          acChip.title = f.addressed_commit;
+          acChip.textContent = "@ " + shortCommitRef(f.addressed_commit);
+          metaRight.appendChild(acChip);
+        }
+
+        const stPill = document.createElement("span");
+        stPill.className = stMeta.pillCls;
+        stPill.textContent = stMeta.label;
+        metaRight.appendChild(stPill);
+
+        itemHead.append(titleRow, metaRight);
+        item.appendChild(itemHead);
+
+        if (f.resolution) {
+          const resEl = document.createElement("div");
+          resEl.className = "finding-resolution";
+          resEl.textContent = stMeta.resPrefix + f.resolution;
+          item.appendChild(resEl);
+        }
+
+        list.appendChild(item);
+      });
+
+      card.appendChild(list);
       return card;
     }
 
@@ -7309,7 +7801,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             meta.rightLabel,
             t.summary_next
           );
-          card.append(head, grid);
+          card.appendChild(head);
+          const turnVerBarP = makeTurnVersionMetaNode(t);
+          if (turnVerBarP) card.appendChild(turnVerBarP);
+          card.appendChild(grid);
 
           if (t.details) {
             const detKey = revRoom.room_id + ":" + t.seq;
@@ -7568,6 +8063,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             chHead.append(chLeft, chRight);
             chapter.appendChild(chHead);
 
+            const chVerStrip = makeRoomVersionStrip(revRoom);
+            if (chVerStrip) chapter.appendChild(chVerStrip);
+            const chFindingsBox = makeRoomFindingsBox(revRoom);
+            if (chFindingsBox) chapter.appendChild(chFindingsBox);
+
             const roomInOps = inRoomOpsByRoomId.get(revRoom.room_id) || [];
             chapter.appendChild(
               buildSessionTimelineNode(revRoom, revRoom.turns || [], roomInOps, isClosedChapter, syncAllCommToggleLabel)
@@ -7694,6 +8194,19 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
       secHead.append(secTitle, secRight);
       feedArea.appendChild(secHead);
+
+      const selVerStrip = makeRoomVersionStrip(selRoom);
+      if (selVerStrip) {
+        selVerStrip.style.marginTop = "0";
+        selVerStrip.style.marginBottom = "10px";
+        feedArea.appendChild(selVerStrip);
+      }
+      const selFindingsBox = makeRoomFindingsBox(selRoom);
+      if (selFindingsBox) {
+        selFindingsBox.style.marginTop = "0";
+        selFindingsBox.style.marginBottom = "12px";
+        feedArea.appendChild(selFindingsBox);
+      }
 
       feedArea.appendChild(
         buildSessionTimelineNode(selRoom, turns, singleTabOps, !isLiveSelRoom, syncProjToggleAllLabel)
