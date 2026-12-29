@@ -1570,6 +1570,708 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       line-height: 1.45;
       word-break: break-word;
     }
+
+    /* Outcome-driven project roadmap (/p/<id> and /) */
+    .rm-pills-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .rm-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 11.6px;
+      font-weight: 600;
+      border: 1px solid #283548;
+      background: #151d2c;
+      color: #b7c5d8;
+      max-width: 100%;
+      overflow-wrap: anywhere;
+    }
+    .rm-pill.is-done {
+      background: rgba(63, 185, 80, 0.12);
+      border-color: rgba(63, 185, 80, 0.36);
+      color: #56d364;
+    }
+    .rm-pill.is-focus {
+      background: rgba(88, 166, 255, 0.14);
+      border-color: rgba(88, 166, 255, 0.42);
+      color: #79c0ff;
+    }
+    .rm-pill.is-parallel {
+      background: rgba(45, 212, 191, 0.13);
+      border-color: rgba(45, 212, 191, 0.42);
+      color: #5eead4;
+    }
+    .rm-pill.is-blocked {
+      background: rgba(210, 153, 34, 0.13);
+      border-color: rgba(210, 153, 34, 0.4);
+      color: #e3b341;
+    }
+    .rm-pill.is-sketch {
+      background: rgba(188, 140, 255, 0.12);
+      border-color: rgba(188, 140, 255, 0.36);
+      color: #d2a8ff;
+    }
+    .rm-pill.is-deferred {
+      background: rgba(100, 116, 139, 0.14);
+      border-color: rgba(100, 116, 139, 0.38);
+      color: #94a3b8;
+    }
+    .outcomes-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(min(230px, 100%), 1fr));
+      gap: 11px;
+      margin-bottom: 14px;
+    }
+    .outcome-card {
+      background: #141c2b;
+      border: 1px solid #243247;
+      border-radius: 10px;
+      padding: 11px 13px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 8px;
+      cursor: pointer;
+      min-width: 0;
+      text-align: left;
+    }
+    .outcome-card:hover {
+      border-color: #415a80;
+    }
+    .outcome-card.is-done {
+      background: #111b22;
+      border-color: rgba(63, 185, 80, 0.36);
+    }
+    .outcome-card.is-in-progress {
+      background: #152238;
+      border-color: #58a6ff;
+      box-shadow: 0 0 0 1px rgba(88, 166, 255, 0.24);
+    }
+    .outcome-card.is-ready {
+      background: #122229;
+      border-color: rgba(45, 212, 191, 0.45);
+    }
+    .outcome-card.is-sketch {
+      background: #141827;
+      border-color: rgba(188, 140, 255, 0.38);
+    }
+    .outcome-card.is-deferred {
+      background: #111520;
+      border-color: #232d3f;
+      opacity: 0.88;
+    }
+    .outcome-card.is-selected-outcome {
+      outline: 2px solid #79c0ff;
+      outline-offset: 1px;
+    }
+    .outcome-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .outcome-num {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: #8b9bb4;
+    }
+    .outcome-title {
+      font-size: 13.5px;
+      font-weight: 700;
+      color: #f0f6fc;
+      line-height: 1.32;
+      margin: 4px 0;
+      overflow-wrap: anywhere;
+    }
+    .outcome-result {
+      font-size: 12.2px;
+      color: #b9c7da;
+      line-height: 1.4;
+      overflow-wrap: anywhere;
+    }
+    .outcome-check {
+      font-size: 11.4px;
+      color: #8fa3bf;
+      background: rgba(11, 15, 23, 0.58);
+      border: 1px solid #1f2b3e;
+      border-radius: 7px;
+      padding: 6px 8px;
+      line-height: 1.36;
+      overflow-wrap: anywhere;
+    }
+    .outcome-check-label {
+      color: #9ecbff;
+      font-weight: 600;
+    }
+    .outcome-foot {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .outcome-mini-bar {
+      height: 5px;
+      background: #0b0f17;
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .outcome-mini-fill {
+      height: 100%;
+      border-radius: 999px;
+      background: #58a6ff;
+    }
+    .outcome-mini-fill.is-done {
+      background: #3fb950;
+    }
+    .outcome-mini-fill.is-ready {
+      background: #2dd4bf;
+    }
+    .outcome-stats {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      flex-wrap: wrap;
+      font-size: 11.3px;
+      color: #8b9bb4;
+    }
+    .outcome-stat-parallel {
+      color: #5eead4;
+      font-weight: 650;
+    }
+    .outcome-stat-warn {
+      color: #e3b341;
+      font-weight: 600;
+    }
+    .outcome-stat-sketch {
+      color: #d2a8ff;
+      font-weight: 600;
+    }
+
+    .streams-box {
+      background: #0d131f;
+      border: 1px solid #1e2a3d;
+      border-radius: 10px;
+      padding: 12px 14px;
+      margin-bottom: 14px;
+      min-width: 0;
+    }
+    .streams-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 10px;
+    }
+    .streams-title {
+      font-size: 13.3px;
+      font-weight: 700;
+      color: #e6edf3;
+    }
+    .legend-row {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      font-size: 11.3px;
+      color: #95a5bd;
+    }
+    .legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .lg-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 3px;
+      display: inline-block;
+      flex-shrink: 0;
+    }
+    .lane-row {
+      display: grid;
+      grid-template-columns: 185px minmax(0, 1fr);
+      gap: 12px;
+      align-items: stretch;
+      padding: 9px 0;
+      border-top: 1px solid #182233;
+      min-width: 0;
+    }
+    .lane-row:first-of-type {
+      border-top: none;
+      padding-top: 2px;
+    }
+    .lane-label {
+      background: #121a29;
+      border: 1px solid #202e45;
+      border-radius: 8px;
+      padding: 8px 10px;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      gap: 3px;
+      min-width: 0;
+    }
+    .lane-name {
+      font-size: 12.4px;
+      font-weight: 700;
+      color: #e6edf3;
+      overflow-wrap: anywhere;
+    }
+    .lane-sub {
+      font-size: 11px;
+      color: #9fb0c7;
+      overflow-wrap: anywhere;
+    }
+    .lane-sub.is-done { color: #7ee787; }
+    .lane-sub.is-focus { color: #79c0ff; }
+    .lane-sub.is-teal { color: #5eead4; }
+    .lane-sub.is-amber { color: #e3b341; }
+    .lane-flow {
+      display: flex;
+      align-items: stretch;
+      gap: 8px;
+      flex-wrap: wrap;
+      min-width: 0;
+    }
+    .flow-node {
+      background: #141d2d;
+      border: 1px solid #29384f;
+      border-radius: 8px;
+      padding: 7px 10px;
+      flex: 1 1 185px;
+      min-width: 0;
+      cursor: pointer;
+    }
+    .flow-node:hover {
+      border-color: #476288;
+    }
+    .flow-node.is-done {
+      background: rgba(63, 185, 80, 0.07);
+      border-color: rgba(63, 185, 80, 0.34);
+    }
+    .flow-node.is-in-progress {
+      background: rgba(88, 166, 255, 0.13);
+      border-color: #58a6ff;
+      box-shadow: 0 0 0 1px rgba(88, 166, 255, 0.22);
+    }
+    .flow-node.is-ready {
+      background: rgba(45, 212, 191, 0.11);
+      border-color: #2dd4bf;
+      box-shadow: 0 0 0 1px rgba(45, 212, 191, 0.18);
+    }
+    .flow-node.is-blocked {
+      background: #121722;
+      border-color: #2b3547;
+      border-style: dashed;
+    }
+    .flow-node.is-sketch {
+      background: #141726;
+      border-color: rgba(188, 140, 255, 0.42);
+      border-style: dashed;
+    }
+    .flow-node.is-deferred {
+      background: #10141e;
+      border-color: #242f42;
+      opacity: 0.85;
+    }
+    .fn-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      flex-wrap: wrap;
+      font-size: 11px;
+      margin-bottom: 3px;
+    }
+    .fn-id {
+      font-weight: 700;
+      color: #8b9bb4;
+      overflow-wrap: anywhere;
+    }
+    .fn-state {
+      font-weight: 700;
+      font-size: 10.6px;
+    }
+    .fn-state.st-done { color: #56d364; }
+    .fn-state.st-work { color: #79c0ff; }
+    .fn-state.st-ready { color: #5eead4; }
+    .fn-state.st-wait { color: #e3b341; }
+    .fn-state.st-sketch { color: #d2a8ff; }
+    .fn-state.st-deferred { color: #94a3b8; }
+    .fn-title {
+      font-size: 12.1px;
+      font-weight: 600;
+      color: #e6edf3;
+      line-height: 1.32;
+      overflow-wrap: anywhere;
+    }
+    .fn-dep {
+      margin-top: 4px;
+      font-size: 10.8px;
+      color: #8b9bb4;
+      overflow-wrap: anywhere;
+    }
+
+    .roadmap-steps-box {
+      background: #0e1421;
+      border: 1px solid #1e2a3d;
+      border-radius: 11px;
+      padding: 12px 14px;
+      min-width: 0;
+    }
+    .roadmap-filter-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 11px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid #1e293b;
+    }
+    .roadmap-steps-title {
+      font-size: 13.8px;
+      font-weight: 700;
+      color: #f0f6fc;
+      margin: 0;
+    }
+    .roadmap-filter-chips {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .f-chip {
+      background: #141c2b;
+      border: 1px solid #25344d;
+      color: #9fb0c7;
+      border-radius: 999px;
+      padding: 4px 11px;
+      font-size: 11.8px;
+      font-weight: 600;
+      cursor: pointer;
+      max-width: 100%;
+      overflow-wrap: anywhere;
+      text-align: left;
+    }
+    .f-chip:hover {
+      border-color: #3d567c;
+      color: #e6edf3;
+    }
+    .f-chip.is-active {
+      background: #1c2f4d;
+      border-color: #58a6ff;
+      color: #f0f6fc;
+    }
+    .f-chip.is-outcome-chip {
+      background: #1d2b45;
+      border-color: #79c0ff;
+      color: #d2e9ff;
+    }
+    .roadmap-group-caption {
+      font-size: 11.4px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: #8fa3bf;
+      margin: 10px 0 6px;
+    }
+    .collapsed-done-bar {
+      background: #0e171d;
+      border: 1px solid rgba(63, 185, 80, 0.3);
+      border-radius: 9px;
+      padding: 8px 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      color: #9fb0c7;
+      font-size: 12.2px;
+      margin-bottom: 8px;
+      cursor: pointer;
+      width: 100%;
+      text-align: left;
+    }
+    .collapsed-done-bar.is-waiting-bar {
+      background: #121826;
+      border-color: rgba(210, 153, 34, 0.34);
+      margin-top: 8px;
+      margin-bottom: 0;
+    }
+    .collapsed-done-strong {
+      color: #56d364;
+      font-weight: 700;
+    }
+    .collapsed-wait-strong {
+      color: #e3b341;
+      font-weight: 700;
+    }
+    .step-list {
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+    .step-card {
+      background: #131b2a;
+      border: 1px solid #233148;
+      border-left: 4px solid #3b5275;
+      border-radius: 10px;
+      padding: 10px 13px;
+      min-width: 0;
+    }
+    .step-card.is-done {
+      border-color: rgba(63, 185, 80, 0.34);
+      border-left-color: #3fb950;
+      background: #101920;
+    }
+    .step-card.is-in-progress {
+      border-color: #2f4b73;
+      border-left-color: #58a6ff;
+      background: #141f33;
+    }
+    .step-card.is-ready {
+      border-color: rgba(45, 212, 191, 0.35);
+      border-left-color: #2dd4bf;
+    }
+    .step-card.is-blocked {
+      border-left-color: #d29922;
+      background: #111723;
+    }
+    .step-card.is-sketch {
+      border-left-color: #bc8cff;
+      background: #131826;
+    }
+    .step-card.is-deferred {
+      border-left-color: #64748b;
+      background: #101520;
+      opacity: 0.9;
+    }
+    .step-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 8px;
+    }
+    .step-head-left {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      flex-wrap: wrap;
+      min-width: 0;
+    }
+    .step-id {
+      background: #0b0f17;
+      border: 1px solid #2b3c56;
+      color: #9ecbff;
+      font-weight: 700;
+      font-size: 11.6px;
+      padding: 2px 7px;
+      border-radius: 6px;
+      overflow-wrap: anywhere;
+    }
+    .step-title {
+      font-size: 13.5px;
+      font-weight: 700;
+      color: #f0f6fc;
+      overflow-wrap: anywhere;
+    }
+    .track-tag {
+      font-size: 11px;
+      font-weight: 600;
+      color: #9fb0c7;
+      background: #1a2436;
+      border: 1px solid #2a3a54;
+      padding: 2px 8px;
+      border-radius: 6px;
+      overflow-wrap: anywhere;
+    }
+    .step-deps-row {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex-wrap: wrap;
+      font-size: 11.1px;
+      color: #8fa3bf;
+      min-width: 0;
+    }
+    .dep-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 7px;
+      border-radius: 5px;
+      font-size: 11px;
+      font-weight: 600;
+      background: #0d131f;
+      border: 1px solid #263449;
+      color: #b7c5d8;
+      overflow-wrap: anywhere;
+    }
+    .dep-chip.is-met {
+      border-color: rgba(63, 185, 80, 0.38);
+      color: #7ee787;
+    }
+    .dep-chip.is-wait {
+      border-color: rgba(210, 153, 34, 0.45);
+      color: #e3b341;
+    }
+    .dep-chip.is-art {
+      border-color: rgba(88, 166, 255, 0.4);
+      color: #79c0ff;
+    }
+    .value-check-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 9px;
+    }
+    .vc-box {
+      background: #0c111b;
+      border: 1px solid #1d283a;
+      border-radius: 8px;
+      padding: 8px 10px;
+      min-width: 0;
+    }
+    .vc-box.is-check {
+      border-color: rgba(45, 212, 191, 0.25);
+    }
+    .vc-box.is-evidence {
+      border-color: rgba(63, 185, 80, 0.35);
+      background: #0b1414;
+    }
+    .vc-box.is-defer-reason {
+      border-color: rgba(210, 153, 34, 0.35);
+      background: #13110d;
+    }
+    .vc-label {
+      font-size: 10.8px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: #79c0ff;
+      margin-bottom: 3px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .vc-box.is-check .vc-label { color: #5eead4; }
+    .vc-box.is-evidence .vc-label { color: #56d364; }
+    .vc-box.is-defer-reason .vc-label { color: #e3b341; }
+    .vc-text {
+      font-size: 12.4px;
+      color: #d7e2f0;
+      line-height: 1.42;
+      overflow-wrap: anywhere;
+    }
+    .vc-subcheck {
+      margin-top: 5px;
+      padding-top: 5px;
+      border-top: 1px solid #1b2838;
+      font-size: 11.4px;
+      color: #93a7c2;
+      line-height: 1.36;
+      overflow-wrap: anywhere;
+    }
+
+    .home-roadmap-box {
+      margin-top: 10px;
+      background: #0d131f;
+      border: 1px solid #1e293b;
+      border-radius: 10px;
+      padding: 10px 12px;
+      min-width: 0;
+    }
+    .home-roadmap-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      font-size: 11.6px;
+      color: #9fb0c7;
+      margin-bottom: 8px;
+    }
+    .home-roadmap-head-title {
+      font-weight: 700;
+      color: #dbe7f5;
+    }
+    .milestone-segmented {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 7px;
+      margin-bottom: 8px;
+    }
+    .seg-item {
+      background: #121a29;
+      border: 1px solid #223047;
+      border-radius: 7px;
+      padding: 7px 9px;
+      font-size: 11.4px;
+      min-width: 0;
+    }
+    .seg-item.is-done {
+      border-color: rgba(63, 185, 80, 0.42);
+      background: rgba(63, 185, 80, 0.08);
+    }
+    .seg-item.is-in-progress {
+      border-color: #58a6ff;
+      background: rgba(88, 166, 255, 0.12);
+    }
+    .seg-item.is-ready {
+      border-color: rgba(45, 212, 191, 0.45);
+      background: rgba(45, 212, 191, 0.09);
+    }
+    .seg-item.is-sketch {
+      border-color: rgba(188, 140, 255, 0.4);
+      background: rgba(188, 140, 255, 0.07);
+    }
+    .seg-item.is-deferred {
+      opacity: 0.82;
+    }
+    .seg-top {
+      font-weight: 700;
+      color: #f0f6fc;
+      margin-bottom: 2px;
+      overflow-wrap: anywhere;
+      line-height: 1.3;
+    }
+    .seg-sub {
+      font-size: 10.8px;
+      color: #95a5bd;
+      overflow-wrap: anywhere;
+      line-height: 1.3;
+    }
+    .home-roadmap-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      font-size: 12px;
+      color: #9fb0c7;
+      padding-top: 7px;
+      border-top: 1px solid #1b2638;
+    }
+    .home-roadmap-now {
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+    .home-roadmap-now-strong {
+      color: #e6edf3;
+      font-weight: 650;
+    }
     .review-tabs-bar {
       display: flex;
       align-items: center;
@@ -2088,7 +2790,21 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         padding-top: 10px;
       }
       .create-form-grid,
-      .onboarding-grid {
+      .onboarding-grid,
+      .value-check-grid,
+      .lane-row {
+        grid-template-columns: 1fr;
+      }
+      .milestone-segmented {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+    @media (max-width: 520px) {
+      .flow-node {
+        flex: 1 1 100%;
+      }
+      .outcomes-grid,
+      .milestone-segmented {
         grid-template-columns: 1fr;
       }
     }
@@ -2160,6 +2876,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     const pendingMessageReqIds = new Map();
     const selectedProjectReviewByProject = new Map();
     const projectFeedOrderByProject = new Map();
+    const roadmapFilterByProject = new Map();
+    const roadmapExpandDoneByProject = new Map();
+    const roadmapExpandWaitingByProject = new Map();
     const knownCompletedProjectIds = new Set();
     let authTokenDraft = "";
     let createFormOpen = false;
@@ -2850,6 +3569,194 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       };
     }
 
+    function hasStructuredRoadmap(proj) {
+      if (!proj) return false;
+      if (proj.roadmap_summary && proj.roadmap_summary.has_roadmap === true) return true;
+      return Array.isArray(proj.outcomes) && proj.outcomes.length > 0
+        && Array.isArray(proj.steps) && proj.steps.length > 0;
+    }
+
+    function projectHasPlan(proj) {
+      if (!proj) return false;
+      if (hasStructuredRoadmap(proj)) return true;
+      return (proj.done_items || []).length > 0
+        || (proj.remaining_items || []).length > 0
+        || (proj.deferred_items || []).length > 0;
+    }
+
+    function padStepNum(idx) {
+      const n = Number(idx || 0);
+      return n < 10 ? ("0" + n) : String(n);
+    }
+
+    function normalizeProjectRoadmapView(proj) {
+      const rawOutcomes = Array.isArray(proj && proj.outcomes) ? proj.outcomes : [];
+      const rawSteps = Array.isArray(proj && proj.steps) ? proj.steps : [];
+      const rawArts = Array.isArray(proj && proj.artifacts) ? proj.artifacts : [];
+      const artByKey = new Map();
+      rawArts.forEach((a) => {
+        if (a && a.key) artByKey.set(String(a.key), a);
+      });
+      const producerByArt = new Map();
+      rawSteps.forEach((s) => {
+        (s.produces_artifacts || []).forEach((ak) => {
+          if (ak) producerByArt.set(String(ak), String(s.key));
+        });
+      });
+      const rawStepByKey = new Map();
+      rawSteps.forEach((s) => {
+        if (s && s.key) rawStepByKey.set(String(s.key), s);
+      });
+      const dependentsByKey = new Map();
+      rawSteps.forEach((s) => {
+        if (s && s.key) dependentsByKey.set(String(s.key), []);
+      });
+      rawSteps.forEach((s) => {
+        if (!s || !s.key) return;
+        (s.depends_on || []).forEach((dk) => {
+          if (dependentsByKey.has(String(dk))) {
+            dependentsByKey.get(String(dk)).push(String(s.key));
+          }
+        });
+      });
+
+      const steps = rawSteps.map((s, idx) => {
+        const key = String(s.key || ("s" + (idx + 1)));
+        const st = String(s.status || "planned");
+        const detail = String(s.detail || "detailed");
+        const deps = Array.isArray(s.depends_on) ? s.depends_on.map(String) : [];
+        const reqArts = Array.isArray(s.requires_artifacts) ? s.requires_artifacts.map(String) : [];
+        const prodArts = Array.isArray(s.produces_artifacts) ? s.produces_artifacts.map(String) : [];
+        const unmetSteps = Array.isArray(s.unmet_step_keys)
+          ? s.unmet_step_keys.map(String)
+          : deps.filter((dk) => {
+              const dep = rawStepByKey.get(dk);
+              return !dep || dep.status !== "done";
+            });
+        const defBlockers = Array.isArray(s.deferred_blocker_keys)
+          ? s.deferred_blocker_keys.map(String)
+          : deps.filter((dk) => {
+              const dep = rawStepByKey.get(dk);
+              return Boolean(dep && dep.status === "deferred");
+            });
+        const unmetArts = Array.isArray(s.unmet_artifact_keys)
+          ? s.unmet_artifact_keys.map(String)
+          : reqArts.filter((ak) => {
+              const a = artByKey.get(ak);
+              return !a || (a.status !== "ready" && a.status !== "verified");
+            });
+        const extArts = Array.isArray(s.external_artifact_keys)
+          ? s.external_artifact_keys.map(String)
+          : reqArts.filter((ak) => !producerByArt.has(ak));
+        const unlocks = Array.isArray(s.unlocks_step_keys)
+          ? s.unlocks_step_keys.map(String)
+          : (dependentsByKey.get(key) || []);
+
+        let eff = s.effective_status ? String(s.effective_status) : st;
+        if (!s.effective_status && st === "planned") {
+          if (unmetSteps.length > 0 || unmetArts.length > 0) eff = "blocked";
+          else if (detail === "sketch") eff = "sketch";
+          else eff = "ready";
+        }
+        return {
+          key: key,
+          index: Number(s.index || (idx + 1)),
+          outcome_key: String(s.outcome_key || ""),
+          title: String(s.title || key),
+          status: st,
+          effective_status: eff,
+          detail: detail,
+          track: String(s.track || ""),
+          value: String(s.value || ""),
+          check: String(s.check || ""),
+          evidence: String(s.evidence || ""),
+          defer_reason: String(s.defer_reason || ""),
+          depends_on: deps,
+          requires_artifacts: reqArts,
+          produces_artifacts: prodArts,
+          unmet_step_keys: unmetSteps,
+          deferred_blocker_keys: defBlockers,
+          unmet_artifact_keys: unmetArts,
+          external_artifact_keys: extArts,
+          unlocks_step_keys: unlocks
+        };
+      });
+
+      const outcomes = rawOutcomes.map((o, idx) => {
+        const key = String(o.key || ("o" + (idx + 1)));
+        const artKeys = Array.isArray(o.artifact_keys) ? o.artifact_keys.map(String) : [];
+        const oSteps = steps.filter((s) => s.outcome_key === key);
+        const activeS = oSteps.filter((s) => s.status !== "deferred");
+        const doneCnt = o.done_steps !== undefined ? Number(o.done_steps) : activeS.filter((s) => s.status === "done").length;
+        const activeCnt = o.active_steps !== undefined ? Number(o.active_steps) : activeS.length;
+        const inProgCnt = o.in_progress_steps !== undefined ? Number(o.in_progress_steps) : activeS.filter((s) => s.effective_status === "in_progress").length;
+        const readyCnt = o.ready_steps !== undefined ? Number(o.ready_steps) : activeS.filter((s) => s.effective_status === "ready").length;
+        const blockedCnt = o.blocked_steps !== undefined ? Number(o.blocked_steps) : activeS.filter((s) => s.effective_status === "blocked").length;
+        const sketchReadyCnt = o.sketch_steps !== undefined ? Number(o.sketch_steps) : activeS.filter((s) => s.effective_status === "sketch").length;
+        const sketchTotCnt = o.sketch_total_steps !== undefined ? Number(o.sketch_total_steps) : activeS.filter((s) => s.detail === "sketch").length;
+        const defCnt = o.deferred_steps !== undefined ? Number(o.deferred_steps) : (oSteps.length - activeS.length);
+        const unreadyArts = Array.isArray(o.unready_artifact_keys)
+          ? o.unready_artifact_keys.map(String)
+          : artKeys.filter((ak) => {
+              const a = artByKey.get(ak);
+              return !a || (a.status !== "ready" && a.status !== "verified");
+            });
+        const pct = o.progress_pct !== undefined
+          ? Number(o.progress_pct)
+          : (activeCnt > 0 ? Math.round((doneCnt / activeCnt) * 100) : 0);
+        let status = o.status ? String(o.status) : "blocked";
+        if (!o.status) {
+          if (activeCnt === 0) status = "deferred";
+          else if (doneCnt === activeCnt) status = unreadyArts.length === 0 ? "done" : "awaiting_artifact";
+          else if (inProgCnt > 0 || doneCnt > 0) status = "in_progress";
+          else if (readyCnt > 0) status = "ready";
+          else if (sketchTotCnt === activeCnt) status = "sketch";
+        }
+        return {
+          key: key,
+          index: Number(o.index || (idx + 1)),
+          title: String(o.title || key),
+          result: String(o.result || ""),
+          check: String(o.check || ""),
+          artifact_keys: artKeys,
+          status: status,
+          progress_pct: pct,
+          total_steps: o.total_steps !== undefined ? Number(o.total_steps) : oSteps.length,
+          active_steps: activeCnt,
+          done_steps: doneCnt,
+          in_progress_steps: inProgCnt,
+          ready_steps: readyCnt,
+          blocked_steps: blockedCnt,
+          sketch_steps: sketchReadyCnt,
+          sketch_total_steps: sketchTotCnt,
+          deferred_steps: defCnt,
+          unready_artifact_keys: unreadyArts
+        };
+      });
+
+      const srvSum = (proj && proj.roadmap_summary) || {};
+      const stepsDone = srvSum.steps_done !== undefined ? Number(srvSum.steps_done) : steps.filter((s) => s.status === "done").length;
+      const stepsDef = srvSum.steps_deferred !== undefined ? Number(srvSum.steps_deferred) : steps.filter((s) => s.status === "deferred").length;
+      const activeTotal = Math.max(0, steps.length - stepsDef);
+      const summary = {
+        has_roadmap: outcomes.length > 0 && steps.length > 0,
+        outcomes_total: srvSum.outcomes_total !== undefined ? Number(srvSum.outcomes_total) : outcomes.length,
+        outcomes_done: srvSum.outcomes_done !== undefined ? Number(srvSum.outcomes_done) : outcomes.filter((o) => o.status === "done").length,
+        steps_total: srvSum.steps_total !== undefined ? Number(srvSum.steps_total) : steps.length,
+        steps_done: stepsDone,
+        steps_in_progress: srvSum.steps_in_progress !== undefined ? Number(srvSum.steps_in_progress) : steps.filter((s) => s.effective_status === "in_progress").length,
+        steps_ready: srvSum.steps_ready !== undefined ? Number(srvSum.steps_ready) : steps.filter((s) => s.effective_status === "ready").length,
+        steps_blocked: srvSum.steps_blocked !== undefined ? Number(srvSum.steps_blocked) : steps.filter((s) => s.effective_status === "blocked").length,
+        steps_sketch: srvSum.steps_sketch !== undefined ? Number(srvSum.steps_sketch) : steps.filter((s) => s.effective_status === "sketch").length,
+        steps_deferred: stepsDef,
+        progress_pct: srvSum.progress_pct !== undefined
+          ? Number(srvSum.progress_pct)
+          : (activeTotal > 0 ? Math.round((stepsDone / activeTotal) * 100) : 0)
+      };
+
+      return { outcomes: outcomes, steps: steps, summary: summary, artByKey: artByKey };
+    }
+
     function describeProjectStatus(proj) {
       const dev = proj.developer_client || "Автор";
       const rev = proj.reviewer_client || "";
@@ -2926,9 +3833,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         };
       }
 
-      const hasEmptyPlan = (proj.done_items || []).length === 0
-        && (proj.remaining_items || []).length === 0
-        && (proj.deferred_items || []).length === 0;
+      const hasEmptyPlan = !projectHasPlan(proj);
       if (!proj.developer_client) {
         return {
           tone: "tone-wait",
@@ -4828,9 +5733,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         if (p.phase === "paused" || p.operator_paused) {
           return false;
         }
-        const hasPlan = (p.done_items || []).length > 0
-          || (p.remaining_items || []).length > 0
-          || (p.deferred_items || []).length > 0;
+        const hasPlan = projectHasPlan(p);
         return Boolean(p.developer_client) && hasPlan && Number(p.review_count || 0) > 0;
       }).length;
       const waitingPickupRooms = activeRooms.filter((r) => resolveWorkState(r) === "handed_off").length;
@@ -4841,9 +5744,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         if (p.phase === "paused" || p.operator_paused) {
           return false;
         }
-        const hasPlan = (p.done_items || []).length > 0
-          || (p.remaining_items || []).length > 0
-          || (p.deferred_items || []).length > 0;
+        const hasPlan = projectHasPlan(p);
         return !p.developer_client || !hasPlan || Number(p.review_count || 0) === 0;
       }).length;
 
@@ -5119,8 +6020,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             badge.append(dot, bText, bTime);
             top.append(titleWrap, badge);
 
-            const grid = makeSummaryGrid(sum.leftLabel, sum.leftText, sum.rightLabel, sum.rightText);
-            card.append(top, grid);
+            const summaryNode = hasStructuredRoadmap(proj)
+              ? makeOverviewRoadmapBox(proj)
+              : makeSummaryGrid(sum.leftLabel, sum.leftText, sum.rightLabel, sum.rightText);
+            card.append(top, summaryNode);
 
             const linkedBox = document.createElement("div");
             linkedBox.className = "linked-sessions-box";
@@ -6096,6 +6999,908 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       root.appendChild(workspace);
     }
 
+    function makeRmPill(text, toneCls) {
+      const span = document.createElement("span");
+      span.className = "rm-pill" + (toneCls ? (" " + toneCls) : "");
+      span.textContent = text;
+      return span;
+    }
+
+    function makeOverviewRoadmapBox(proj) {
+      const rm = normalizeProjectRoadmapView(proj);
+      const sum = rm.summary;
+      const activeTotal = Math.max(0, sum.steps_total - sum.steps_deferred);
+
+      const box = document.createElement("div");
+      box.id = "overviewRoadmapBox_" + proj.project_id;
+      box.className = "home-roadmap-box";
+
+      const head = document.createElement("div");
+      head.className = "home-roadmap-head";
+      const hLeft = document.createElement("span");
+      hLeft.className = "home-roadmap-head-title";
+      hLeft.textContent = "Цели по результатам: " + sum.outcomes_done + " из " + sum.outcomes_total
+        + " достигнуто (" + sum.progress_pct + "%)";
+      const hRight = document.createElement("span");
+      hRight.textContent = "Шагов готово: " + sum.steps_done + " из " + activeTotal
+        + (sum.steps_deferred > 0 ? (" · отложено: " + sum.steps_deferred) : "");
+      head.append(hLeft, hRight);
+      box.appendChild(head);
+
+      const segGrid = document.createElement("div");
+      segGrid.id = "overviewOutcomes_" + proj.project_id;
+      segGrid.className = "milestone-segmented";
+      rm.outcomes.forEach((o) => {
+        const seg = document.createElement("div");
+        let cls = "seg-item";
+        let icon = "○";
+        let sub = o.done_steps + " / " + o.active_steps + " (" + o.progress_pct + "%)";
+        if (o.status === "done") {
+          cls += " is-done";
+          icon = "✓";
+          sub = o.done_steps + " / " + o.active_steps + " · достигнута ✓";
+        } else if (o.status === "awaiting_artifact") {
+          icon = "⏳";
+          sub = o.done_steps + " / " + o.active_steps + " · ждёт артефакта";
+        } else if (o.status === "in_progress") {
+          cls += " is-in-progress";
+          icon = "▶";
+          const parts = [o.done_steps + " / " + o.active_steps + " (" + o.progress_pct + "%)"];
+          if (o.in_progress_steps > 0) parts.push(o.in_progress_steps + " в работе");
+          if (o.ready_steps > 0) parts.push("+" + o.ready_steps + " паралл.");
+          sub = parts.join(" · ");
+        } else if (o.status === "ready") {
+          cls += " is-ready";
+          icon = "⇉";
+          sub = o.done_steps + " / " + o.active_steps + " · " + o.ready_steps + " параллельно";
+        } else if (o.status === "sketch") {
+          cls += " is-sketch";
+          icon = "✎";
+          sub = o.done_steps + " / " + o.active_steps + " · набросок (" + o.sketch_total_steps + ")";
+        } else if (o.status === "deferred") {
+          cls += " is-deferred";
+          icon = "—";
+          sub = "отложена (0%)";
+        } else {
+          icon = "⏳";
+          sub = o.done_steps + " / " + o.active_steps + " · ждёт условий"
+            + (o.sketch_total_steps > 0 ? (" · набросков: " + o.sketch_total_steps) : "");
+        }
+        seg.className = cls;
+        const sTop = document.createElement("div");
+        sTop.className = "seg-top";
+        sTop.textContent = icon + " " + o.index + ". " + o.title;
+        const sSub = document.createElement("div");
+        sSub.className = "seg-sub";
+        sSub.textContent = sub;
+        seg.append(sTop, sSub);
+        segGrid.appendChild(seg);
+      });
+      box.appendChild(segGrid);
+
+      const foot = document.createElement("div");
+      foot.className = "home-roadmap-foot";
+      const nowWrap = document.createElement("span");
+      nowWrap.className = "home-roadmap-now";
+
+      const inProgSteps = rm.steps.filter((s) => s.effective_status === "in_progress");
+      const readySteps = rm.steps.filter((s) => s.effective_status === "ready");
+      const sketchSteps = rm.steps.filter((s) => s.effective_status === "sketch");
+      const blockedSteps = rm.steps.filter((s) => s.effective_status === "blocked");
+
+      function setNowLabel(prefix, stepObj, extraCount) {
+        const pSpan = document.createElement("span");
+        pSpan.textContent = prefix;
+        const stSpan = document.createElement("span");
+        stSpan.className = "home-roadmap-now-strong";
+        stSpan.textContent = "#" + padStepNum(stepObj.index) + " " + stepObj.title;
+        nowWrap.append(pSpan, stSpan);
+        if (extraCount > 0) {
+          const tail = document.createElement("span");
+          tail.textContent = " (и ещё " + extraCount + ")";
+          nowWrap.appendChild(tail);
+        }
+      }
+
+      if (inProgSteps.length > 0) {
+        setNowLabel("Сейчас в работе: ", inProgSteps[0], inProgSteps.length - 1);
+      } else if (readySteps.length > 0) {
+        setNowLabel("Готов к старту: ", readySteps[0], readySteps.length - 1);
+      } else if (activeTotal > 0 && sum.steps_done === activeTotal) {
+        nowWrap.textContent = "Все активные шаги проекта выполнены ✓";
+      } else if (sketchSteps.length > 0) {
+        setNowLabel("Ждёт уточнения (sketch): ", sketchSteps[0], sketchSteps.length - 1);
+      } else if (blockedSteps.length > 0) {
+        setNowLabel("Ждёт условий: ", blockedSteps[0], blockedSteps.length - 1);
+      } else {
+        nowWrap.textContent = "Активных шагов нет (перенесены в отложенные)";
+      }
+      foot.appendChild(nowWrap);
+
+      const waitingCnt = sum.steps_blocked + sum.steps_sketch;
+      if (sum.steps_ready > 0) {
+        foot.appendChild(makeRmPill("⇉ Параллельно доступно: " + sum.steps_ready, "is-parallel"));
+      } else if (waitingCnt > 0) {
+        foot.appendChild(makeRmPill("⏳ Ждут условий: " + waitingCnt, "is-blocked"));
+      } else if (sum.outcomes_done > 0) {
+        foot.appendChild(makeRmPill("✓ Вехи закрыты: " + sum.outcomes_done + "/" + sum.outcomes_total, "is-done"));
+      }
+      box.appendChild(foot);
+      return box;
+    }
+
+    function makeRoadmapStepCard(proj, s, stepByKey, outcomeByKey) {
+      const outObj = outcomeByKey.get(s.outcome_key) || null;
+      const outLabel = outObj ? ("Цель " + outObj.index + ": " + outObj.title) : s.outcome_key;
+      const trackLabel = s.track ? (outLabel + " · " + s.track) : outLabel;
+      const devName = proj.developer_client || "Автора";
+
+      const article = document.createElement("article");
+      article.id = "stepCard_" + proj.project_id + "_" + s.key;
+      let cardCls = "step-card";
+      let statePill = null;
+      if (s.effective_status === "done") {
+        cardCls += " is-done";
+        statePill = makeRmPill("✓ Выполнено и проверено", "is-done");
+      } else if (s.effective_status === "in_progress") {
+        cardCls += " is-in-progress";
+        statePill = makeRmPill("▶ В работе у " + devName, "is-focus");
+      } else if (s.effective_status === "ready") {
+        cardCls += " is-ready";
+        statePill = makeRmPill("⇉ Можно параллельно сейчас", "is-parallel");
+      } else if (s.effective_status === "deferred") {
+        cardCls += " is-deferred";
+        statePill = makeRmPill("Отложено", "is-deferred");
+      } else if (s.detail === "sketch") {
+        cardCls += " is-sketch";
+        statePill = makeRmPill(
+          s.effective_status === "sketch"
+            ? "✎ Набросок — уточнить перед стартом"
+            : "✎ Набросок · ждёт условий",
+          "is-sketch"
+        );
+      } else {
+        cardCls += " is-blocked";
+        statePill = makeRmPill("⏳ Ждёт условий", "is-blocked");
+      }
+      article.className = cardCls;
+
+      const head = document.createElement("div");
+      head.className = "step-head";
+
+      const headLeft = document.createElement("div");
+      headLeft.className = "step-head-left";
+      const idSpan = document.createElement("span");
+      idSpan.className = "step-id mono";
+      idSpan.textContent = "#" + padStepNum(s.index) + " · " + s.key;
+      const titleSpan = document.createElement("span");
+      titleSpan.className = "step-title";
+      titleSpan.textContent = s.title;
+      const trackSpan = document.createElement("span");
+      trackSpan.className = "track-tag";
+      trackSpan.textContent = trackLabel;
+      headLeft.append(idSpan, titleSpan, trackSpan, statePill);
+
+      const depsRow = document.createElement("div");
+      depsRow.className = "step-deps-row";
+      const unmetStepSet = new Set(s.unmet_step_keys);
+      const defBlockerSet = new Set(s.deferred_blocker_keys);
+      const unmetArtSet = new Set(s.unmet_artifact_keys);
+      const extArtSet = new Set(s.external_artifact_keys);
+
+      function stepRefLabel(k) {
+        const target = stepByKey.get(k);
+        return target ? ("#" + padStepNum(target.index) + " " + k) : k;
+      }
+
+      s.depends_on.forEach((dk) => {
+        const chip = document.createElement("span");
+        if (!unmetStepSet.has(dk)) {
+          chip.className = "dep-chip is-met";
+          chip.textContent = "✓ после " + stepRefLabel(dk);
+        } else if (defBlockerSet.has(dk)) {
+          chip.className = "dep-chip is-wait";
+          chip.textContent = "⛔ отложен " + stepRefLabel(dk);
+        } else {
+          chip.className = "dep-chip is-wait";
+          chip.textContent = "⏳ ждёт " + stepRefLabel(dk);
+        }
+        depsRow.appendChild(chip);
+      });
+
+      s.requires_artifacts.forEach((ak) => {
+        const chip = document.createElement("span");
+        const extSuffix = extArtSet.has(ak) ? " · внешний" : "";
+        if (!unmetArtSet.has(ak)) {
+          chip.className = "dep-chip is-met";
+          chip.textContent = "✓ 📄 " + ak + extSuffix;
+        } else {
+          chip.className = "dep-chip is-wait";
+          chip.textContent = "⏳ ждёт 📄 " + ak + extSuffix;
+        }
+        depsRow.appendChild(chip);
+      });
+
+      s.produces_artifacts.forEach((ak) => {
+        const chip = document.createElement("span");
+        chip.className = "dep-chip is-art";
+        chip.textContent = "→ выпускает 📄 " + ak;
+        depsRow.appendChild(chip);
+      });
+
+      if (s.unlocks_step_keys.length > 0 && s.produces_artifacts.length === 0) {
+        const chip = document.createElement("span");
+        chip.className = "dep-chip";
+        const labels = s.unlocks_step_keys.map((uk) => {
+          const target = stepByKey.get(uk);
+          const lbl = stepRefLabel(uk);
+          const reqTotal = target ? (target.depends_on.length + target.requires_artifacts.length) : 1;
+          return reqTotal > 1 ? ("условие для " + lbl) : ("разблокирует " + lbl);
+        });
+        chip.textContent = labels.join(", ");
+        depsRow.appendChild(chip);
+      }
+
+      head.append(headLeft, depsRow);
+      article.appendChild(head);
+
+      const vcGrid = document.createElement("div");
+      vcGrid.className = "value-check-grid";
+
+      const valBox = document.createElement("div");
+      valBox.className = "vc-box";
+      const valLab = document.createElement("div");
+      valLab.className = "vc-label";
+      const valLabTxt = document.createElement("span");
+      valLabTxt.textContent = "Ценность для проекта (зачем делаем)";
+      valLab.appendChild(valLabTxt);
+      const valBody = document.createElement("div");
+      valBody.className = "vc-text";
+      valBody.textContent = s.value;
+      valBox.append(valLab, valBody);
+
+      const rightBox = document.createElement("div");
+      const rightLab = document.createElement("div");
+      rightLab.className = "vc-label";
+      const rightLabLeft = document.createElement("span");
+      const rightLabRight = document.createElement("span");
+      const rightBody = document.createElement("div");
+      rightBody.className = "vc-text";
+
+      if (s.effective_status === "done") {
+        rightBox.className = "vc-box is-evidence";
+        rightLabLeft.textContent = "Фактический результат проверки";
+        rightLabRight.textContent = "Зафиксировано";
+        rightBody.textContent = s.evidence || s.check;
+        rightLab.append(rightLabLeft, rightLabRight);
+        rightBox.append(rightLab, rightBody);
+        if (s.evidence && s.check) {
+          const subChk = document.createElement("div");
+          subChk.className = "vc-subcheck";
+          subChk.textContent = "Критерий оценки: " + s.check;
+          rightBox.appendChild(subChk);
+        }
+      } else if (s.effective_status === "deferred") {
+        rightBox.className = "vc-box is-defer-reason";
+        rightLabLeft.textContent = "Причина переноса шага";
+        rightLabRight.textContent = "Отложено";
+        rightBody.textContent = s.defer_reason;
+        rightLab.append(rightLabLeft, rightLabRight);
+        rightBox.append(rightLab, rightBody);
+        if (s.check) {
+          const subChk = document.createElement("div");
+          subChk.className = "vc-subcheck";
+          subChk.textContent = "Критерий оценки: " + s.check;
+          rightBox.appendChild(subChk);
+        }
+      } else {
+        rightBox.className = "vc-box is-check";
+        rightLabLeft.textContent = "Что можно оценить по итогам шага";
+        rightLabRight.textContent = s.detail === "sketch" ? "Ориентир вехи" : "Для валидации";
+        rightBody.textContent = s.check;
+        rightLab.append(rightLabLeft, rightLabRight);
+        rightBox.append(rightLab, rightBody);
+      }
+
+      vcGrid.append(valBox, rightBox);
+      article.appendChild(vcGrid);
+      return article;
+    }
+
+    function populateStructuredRoadmapBody(card, proj) {
+      const rm = normalizeProjectRoadmapView(proj);
+      const outcomes = rm.outcomes;
+      const steps = rm.steps;
+      const sum = rm.summary;
+      const artByKey = rm.artByKey;
+      const pid = proj.project_id;
+      const activeStepsTotal = Math.max(0, sum.steps_total - sum.steps_deferred);
+      const waitingTotal = sum.steps_blocked + sum.steps_sketch;
+
+      const outcomeByKey = new Map();
+      outcomes.forEach((o) => outcomeByKey.set(o.key, o));
+      const stepByKey = new Map();
+      steps.forEach((s) => stepByKey.set(s.key, s));
+
+      let curFilter = roadmapFilterByProject.get(pid) || "overview";
+      if (curFilter.startsWith("outcome:")) {
+        const wantOutKey = curFilter.slice("outcome:".length);
+        if (!outcomeByKey.has(wantOutKey)) {
+          curFilter = "overview";
+          roadmapFilterByProject.set(pid, "overview");
+        }
+      } else if (curFilter === "deferred" && sum.steps_deferred === 0) {
+        curFilter = "overview";
+        roadmapFilterByProject.set(pid, "overview");
+      }
+
+      const head = document.createElement("div");
+      head.className = "map-head";
+      const h2 = document.createElement("h2");
+      h2.className = "map-title";
+      h2.textContent = "Карта проекта · Цели по результатам (" + outcomes.length + ") и шаги (" + steps.length + ")";
+
+      const pillsRow = document.createElement("div");
+      pillsRow.className = "rm-pills-row";
+      pillsRow.appendChild(makeRmPill("✓ Вех закрыто: " + sum.outcomes_done + " / " + sum.outcomes_total, "is-done"));
+      pillsRow.appendChild(makeRmPill("✓ Шагов готово: " + sum.steps_done + " / " + activeStepsTotal + " (" + sum.progress_pct + "%)", "is-done"));
+      pillsRow.appendChild(makeRmPill("▶ В работе: " + sum.steps_in_progress, "is-focus"));
+      pillsRow.appendChild(makeRmPill("⇉ Можно параллельно: " + sum.steps_ready, "is-parallel"));
+      if (waitingTotal > 0) {
+        pillsRow.appendChild(makeRmPill("⏳ Ждут условий: " + waitingTotal, "is-blocked"));
+      }
+      if (sum.steps_deferred > 0) {
+        pillsRow.appendChild(makeRmPill("Отложено: " + sum.steps_deferred, "is-deferred"));
+      }
+      pillsRow.appendChild(makeRmPill("версия v" + (proj.state_version || 1), ""));
+      head.append(h2, pillsRow);
+      card.appendChild(head);
+
+      const barTrack = document.createElement("div");
+      barTrack.className = "map-progress-track";
+      const barFill = document.createElement("div");
+      barFill.className = "map-progress-fill";
+      barFill.style.width = sum.progress_pct + "%";
+      barTrack.appendChild(barFill);
+      card.appendChild(barTrack);
+
+      // 1. Outcome milestones ribbon
+      const outGrid = document.createElement("div");
+      outGrid.id = "projectOutcomesGrid";
+      outGrid.className = "outcomes-grid";
+      outcomes.forEach((o) => {
+        const isSelected = curFilter === ("outcome:" + o.key);
+        const oCard = document.createElement("div");
+        oCard.id = "outcomeCard_" + pid + "_" + o.key;
+        let oCls = "outcome-card";
+        let badgePill = null;
+        let fillCls = "outcome-mini-fill";
+        let rightStatNode = document.createElement("span");
+
+        if (o.status === "done") {
+          oCls += " is-done";
+          badgePill = makeRmPill("✓ Достигнута", "is-done");
+          fillCls += " is-done";
+          rightStatNode.textContent = o.artifact_keys.length > 0 ? "Артефакты ✓" : "Веха закрыта ✓";
+        } else if (o.status === "awaiting_artifact") {
+          badgePill = makeRmPill("⏳ Ждёт артефакта", "is-blocked");
+          rightStatNode.className = "outcome-stat-warn";
+          rightStatNode.textContent = "Ждёт 📄 " + o.unready_artifact_keys.join(", ");
+        } else if (o.status === "in_progress") {
+          oCls += " is-in-progress";
+          badgePill = makeRmPill("▶ В работе", "is-focus");
+          if (o.ready_steps > 0) {
+            rightStatNode.className = "outcome-stat-parallel";
+            rightStatNode.textContent = "⇉ +" + o.ready_steps + " параллельно";
+          } else {
+            rightStatNode.textContent = o.in_progress_steps + " в работе";
+          }
+        } else if (o.status === "ready") {
+          oCls += " is-ready";
+          badgePill = makeRmPill("⇉ Параллельно", "is-parallel");
+          fillCls += " is-ready";
+          rightStatNode.className = "outcome-stat-parallel";
+          rightStatNode.textContent = "⇉ " + o.ready_steps + " доступны сейчас";
+        } else if (o.status === "sketch") {
+          oCls += " is-sketch";
+          badgePill = makeRmPill("✎ Набросок (" + o.sketch_total_steps + ")", "is-sketch");
+          rightStatNode.className = "outcome-stat-sketch";
+          rightStatNode.textContent = "Уточнить перед стартом";
+        } else if (o.status === "deferred") {
+          oCls += " is-deferred";
+          badgePill = makeRmPill("Отложена", "is-deferred");
+          rightStatNode.textContent = "отложено шагов: " + o.deferred_steps;
+        } else {
+          badgePill = makeRmPill("⏳ Ждёт условий", "is-blocked");
+          if (o.sketch_total_steps > 0) {
+            rightStatNode.className = "outcome-stat-sketch";
+            rightStatNode.textContent = "набросков: " + o.sketch_total_steps;
+          } else {
+            rightStatNode.textContent = "ожидает предшественников";
+          }
+        }
+        if (isSelected) {
+          oCls += " is-selected-outcome";
+        }
+        oCard.className = oCls;
+        oCard.addEventListener("click", () => {
+          const targetFilter = "outcome:" + o.key;
+          roadmapFilterByProject.set(pid, curFilter === targetFilter ? "overview" : targetFilter);
+          render();
+        });
+
+        const topWrap = document.createElement("div");
+        const oTop = document.createElement("div");
+        oTop.className = "outcome-top";
+        const oNum = document.createElement("span");
+        oNum.className = "outcome-num";
+        oNum.textContent = "Цель " + o.index + (isSelected ? " · выбран фильтр" : "");
+        oTop.append(oNum, badgePill);
+
+        const oTitle = document.createElement("div");
+        oTitle.className = "outcome-title";
+        oTitle.textContent = o.title;
+
+        const oRes = document.createElement("div");
+        oRes.className = "outcome-result";
+        oRes.textContent = o.result;
+        topWrap.append(oTop, oTitle, oRes);
+
+        const footWrap = document.createElement("div");
+        footWrap.className = "outcome-foot";
+
+        const chkBox = document.createElement("div");
+        chkBox.className = "outcome-check";
+        const chkLbl = document.createElement("span");
+        chkLbl.className = "outcome-check-label";
+        chkLbl.textContent = "Приёмка вехи: ";
+        const chkTxt = document.createElement("span");
+        let artSuffix = "";
+        if (o.artifact_keys.length > 0) {
+          const artLabels = o.artifact_keys.map((ak) => {
+            const art = artByKey.get(ak);
+            const okMark = art && (art.status === "verified" || art.status === "ready") ? " ✓" : "";
+            return "📄 " + ak + okMark;
+          });
+          artSuffix = " · " + artLabels.join(", ");
+        }
+        chkTxt.textContent = o.check + artSuffix;
+        chkBox.append(chkLbl, chkTxt);
+
+        const miniBar = document.createElement("div");
+        miniBar.className = "outcome-mini-bar";
+        const miniFill = document.createElement("div");
+        miniFill.className = fillCls;
+        miniFill.style.width = o.progress_pct + "%";
+        miniBar.appendChild(miniFill);
+
+        const statsRow = document.createElement("div");
+        statsRow.className = "outcome-stats";
+        const leftStat = document.createElement("span");
+        leftStat.textContent = o.active_steps > 0
+          ? (o.done_steps + " / " + o.active_steps + " готово (" + o.progress_pct + "%)"
+            + (o.deferred_steps > 0 ? (" · отл.: " + o.deferred_steps) : ""))
+          : "0 активных (все отложены)";
+        statsRow.append(leftStat, rightStatNode);
+
+        footWrap.append(chkBox, miniBar, statsRow);
+        oCard.append(topWrap, footWrap);
+        outGrid.appendChild(oCard);
+      });
+      card.appendChild(outGrid);
+
+      // 2. Parallel workstreams & dependency lanes
+      const lanesOrder = [];
+      const stepsByLane = new Map();
+      steps.forEach((s) => {
+        const outObj = outcomeByKey.get(s.outcome_key);
+        const laneKey = s.track || (outObj ? ("Цель " + outObj.index + ": " + outObj.title) : "Основной поток");
+        if (!stepsByLane.has(laneKey)) {
+          stepsByLane.set(laneKey, []);
+          lanesOrder.push(laneKey);
+        }
+        stepsByLane.get(laneKey).push(s);
+      });
+
+      const streamsBox = document.createElement("div");
+      streamsBox.id = "projectStreamsBox";
+      streamsBox.className = "streams-box";
+
+      const streamsHead = document.createElement("div");
+      streamsHead.className = "streams-head";
+      const streamsTitle = document.createElement("div");
+      streamsTitle.className = "streams-title";
+      streamsTitle.textContent = "Потоки работ и зависимости (параллельность вычисляется по готовым шагам и артефактам)";
+      const legend = document.createElement("div");
+      legend.className = "legend-row";
+      [
+        ["#3fb950", "Выполнено (" + sum.steps_done + ")"],
+        ["#58a6ff", "В работе (" + sum.steps_in_progress + ")"],
+        ["#2dd4bf", "Доступно параллельно (" + sum.steps_ready + ")"],
+        ["#d29922", "Ждёт условий / набросок (" + waitingTotal + ")"]
+      ].forEach((pair) => {
+        const item = document.createElement("span");
+        item.className = "legend-item";
+        const dot = document.createElement("span");
+        dot.className = "lg-dot";
+        dot.style.background = pair[0];
+        const lbl = document.createElement("span");
+        lbl.textContent = pair[1];
+        item.append(dot, lbl);
+        legend.appendChild(item);
+      });
+      streamsHead.append(streamsTitle, legend);
+      streamsBox.appendChild(streamsHead);
+
+      lanesOrder.forEach((laneKey) => {
+        const laneSteps = stepsByLane.get(laneKey) || [];
+        const laneRow = document.createElement("div");
+        laneRow.className = "lane-row";
+
+        const laneLabel = document.createElement("div");
+        laneLabel.className = "lane-label";
+        const laneName = document.createElement("span");
+        laneName.className = "lane-name";
+        laneName.textContent = "Поток · " + laneKey;
+
+        const laneSub = document.createElement("span");
+        const laneInProg = laneSteps.filter((s) => s.effective_status === "in_progress").length;
+        const laneReady = laneSteps.filter((s) => s.effective_status === "ready").length;
+        const laneDone = laneSteps.filter((s) => s.effective_status === "done").length;
+        const laneExtUnmet = [];
+        laneSteps.forEach((s) => {
+          const extSet = new Set(s.external_artifact_keys);
+          s.unmet_artifact_keys.forEach((ak) => {
+            if (extSet.has(ak) && !laneExtUnmet.includes(ak)) laneExtUnmet.push(ak);
+          });
+        });
+
+        if (laneExtUnmet.length > 0 && laneInProg === 0 && laneReady === 0) {
+          laneSub.className = "lane-sub is-amber";
+          laneSub.textContent = "Внешний вход: 📄 " + laneExtUnmet.join(", ");
+        } else if (laneInProg > 0 && laneReady > 0) {
+          laneSub.className = "lane-sub is-teal";
+          laneSub.textContent = "▶ " + laneInProg + " в работе · ⇉ " + laneReady + " параллельно";
+        } else if (laneInProg > 0) {
+          laneSub.className = "lane-sub is-focus";
+          laneSub.textContent = "▶ " + laneInProg + " в работе";
+        } else if (laneReady > 0) {
+          laneSub.className = "lane-sub is-teal";
+          laneSub.textContent = "⇉ " + laneReady + " доступно параллельно";
+        } else if (laneDone === laneSteps.length && laneDone > 0) {
+          laneSub.className = "lane-sub is-done";
+          laneSub.textContent = "✓ Все шаги потока выполнены";
+        } else {
+          laneSub.className = "lane-sub";
+          laneSub.textContent = "Готово: " + laneDone + " из " + laneSteps.length;
+        }
+        laneLabel.append(laneName, laneSub);
+
+        const laneFlow = document.createElement("div");
+        laneFlow.className = "lane-flow";
+
+        let idxCursor = 0;
+        const leadingDone = [];
+        while (idxCursor < laneSteps.length && laneSteps[idxCursor].effective_status === "done") {
+          leadingDone.push(laneSteps[idxCursor]);
+          idxCursor += 1;
+        }
+        const collapseLeadingDone = leadingDone.length >= 2
+          && (idxCursor < laneSteps.length || leadingDone.length > 3);
+        const renderedLaneSteps = collapseLeadingDone ? laneSteps.slice(idxCursor) : laneSteps;
+
+        if (collapseLeadingDone) {
+          const sumNode = document.createElement("div");
+          sumNode.className = "flow-node is-done";
+          sumNode.addEventListener("click", () => {
+            roadmapFilterByProject.set(pid, "done");
+            render();
+          });
+          const fnTop = document.createElement("div");
+          fnTop.className = "fn-top";
+          const fnId = document.createElement("span");
+          fnId.className = "fn-id mono";
+          fnId.textContent = "#" + padStepNum(leadingDone[0].index) + "–#" + padStepNum(leadingDone[leadingDone.length - 1].index);
+          const fnSt = document.createElement("span");
+          fnSt.className = "fn-state st-done";
+          fnSt.textContent = "✓ Готово (" + leadingDone.length + ")";
+          fnTop.append(fnId, fnSt);
+
+          const fnTitle = document.createElement("div");
+          fnTitle.className = "fn-title";
+          fnTitle.textContent = leadingDone[leadingDone.length - 1].title
+            + (leadingDone.length > 1 ? (" (и ещё " + (leadingDone.length - 1) + ")") : "");
+
+          const prodInDone = [];
+          leadingDone.forEach((ds) => {
+            ds.produces_artifacts.forEach((ak) => {
+              if (!prodInDone.includes(ak)) prodInDone.push(ak);
+            });
+          });
+          sumNode.append(fnTop, fnTitle);
+          if (prodInDone.length > 0) {
+            const fnDep = document.createElement("div");
+            fnDep.className = "fn-dep";
+            fnDep.textContent = "Выпущено: ✓ 📄 " + prodInDone.join(", ");
+            sumNode.appendChild(fnDep);
+          }
+          laneFlow.appendChild(sumNode);
+        }
+
+        renderedLaneSteps.forEach((s) => {
+          const node = document.createElement("div");
+          let nCls = "flow-node";
+          let stCls = "fn-state";
+          let stText = "";
+          let depText = "";
+
+          if (s.effective_status === "done") {
+            nCls += " is-done";
+            stCls += " st-done";
+            stText = "✓ Готово";
+            depText = s.produces_artifacts.length > 0
+              ? ("Выпущено: ✓ 📄 " + s.produces_artifacts.join(", "))
+              : "Проверено ✓";
+          } else if (s.effective_status === "in_progress") {
+            nCls += " is-in-progress";
+            stCls += " st-work";
+            stText = "▶ В работе";
+            const metRefs = s.depends_on.map((dk) => {
+              const t = stepByKey.get(dk);
+              return t ? ("#" + padStepNum(t.index)) : dk;
+            }).concat(s.requires_artifacts.map((ak) => "📄 " + ak));
+            depText = metRefs.length > 0 ? ("Опора: ✓ " + metRefs.join(", ")) : "Активный шаг";
+          } else if (s.effective_status === "ready") {
+            nCls += " is-ready";
+            stCls += " st-ready";
+            stText = "⇉ Параллельно";
+            const readyRefs = s.depends_on.map((dk) => {
+              const t = stepByKey.get(dk);
+              return t ? ("#" + padStepNum(t.index)) : dk;
+            }).concat(s.requires_artifacts.map((ak) => "📄 " + ak));
+            depText = readyRefs.length > 0
+              ? ("Условия готовы: ✓ " + readyRefs.join(", "))
+              : "Готов к параллельному старту";
+          } else if (s.effective_status === "deferred") {
+            nCls += " is-deferred";
+            stCls += " st-deferred";
+            stText = "Отложено";
+            depText = s.defer_reason;
+          } else {
+            const isSk = s.detail === "sketch";
+            nCls += isSk ? " is-sketch" : " is-blocked";
+            stCls += isSk ? " st-sketch" : " st-wait";
+            stText = s.effective_status === "sketch"
+              ? "✎ Набросок"
+              : (isSk ? "✎ Набросок · ждёт" : "⏳ Ждёт условий");
+            const extSet = new Set(s.external_artifact_keys);
+            const waitParts = s.unmet_step_keys.map((uk) => {
+              const t = stepByKey.get(uk);
+              return t ? ("#" + padStepNum(t.index)) : uk;
+            }).concat(s.unmet_artifact_keys.map((ak) => {
+              return "📄 " + ak + (extSet.has(ak) ? " (внешний)" : "");
+            }));
+            depText = waitParts.length > 0
+              ? ("Ждёт: " + waitParts.join(", "))
+              : "Уточнить детали шага до detailed";
+          }
+
+          node.className = nCls;
+          node.addEventListener("click", () => {
+            roadmapFilterByProject.set(pid, "outcome:" + s.outcome_key);
+            render();
+          });
+
+          const fnTop = document.createElement("div");
+          fnTop.className = "fn-top";
+          const fnId = document.createElement("span");
+          fnId.className = "fn-id mono";
+          fnId.textContent = "#" + padStepNum(s.index) + " · " + s.key;
+          const fnSt = document.createElement("span");
+          fnSt.className = stCls;
+          fnSt.textContent = stText;
+          fnTop.append(fnId, fnSt);
+
+          const fnTitle = document.createElement("div");
+          fnTitle.className = "fn-title";
+          fnTitle.textContent = s.title;
+          node.append(fnTop, fnTitle);
+          if (depText) {
+            const fnDep = document.createElement("div");
+            fnDep.className = "fn-dep";
+            fnDep.textContent = depText;
+            node.appendChild(fnDep);
+          }
+          laneFlow.appendChild(node);
+        });
+
+        laneRow.append(laneLabel, laneFlow);
+        streamsBox.appendChild(laneRow);
+      });
+      card.appendChild(streamsBox);
+
+      // 3. Step cards with interactive filter chips (`value`, `check`, `evidence`, `defer_reason`)
+      const stepsBox = document.createElement("div");
+      stepsBox.id = "projectStepsSection";
+      stepsBox.className = "roadmap-steps-box";
+
+      const doneOnly = steps.filter((s) => s.effective_status === "done");
+      const focusAndReady = steps.filter((s) => s.effective_status === "in_progress" || s.effective_status === "ready");
+      const readyOnly = steps.filter((s) => s.effective_status === "ready");
+      const waitingOnly = steps.filter((s) => s.effective_status === "blocked" || s.effective_status === "sketch");
+      const deferredOnly = steps.filter((s) => s.effective_status === "deferred");
+
+      const filterBar = document.createElement("div");
+      filterBar.id = "roadmapFilterBar";
+      filterBar.className = "roadmap-filter-bar";
+
+      const stepsHeading = document.createElement("h3");
+      stepsHeading.className = "roadmap-steps-title";
+      stepsHeading.textContent = "Шаги проекта (" + steps.length + "): ценность для проекта, проверка и результат";
+
+      const chipsWrap = document.createElement("div");
+      chipsWrap.className = "roadmap-filter-chips";
+      const chipDefs = [
+        { id: "overview", label: "Обзор по ходу пьесы" },
+        { id: "focus", label: "Фокус и параллельные (" + focusAndReady.length + ")" },
+        { id: "ready", label: "⇉ Можно параллельно (" + readyOnly.length + ")" },
+        { id: "waiting", label: "⏳ Ждут условий (" + waitingOnly.length + ")" },
+        { id: "done", label: "✓ Выполнено (" + doneOnly.length + ")" }
+      ];
+      if (deferredOnly.length > 0) {
+        chipDefs.push({ id: "deferred", label: "Отложено (" + deferredOnly.length + ")" });
+      }
+      chipDefs.push({ id: "all", label: "Все шаги (" + steps.length + ")" });
+
+      chipDefs.forEach((c) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.id = "roadmapFilterBtn_" + c.id;
+        btn.className = "f-chip" + (curFilter === c.id ? " is-active" : "");
+        btn.textContent = c.label;
+        btn.addEventListener("click", () => {
+          roadmapFilterByProject.set(pid, c.id);
+          render();
+        });
+        chipsWrap.appendChild(btn);
+      });
+
+      if (curFilter.startsWith("outcome:")) {
+        const selOut = outcomeByKey.get(curFilter.slice("outcome:".length));
+        const clearBtn = document.createElement("button");
+        clearBtn.type = "button";
+        clearBtn.id = "roadmapFilterBtn_clearOutcome";
+        clearBtn.className = "f-chip is-active is-outcome-chip";
+        clearBtn.textContent = "Веха " + (selOut ? (selOut.index + ": " + selOut.title) : "") + " ×";
+        clearBtn.addEventListener("click", () => {
+          roadmapFilterByProject.set(pid, "overview");
+          render();
+        });
+        chipsWrap.appendChild(clearBtn);
+      }
+
+      filterBar.append(stepsHeading, chipsWrap);
+      stepsBox.appendChild(filterBar);
+
+      function buildStepListNode(items) {
+        const listNode = document.createElement("div");
+        listNode.className = "step-list";
+        items.forEach((item) => {
+          listNode.appendChild(makeRoadmapStepCard(proj, item, stepByKey, outcomeByKey));
+        });
+        return listNode;
+      }
+
+      if (curFilter === "overview") {
+        const expandDone = Boolean(roadmapExpandDoneByProject.get(pid));
+        if (doneOnly.length > 1) {
+          const shownDone = expandDone ? doneOnly : doneOnly.slice(-1);
+          const collapsedCount = doneOnly.length - shownDone.length;
+          const toggleDoneBtn = document.createElement("button");
+          toggleDoneBtn.type = "button";
+          toggleDoneBtn.id = "toggleDoneStepsBtn_" + pid;
+          toggleDoneBtn.className = "collapsed-done-bar";
+
+          const leftWrap = document.createElement("span");
+          const stSpan = document.createElement("span");
+          stSpan.className = "collapsed-done-strong";
+          stSpan.textContent = "✓ Выполнено шагов: " + doneOnly.length + " из " + activeStepsTotal;
+          const restSpan = document.createElement("span");
+          const lastDone = doneOnly[doneOnly.length - 1];
+          restSpan.textContent = collapsedCount > 0
+            ? (" — свёрнуто " + collapsedCount + " ранних шагов, ниже показан последний закрытый шаг #" + padStepNum(lastDone.index) + " с результатом проверки")
+            : (" — показаны все " + doneOnly.length + " выполненных шагов");
+          leftWrap.append(stSpan, restSpan);
+
+          const togglePill = makeRmPill(
+            collapsedCount > 0 ? "Показать все выполненные ▾" : "Свернуть ранние ▴",
+            ""
+          );
+          toggleDoneBtn.append(leftWrap, togglePill);
+          toggleDoneBtn.addEventListener("click", () => {
+            roadmapExpandDoneByProject.set(pid, !expandDone);
+            render();
+          });
+          stepsBox.appendChild(toggleDoneBtn);
+          stepsBox.appendChild(buildStepListNode(shownDone));
+        } else if (doneOnly.length === 1) {
+          const capD = document.createElement("div");
+          capD.className = "roadmap-group-caption";
+          capD.textContent = "Выполнено (1)";
+          stepsBox.append(capD, buildStepListNode(doneOnly));
+        }
+
+        if (focusAndReady.length > 0) {
+          const capF = document.createElement("div");
+          capF.className = "roadmap-group-caption";
+          capF.textContent = "Сейчас в работе и доступны параллельно (" + focusAndReady.length + ")";
+          stepsBox.append(capF, buildStepListNode(focusAndReady));
+        }
+
+        if (waitingOnly.length > 0) {
+          const expandWait = Boolean(roadmapExpandWaitingByProject.get(pid));
+          const shownWait = (expandWait || waitingOnly.length <= 4) ? waitingOnly : waitingOnly.slice(0, 4);
+          const hiddenWait = waitingOnly.length - shownWait.length;
+          const capW = document.createElement("div");
+          capW.className = "roadmap-group-caption";
+          capW.textContent = "Ожидают условий и черновые наброски (" + waitingOnly.length + ")";
+          stepsBox.append(capW, buildStepListNode(shownWait));
+          if (waitingOnly.length > 4) {
+            const toggleWaitBtn = document.createElement("button");
+            toggleWaitBtn.type = "button";
+            toggleWaitBtn.id = "toggleWaitingStepsBtn_" + pid;
+            toggleWaitBtn.className = "collapsed-done-bar is-waiting-bar";
+            const wLeft = document.createElement("span");
+            const wStrong = document.createElement("span");
+            wStrong.className = "collapsed-wait-strong";
+            wStrong.textContent = hiddenWait > 0
+              ? ("Свёрнуто ещё " + hiddenWait + " ожидающих шагов")
+              : ("Показаны все " + waitingOnly.length + " ожидающих шагов");
+            wLeft.appendChild(wStrong);
+            const wPill = makeRmPill(
+              hiddenWait > 0 ? ("Показать все ожидающие (" + waitingOnly.length + ") ▾") : "Свернуть дальние шаги ▴",
+              ""
+            );
+            toggleWaitBtn.append(wLeft, wPill);
+            toggleWaitBtn.addEventListener("click", () => {
+              roadmapExpandWaitingByProject.set(pid, !expandWait);
+              render();
+            });
+            stepsBox.appendChild(toggleWaitBtn);
+          }
+        }
+
+        if (deferredOnly.length > 0) {
+          const capDef = document.createElement("div");
+          capDef.className = "roadmap-group-caption";
+          capDef.textContent = "Отложено с причиной (" + deferredOnly.length + ")";
+          stepsBox.append(capDef, buildStepListNode(deferredOnly));
+        }
+      } else {
+        let filteredSteps = steps;
+        if (curFilter === "focus") filteredSteps = focusAndReady;
+        else if (curFilter === "ready") filteredSteps = readyOnly;
+        else if (curFilter === "waiting") filteredSteps = waitingOnly;
+        else if (curFilter === "done") filteredSteps = doneOnly;
+        else if (curFilter === "deferred") filteredSteps = deferredOnly;
+        else if (curFilter.startsWith("outcome:")) {
+          const targetOutKey = curFilter.slice("outcome:".length);
+          filteredSteps = steps.filter((s) => s.outcome_key === targetOutKey);
+        }
+
+        if (filteredSteps.length === 0) {
+          const emptyMsg = document.createElement("div");
+          emptyMsg.className = "section-sub";
+          emptyMsg.textContent = "В выбранном фильтре шагов сейчас нет.";
+          stepsBox.appendChild(emptyMsg);
+        } else {
+          stepsBox.appendChild(buildStepListNode(filteredSteps));
+        }
+      }
+
+      card.appendChild(stepsBox);
+    }
+
     function makeProjectMapCard(proj) {
       const doneItems = proj.done_items || [];
       const remItems = proj.remaining_items || [];
@@ -6152,6 +7957,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           goalBox.appendChild(specDet);
         }
         card.appendChild(goalBox);
+      }
+
+      if (hasStructuredRoadmap(proj)) {
+        populateStructuredRoadmapBody(card, proj);
+        return card;
       }
 
       const head = document.createElement("div");
@@ -8128,9 +9938,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           if (structuralBlocks.length > 0) {
             waitCard.style.marginTop = "14px";
           }
-          const projHasPlan = (proj.done_items || []).length > 0
-            || (proj.remaining_items || []).length > 0
-            || (proj.deferred_items || []).length > 0;
+          const projHasPlan = projectHasPlan(proj);
           if (!proj.developer_client) {
             waitCard.textContent = "Связанные сессии ревью пока не открывались — подключи чаты автора и ревьюера по постоянной ссылке /p/" + proj.project_id + ".";
           } else if (!projHasPlan) {

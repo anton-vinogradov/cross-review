@@ -6,7 +6,9 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
+import subprocess
 import tempfile
 from typing import Any
 from unittest.mock import patch
@@ -16,6 +18,7 @@ from tests.helpers import SwappableServerHarness
 from xreview import cli
 from xreview.client import RemoteAPIError, ReviewClient
 from xreview.store import ReviewStore
+from xreview.ui import DASHBOARD_HTML
 
 
 def _sample_artifacts(*, api_status: str = "in_progress", ext_status: str = "planned") -> list[dict[str, Any]]:
@@ -2088,6 +2091,577 @@ class ProjectRoadmapStoreAndApiTest(unittest.TestCase):
             p3 = harness.store.create_project(payload_omitted_stage)
             self.assertEqual(p3["project_id"], p1["project_id"])
             self.assertEqual(p3["current_stage"], "Check list")
+
+            # Also verify legacy `send` (`add_turn`) with explicit `subtask=""` vs omitted `subtask` (Turn #6 note):
+            client = harness.client(harness.admin_token)
+            rev = client.start_project_review(
+                p1["project_id"],
+                room_id="r-clear-sub",
+                expected_state_version=p1["state_version"],
+                done_items=[],
+                remaining_items=["Write code", "Test"],
+                subtask="Active subtask",
+                summary_primary="Open",
+                summary_next="Review",
+            )
+            self.assertEqual(rev["project"]["current_stage"], "Active subtask")
+            client.send_project_turn(
+                p1["project_id"],
+                room_id="r-clear-sub",
+                actor="reviewer",
+                expected_turn_seq=1,
+                action="return",
+                summary_primary="Return",
+                summary_next="Update map",
+            )
+            # Omitted `subtask` preserves `current_stage`:
+            omitted_turn = client.send_project_turn(
+                p1["project_id"],
+                room_id="r-clear-sub",
+                actor="author",
+                expected_turn_seq=2,
+                expected_state_version=rev["project"]["state_version"],
+                done_items=["Write code"],
+                remaining_items=["Test"],
+                summary_primary="Omitted subtask keeps stage",
+                summary_next="Return again",
+            )
+            self.assertEqual(omitted_turn["project"]["current_stage"], "Active subtask")
+            self.assertEqual(omitted_turn["room"]["subtask"], "Active subtask")
+
+            client.send_project_turn(
+                p1["project_id"],
+                room_id="r-clear-sub",
+                actor="reviewer",
+                expected_turn_seq=3,
+                action="return",
+                summary_primary="Return 2",
+                summary_next="Clear subtask explicitly",
+            )
+            # Explicit `subtask=""` without `current_stage` clears both `room.subtask` and `project.current_stage`:
+            cleared_turn = client.send_project_turn(
+                p1["project_id"],
+                room_id="r-clear-sub",
+                actor="author",
+                expected_turn_seq=4,
+                expected_state_version=omitted_turn["project"]["state_version"],
+                done_items=["Write code"],
+                remaining_items=["Test"],
+                subtask="",
+                summary_primary="Explicit empty subtask clears both",
+                summary_next="Review",
+            )
+            self.assertEqual(cleared_turn["room"]["subtask"], "")
+            self.assertEqual(cleared_turn["project"]["current_stage"], "")
+
+    def test_dashboard_ui_renders_structured_roadmap_filters_collapsing_and_sse_updates_in_node_vm(
+        self,
+    ) -> None:
+        """Stage 3: DASHBOARD_HTML renders structured outcomes, parallel lanes, step cards, filters, collapsing, SSE updates, and legacy fallback."""
+        node_bin = shutil.which("node")
+        if node_bin is None:
+            self.skipTest("node is not installed")
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp_dir = Path(tmp_str)
+            harness = SwappableServerHarness(tmp_dir / "ui_roadmap.sqlite3")
+            self.addCleanup(harness.close)
+            client = harness.client(harness.admin_token)
+
+            # 1. Create a structured project exercising all 7 outcome states & 6 effective step states + >1 done + >4 waiting:
+            artifacts = [
+                {"key": "art-ready", "title": "Ready foundation", "status": "ready", "summary": "Verified spec."},
+                {"key": "art-unready", "title": "Pending migration", "status": "in_progress", "summary": "WIP SQL."},
+                {"key": "art-ext", "title": "External stand token", "status": "planned", "summary": "External input."},
+            ]
+            outcomes = [
+                {"key": "o-done", "title": "Базовый контракт", "result": "Контракт зафиксирован.", "check": "R1, R2 зелёные.", "artifact_keys": ["art-ready"]},
+                {"key": "o-await", "title": "Миграция схемы", "result": "Схема применена.", "check": "R3 готов.", "artifact_keys": ["art-unready"]},
+                {"key": "o-work", "title": "Ядро обработчика", "result": "Запросы идемпотентны.", "check": "R4, R5 пройдены."},
+                {"key": "o-ready", "title": "Параллельный аудит", "result": "Аудит включён.", "check": "R6 проверен."},
+                {"key": "o-sketch", "title": "Наблюдаемость", "result": "Метрики экспортируются.", "check": "R7 на графике."},
+                {"key": "o-blocked", "title": "Выкатка на стенд", "result": "Стенд обновлён.", "check": "R8, R9, R10 на стенде."},
+                {"key": "o-def", "title": "Экспорт в архив", "result": "Холодный архив.", "check": "R11 во второй волне."},
+            ]
+            steps = [
+                {
+                    "key": "s1",
+                    "outcome_key": "o-done",
+                    "track": "Хранилище",
+                    "title": "Спецификация ключей",
+                    "status": "done",
+                    "value": "Фиксирует формат ключа.",
+                    "check": "R1 покрыт.",
+                    "evidence": "Согласовано в Сессии № 1 (R1).",
+                    "produces_artifacts": ["art-ready"],
+                },
+                {
+                    "key": "s2",
+                    "outcome_key": "o-done",
+                    "track": "Хранилище",
+                    "title": "Индекс уникальности",
+                    "status": "done",
+                    "depends_on": ["s1"],
+                    "value": "Запрещает дубли на уровне SQLite.",
+                    "check": "R2 покрыт тестом индекса.",
+                    "evidence": "14 тестов индекса OK (R2).",
+                },
+                {
+                    "key": "s3",
+                    "outcome_key": "o-await",
+                    "track": "Хранилище",
+                    "title": "Черновая таблица миграции",
+                    "status": "done",
+                    "depends_on": ["s2"],
+                    "value": "Создаёт таблицу квитанций.",
+                    "check": "R3 таблица создана.",
+                    "evidence": "DDL выполнен, ждёт перевода артефакта в ready.",
+                },
+                {
+                    "key": "s4",
+                    "outcome_key": "o-work",
+                    "track": "Хранилище",
+                    "title": "Обработчик POST /charge",
+                    "status": "in_progress",
+                    "depends_on": ["s2"],
+                    "requires_artifacts": ["art-ready"],
+                    "value": "Исключает двойное списание.",
+                    "check": "R4 идемпотентный повтор.",
+                },
+                {
+                    "key": "s5",
+                    "outcome_key": "o-work",
+                    "track": "API",
+                    "title": "Стресс-тест 50 потоков",
+                    "status": "planned",
+                    "depends_on": ["s2"],
+                    "value": "Проверяет отсутствие гонок.",
+                    "check": "R5 50 параллельных запросов.",
+                },
+                {
+                    "key": "s6",
+                    "outcome_key": "o-ready",
+                    "track": "Аудит",
+                    "title": "Журнал повторных запросов",
+                    "status": "planned",
+                    "requires_artifacts": ["art-ready"],
+                    "value": "Показывает всплески ретраев.",
+                    "check": "R6 запись в audit_log.",
+                },
+                {
+                    "key": "s7",
+                    "outcome_key": "o-sketch",
+                    "track": "Метрики",
+                    "title": "Экспорт счётчика ретраев",
+                    "status": "planned",
+                    "detail": "sketch",
+                    "value": "Даёт видимость в Prometheus.",
+                    "check": "Уточнить лейблы метрики R7.",
+                },
+                {
+                    "key": "s8",
+                    "outcome_key": "o-blocked",
+                    "track": "Стенд",
+                    "title": "Подключение внешнего стенда",
+                    "status": "planned",
+                    "requires_artifacts": ["art-ext"],
+                    "value": "Открывает доступ к интеграционному стенду.",
+                    "check": "R8 соединение со стендом.",
+                },
+                {
+                    "key": "s9",
+                    "outcome_key": "o-blocked",
+                    "track": "Стенд",
+                    "title": "Прогон дымовых тестов стенда",
+                    "status": "planned",
+                    "depends_on": ["s4", "s8"],
+                    "value": "Подтверждает сквозной сценарий.",
+                    "check": "R9 smoke suite.",
+                },
+                {
+                    "key": "s10",
+                    "outcome_key": "o-blocked",
+                    "track": "Стенд",
+                    "title": "Набросок автопереключения трафика",
+                    "status": "planned",
+                    "detail": "sketch",
+                    "depends_on": ["s9"],
+                    "value": "Готовит canary-выкатку.",
+                    "check": "Уточнить пороги отката R10.",
+                },
+                {
+                    "key": "s11",
+                    "outcome_key": "o-blocked",
+                    "track": "Стенд",
+                    "title": "Проверка отката релиза",
+                    "status": "planned",
+                    "depends_on": ["s9"],
+                    "value": "Гарантирует безопасный возврат.",
+                    "check": "R10b тест rollback.",
+                },
+                {
+                    "key": "s12",
+                    "outcome_key": "o-def",
+                    "track": "Архив",
+                    "title": "Выгрузка старых ключей в S3",
+                    "status": "deferred",
+                    "value": "Снижает размер файла БД через год.",
+                    "check": "R11 экспорт старше 90 дней.",
+                    "defer_reason": "Перенесено пользователем во вторую очередь после запуска API.",
+                },
+            ]
+
+            created_struct = client.create_project(
+                title="Платёжный шлюз v2",
+                goal="Идемпотентные списания",
+                goal_spec="## Итог\nНулевые дубли списаний.",
+                project_id="p-struct",
+                room_id="r-struct-1",
+                developer_client="Antigravity",
+                artifacts=artifacts,
+                outcomes=outcomes,
+                steps=steps,
+                initial_turn={"summary_primary": "План готов.", "summary_next": "Проверить карту."},
+            )
+            # Also create a ready-only project (`0` in_progress steps) and a legacy flat-list project:
+            client.create_project(
+                title="Проект без in_progress",
+                goal="Проверить fallback Готов к старту",
+                project_id="p-ready-only",
+                developer_client="Antigravity",
+                outcomes=[{"key": "o1", "title": "Веха 1", "result": "Ок", "check": "Чек"}],
+                steps=[{"key": "k1", "outcome_key": "o1", "title": "Первый готовый шаг", "status": "planned", "value": "Старт", "check": "Тест"}],
+            )
+            client.create_project(
+                title="Короткий плоский проект",
+                goal="Два простых шага",
+                project_id="p-legacy",
+                developer_client="Codex",
+                done_items=["Согласовали схему"],
+                remaining_items=["Дописать тест"],
+            )
+
+            snap_seq, snap_rooms, snap_projects = harness.store.list_dashboard_snapshot()
+            hdrs = {"Accept": "application/json"}
+            if harness.admin_token:
+                hdrs["Authorization"] = f"Bearer {harness.admin_token}"
+            p_struct_wire_before = json.loads(harness.transport("GET", "/api/projects/p-struct", hdrs, None, 5.0)[1])
+            full_struct_project = p_struct_wire_before["project"]
+
+            # Prepare an updated server snapshot after SSE step progress (`s4` -> done, `art-unready` -> ready => `o-await` becomes `done`!):
+            client.send_project_turn(
+                "p-struct",
+                room_id="r-struct-1",
+                actor="reviewer",
+                client_name="Codex",
+                expected_turn_seq=1,
+                expected_state_version=full_struct_project["state_version"],
+                verified_artifact_keys=["art-ready"],
+                action="done",
+                summary_primary="Карта согласована.",
+                summary_next="В разработку.",
+            )
+            client.update_project_progress(
+                "p-struct",
+                actor="author",
+                expected_state_version=full_struct_project["state_version"] + 1,
+                artifacts=[
+                    dict(artifacts[0], status="verified"),
+                    dict(artifacts[1], status="ready"),
+                    artifacts[2],
+                ],
+                step_updates=[
+                    {"key": "s4", "status": "done", "evidence": "POST /charge прошёл 32 теста (R4)."},
+                    {"key": "s5", "status": "in_progress"},
+                ],
+            )
+            p_struct_wire_after = json.loads(harness.transport("GET", "/api/projects/p-struct", hdrs, None, 5.0)[1])
+
+            data_json = json.dumps(
+                {
+                    "initial_snapshot": {
+                        "event_seq": snap_seq,
+                        "rooms": snap_rooms,
+                        "projects": snap_projects,
+                    },
+                    "p_struct_wire_before": p_struct_wire_before,
+                    "p_struct_wire_after": p_struct_wire_after,
+                },
+                ensure_ascii=False,
+            )
+
+            script_start = DASHBOARD_HTML.index("<script>") + len("<script>")
+            script_end = DASHBOARD_HTML.rindex("</script>")
+            ui_js = DASHBOARD_HTML[script_start:script_end]
+
+            ui_file = tmp_dir / "dashboard.js"
+            data_file = tmp_dir / "fixture.json"
+            harness_file = tmp_dir / "run_vm.js"
+            ui_file.write_text(ui_js, encoding="utf-8")
+            data_file.write_text(data_json, encoding="utf-8")
+
+            harness_file.write_text(
+                r"""
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const uiCode = fs.readFileSync(process.argv[2], "utf8");
+const fixture = JSON.parse(fs.readFileSync(process.argv[3], "utf8"));
+
+class Element {
+  constructor(tag) {
+    this.tagName = tag.toUpperCase();
+    this.className = "";
+    this._text = "";
+    this.children = [];
+    this.dataset = {};
+    this.style = {};
+    this.listeners = {};
+    this.open = false;
+    this.value = "";
+    this.id = "";
+    this.disabled = false;
+    const self = this;
+    this.classList = {
+      add(c) {
+        const parts = new Set(self.className.split(/\s+/).filter(Boolean));
+        parts.add(c);
+        self.className = Array.from(parts).join(" ");
+      },
+      remove(c) {
+        self.className = self.className.split(/\s+/).filter(x => x && x !== c).join(" ");
+      }
+    };
+  }
+  set textContent(v) {
+    this._text = String(v ?? "");
+    this.children = [];
+  }
+  get textContent() {
+    if (this.children.length === 0) return this._text;
+    return this._text + this.children.map(c => c.textContent).join(" ");
+  }
+  append(...nodes) { for (const n of nodes) this.children.push(n); }
+  appendChild(n) { this.children.push(n); return n; }
+  replaceChildren(...nodes) { this.children = [...nodes]; this._text = ""; }
+  addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); }
+  click() { for (const fn of (this.listeners.click || [])) fn({ preventDefault() {}, stopPropagation() {} }); }
+  focus() {}
+  setSelectionRange() {}
+  select() {}
+}
+
+const byId = {
+  homeBtn: new Element("button"),
+  navProjectsBtn: new Element("button"),
+  navSessionsBtn: new Element("button"),
+  topCountTag: new Element("span"),
+  topRoomRoles: new Element("span"),
+  ssePill: new Element("span"),
+  sseText: new Element("span"),
+  appRoot: new Element("main"),
+};
+
+let activeES = null;
+class FakeEventSource {
+  constructor(url) { this.url = url; this.handlers = {}; activeES = this; }
+  addEventListener(type, fn) { (this.handlers[type] = this.handlers[type] || []).push(fn); }
+  emit(type, obj) { for (const fn of (this.handlers[type] || [])) fn({ data: JSON.stringify(obj) }); }
+  close() {}
+}
+
+const windowObj = {
+  location: { pathname: "/", origin: "http://example.test:8765" },
+  history: { pushState(_s, _t, url) { windowObj.location.pathname = url; } },
+  listeners: {},
+  addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); }
+};
+
+const documentObj = {
+  title: "",
+  body: new Element("body"),
+  activeElement: null,
+  createElement(tag) { return new Element(tag); },
+  getElementById(id) {
+    if (byId[id]) return byId[id];
+    const stack = [byId.appRoot];
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      if (cur && cur.id === id) return cur;
+      for (const ch of (cur && cur.children || [])) stack.push(ch);
+    }
+    return null;
+  },
+  querySelectorAll() { return []; },
+  execCommand() {}
+};
+documentObj.body.removeChild = function() {};
+
+let currentProjWire = fixture.p_struct_wire_before;
+const fetchHandler = async (url) => {
+  if (url === "/api/auth") {
+    return { ok: true, status: 200, async json() { return { require_read_auth: false, authenticated: true }; } };
+  }
+  if (url.startsWith("/api/projects/p-struct")) {
+    return { ok: true, status: 200, async json() { return currentProjWire; } };
+  }
+  throw new Error("unexpected fetch: " + url);
+};
+
+vm.runInNewContext(uiCode, {
+  window: windowObj,
+  document: documentObj,
+  navigator: { clipboard: { async writeText() {} } },
+  EventSource: FakeEventSource,
+  fetch: (u, o) => fetchHandler(u, o),
+  setInterval: () => 1,
+  clearInterval: () => {},
+  setTimeout: (fn) => { fn(); return 1; },
+  clearTimeout: () => {},
+  encodeURIComponent,
+  decodeURIComponent,
+  Date,
+  Math,
+  JSON,
+  Map,
+  Set,
+  Array,
+  Object,
+  String,
+  Number,
+  Boolean,
+  Promise,
+  RegExp,
+  Error,
+});
+
+function collectIds(prefix) {
+  const found = [];
+  const stack = [byId.appRoot];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (cur && typeof cur.id === "string" && cur.id.startsWith(prefix)) found.push(cur.id);
+    for (const ch of (cur && cur.children || [])) stack.push(ch);
+  }
+  return found.sort();
+}
+
+(async () => {
+  for (let i = 0; i < 12; i++) await Promise.resolve();
+  assert(activeES, "EventSource must connect to /api/events");
+  activeES.emit("snapshot", fixture.initial_snapshot);
+  for (let i = 0; i < 12; i++) await Promise.resolve();
+
+  // A. Verify `/` overview screen renders segmented outcomes for structured projects AND classic summary for legacy projects:
+  const rmBoxStruct = documentObj.getElementById("overviewRoadmapBox_p-struct");
+  assert(rmBoxStruct, "structured project must render overviewRoadmapBox_p-struct");
+  const structTxt = rmBoxStruct.textContent;
+  assert(structTxt.includes("Цели по результатам: 1 из 7 достигнуто"), structTxt);
+  assert(structTxt.includes("✓ 1. Базовый контракт"), structTxt);
+  assert(structTxt.includes("⏳ 2. Миграция схемы"), structTxt);
+  assert(structTxt.includes("▶ 3. Ядро обработчика"), structTxt);
+  assert(structTxt.includes("⇉ 4. Параллельный аудит"), structTxt);
+  assert(structTxt.includes("✎ 5. Наблюдаемость"), structTxt);
+  assert(structTxt.includes("— 7. Экспорт в архив"), structTxt);
+  assert(structTxt.includes("Сейчас в работе:"), structTxt);
+  assert(structTxt.includes("#04 Обработчик POST /charge"), structTxt);
+  assert(structTxt.includes("⇉ Параллельно доступно: 2"), structTxt);
+
+  // Ready-only structured project (`0` in_progress steps) shows `Готов к старту:` instead of claiming nothing is active:
+  const rmBoxReady = documentObj.getElementById("overviewRoadmapBox_p-ready-only");
+  assert(rmBoxReady, "ready-only structured project must render overviewRoadmapBox");
+  assert(rmBoxReady.textContent.includes("Готов к старту:"), rmBoxReady.textContent);
+  assert(rmBoxReady.textContent.includes("#01 Первый готовый шаг"), rmBoxReady.textContent);
+
+  // Legacy project (`p-legacy`) keeps classic 2-column checklist summary without `overviewRoadmapBox`:
+  assert.strictEqual(documentObj.getElementById("overviewRoadmapBox_p-legacy"), null);
+  const legacyCard = documentObj.getElementById("projectCard_p-legacy");
+  assert(legacyCard && legacyCard.textContent.includes("Сделано по проекту (1 из 2)"), legacyCard && legacyCard.textContent);
+
+  // B. Navigate to `/p/p-struct` and verify Outcomes ribbon, Parallel Lanes, and Step Cards:
+  documentObj.getElementById("projectCard_p-struct").click();
+  for (let i = 0; i < 15; i++) await Promise.resolve();
+
+  const outGrid = documentObj.getElementById("projectOutcomesGrid");
+  assert(outGrid, "projectOutcomesGrid must render on /p/p-struct");
+  assert(documentObj.getElementById("outcomeCard_p-struct_o-done").textContent.includes("✓ Достигнута"));
+  assert(documentObj.getElementById("outcomeCard_p-struct_o-await").textContent.includes("⏳ Ждёт артефакта"));
+  assert(documentObj.getElementById("outcomeCard_p-struct_o-await").textContent.includes("art-unready"));
+  assert(documentObj.getElementById("outcomeCard_p-struct_o-work").textContent.includes("⇉ +1 параллельно"));
+  assert(documentObj.getElementById("outcomeCard_p-struct_o-ready").textContent.includes("⇉ Параллельно"));
+  assert(documentObj.getElementById("outcomeCard_p-struct_o-sketch").textContent.includes("✎ Набросок (1)"));
+  // Blocked outcome with a sketch step (`o-blocked`) shows both `⏳ Ждёт условий` and `набросков: 1`:
+  const blockedOutTxt = documentObj.getElementById("outcomeCard_p-struct_o-blocked").textContent;
+  assert(blockedOutTxt.includes("⏳ Ждёт условий") && blockedOutTxt.includes("набросков: 1"), blockedOutTxt);
+  // All-deferred outcome (`o-def`) shows `0 активных (все отложены)` rather than 100% done:
+  const defOutTxt = documentObj.getElementById("outcomeCard_p-struct_o-def").textContent;
+  assert(defOutTxt.includes("Отложена") && defOutTxt.includes("0 активных (все отложены)"), defOutTxt);
+
+  // Parallel lanes: leading 3 done steps in `Хранилище` collapse into `#01–#03` (`✓ Готово (3)`), and external artifact is tagged `(внешний)`:
+  const streamsTxt = documentObj.getElementById("projectStreamsBox").textContent;
+  assert(streamsTxt.includes("#01–#03") && streamsTxt.includes("✓ Готово (3)"), streamsTxt);
+  assert(streamsTxt.includes("Внешний вход: 📄 art-ext") && streamsTxt.includes("(внешний)"), streamsTxt);
+
+  // Default `overview` filter collapses early done steps (showing only latest done `s3` out of `s1,s2,s3`) and waiting steps beyond 4 (`s7..s11` -> 4 shown, 1 hidden):
+  let renderedStepIds = collectIds("stepCard_p-struct_");
+  assert(!renderedStepIds.includes("stepCard_p-struct_s1") && !renderedStepIds.includes("stepCard_p-struct_s2"), renderedStepIds.join(","));
+  assert(renderedStepIds.includes("stepCard_p-struct_s3"), "latest done step s3 must remain visible");
+  assert(!renderedStepIds.includes("stepCard_p-struct_s11"), "5th waiting step s11 must start collapsed");
+  assert(renderedStepIds.includes("stepCard_p-struct_s12"), "deferred step s12 with reason is visible");
+
+  // Check mandatory `value`, `evidence` (on done), `check` (on active/ready), and `defer_reason` (on deferred):
+  assert(documentObj.getElementById("stepCard_p-struct_s3").textContent.includes("Фактический результат проверки"));
+  assert(documentObj.getElementById("stepCard_p-struct_s4").textContent.includes("Ценность для проекта (зачем делаем)"));
+  assert(documentObj.getElementById("stepCard_p-struct_s5").textContent.includes("⇉ Можно параллельно сейчас"));
+  assert(documentObj.getElementById("stepCard_p-struct_s8").textContent.includes("art-ext · внешний"));
+  assert(documentObj.getElementById("stepCard_p-struct_s12").textContent.includes("Причина переноса шага"));
+
+  // Expand early done steps and waiting steps:
+  documentObj.getElementById("toggleDoneStepsBtn_p-struct").click();
+  documentObj.getElementById("toggleWaitingStepsBtn_p-struct").click();
+  renderedStepIds = collectIds("stepCard_p-struct_");
+  assert.strictEqual(renderedStepIds.length, 12, "all 12 steps must be visible when both collapsed groups are expanded");
+
+  // Test filter chips (`ready`, `done`, `deferred`, and click-on-outcome `outcome:o-work` + clear button):
+  documentObj.getElementById("roadmapFilterBtn_ready").click();
+  assert.deepStrictEqual(collectIds("stepCard_p-struct_"), ["stepCard_p-struct_s5", "stepCard_p-struct_s6"]);
+
+  documentObj.getElementById("roadmapFilterBtn_deferred").click();
+  assert.deepStrictEqual(collectIds("stepCard_p-struct_"), ["stepCard_p-struct_s12"]);
+
+  documentObj.getElementById("outcomeCard_p-struct_o-work").click();
+  assert.deepStrictEqual(collectIds("stepCard_p-struct_"), ["stepCard_p-struct_s4", "stepCard_p-struct_s5"]);
+  const clearOutcomeBtn = documentObj.getElementById("roadmapFilterBtn_clearOutcome");
+  assert(clearOutcomeBtn, "outcome filter clear chip must appear");
+  clearOutcomeBtn.click();
+  assert.strictEqual(documentObj.getElementById("roadmapFilterBtn_clearOutcome"), null);
+
+  // C. Live SSE update (`art-unready` -> ready, `s4` -> done, `s5` -> in_progress) promotes `o-await` to `✓ Достигнута`:
+  currentProjWire = fixture.p_struct_wire_after;
+  activeES.emit("room_update", {
+    event_seq: fixture.p_struct_wire_after.project.event_seq,
+    event_type: "project_progress_updated",
+    project: fixture.p_struct_wire_after.project
+  });
+  for (let i = 0; i < 15; i++) await Promise.resolve();
+  assert(documentObj.getElementById("outcomeCard_p-struct_o-await").textContent.includes("✓ Достигнута"));
+  assert(documentObj.getElementById("stepCard_p-struct_s4").textContent.includes("POST /charge прошёл 32 теста (R4)."));
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+""",
+                encoding="utf-8",
+            )
+
+            proc = subprocess.run(
+                [node_bin, str(harness_file), str(ui_file), str(data_file)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"Node VM roadmap UI test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
 
 
 if __name__ == "__main__":

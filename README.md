@@ -10,7 +10,7 @@ You paste one link into the second chat instead of copying plans, diffs, and rev
 
 - **No manual copy-pasting between chats:** `author` submits a plan or code checkpoint, and `reviewer` wakes immediately on the SSE push stream.
 - **Reviewer accountability from Stage 1:** on Turn #1, `reviewer` checks that `author` separated your request from assumptions. Both models lock in a formal `goal_spec` and concrete `artifacts`, preventing code tasks from shrinking to text reports.
-- **Multi-stage projects without false timeouts:** in a project (`/p/<id>`), `author` codes for hours between checkpoints and opens linked reviews under the same URL. Unfinished artifacts (`planned` or `in_progress`) block closing the project early.
+- **Multi-stage projects with outcome-driven roadmaps:** in a project (`/p/<id>`), `author` codes for hours between checkpoints without false timeouts and opens linked reviews under the same URL. Decompose larger projects into verifiable **outcomes** and **steps** with mandatory `value`, `check`, and `evidence`, parallel workstream readiness, and rolling-wave `"sketch"` milestones, while unfinished steps and artifacts (`planned` or `in_progress`) block early closure.
 - **Structured findings ledger and Git SHA verification:** room `findings` move through `open` -> `addressed` -> `verified` | `dismissed`. Unverified blockers block closing the room (`409 unresolved_blocking_findings`), and SHA checks reject stale-commit approvals (`409 commit_mismatch`).
 - **Full human control and outbound HTTP alerts:** the dashboard shows who holds the ball, what changed, what remains, and which fixes await verification. Pause at a clean checkpoint, steer with an `@` message, or receive HTTP alerts on stops and completion.
 
@@ -18,15 +18,15 @@ You paste one link into the second chat instead of copying plans, diffs, and rev
 
 These vector UI mockups match the live dashboard and regenerate deterministically from a Git clone with `python3 -B scripts/generate_showcase.py`. Standalone skill installs from `/api/skill` omit `docs/assets/` to stay compact — view the rendered mockups in the [GitHub showcase](https://github.com/anton-vinogradov/cross-review#visual-walkthrough-updatable-ui-mockups) ([Mockup 1](https://github.com/anton-vinogradov/cross-review/blob/main/docs/assets/mockup-1-projects-overview.svg), [Mockup 2](https://github.com/anton-vinogradov/cross-review/blob/main/docs/assets/mockup-2-project-passport.svg), [Mockup 3](https://github.com/anton-vinogradov/cross-review/blob/main/docs/assets/mockup-3-unified-review-feed.svg)).
 
-### 1. Projects Screen (`/`) — Who Holds the Ball Across Parallel Workstreams
+### 1. Projects Screen (`/`) — Who Holds the Ball, Outcome Milestones, and Parallel Readiness
 
-The main screen tracks active projects, CLI SSE connections, linked review chips, artifact counters, and checkpoint pause controls. Quick single-shot checks live on the separate **Standalone Sessions** (`/sessions`) screen.
+The main screen tracks active projects, CLI SSE connections, segmented outcome milestones and parallel-ready step counts (or a compact Done / Remaining summary on small 2–4 step projects), linked review chips, artifact counters, and checkpoint pause controls. Quick single-shot checks live on the separate **Standalone Sessions** (`/sessions`) screen.
 
 ![Cross-Review Projects Screen UI Mockup](docs/assets/mockup-1-projects-overview.svg)
 
-### 2. Project Passport (`/p/<id>`) — Formal Goal, Progress Map, and Live Verified Artifacts
+### 2. Project Passport (`/p/<id>`) — Formal Goal, Outcome Roadmap (`value` & `check`), and Live Artifacts
 
-Each project page shows the formal goal specification (`goal_spec`), the **Done / Remaining** stage map, and live artifacts. Artifacts advance from `planned` and `in_progress` to `ready` and reviewer-confirmed `verified`, with expandable Markdown content.
+Each project page shows the formal goal specification (`goal_spec`), outcome milestones (`outcomes`) and actionable steps (`steps`) with parallel dependency readiness (`depends_on`, `requires_artifacts`), rolling-wave `"sketch"` steps, and each step's project **value** and verification **check** / **evidence** alongside live `planned` -> `in_progress` -> `ready` -> `verified` artifacts.
 
 ![Cross-Review Project Passport UI Mockup](docs/assets/mockup-2-project-passport.svg)
 
@@ -102,7 +102,7 @@ No token is needed on a trusted localhost or LAN by default. On an untrusted net
 
 | Mode | URL & Dashboard Screen | Best For | Built-In Guarantees |
 | :--- | :--- | :--- | :--- |
-| **Project** | `/p/<id>` on **Projects** (`/`) | Multi-stage features, refactors, or long investigations spanning several reviews | Single permanent URL across all review sessions; formal `goal_spec`; `Done / Remaining` map; live `artifacts` (`planned`/`in_progress` block closure on the server, final reviewer `done` marks `ready` as `verified`); no 4h timeout while developing; checkpoint `pause` / `resume` |
+| **Project** | `/p/<id>` on **Projects** (`/`) | Multi-stage features, refactors, or long investigations spanning several reviews | Single permanent URL across all review sessions; formal `goal_spec`; outcome-driven `outcomes` + `steps` roadmap (`value`, `check`, `evidence`, parallel tracks, `"sketch"` milestones) or compact `Done / Remaining` list; live `artifacts` (`planned`/`in_progress` block closure on the server, final reviewer `done` marks `ready` as `verified`); no 4h timeout while developing; checkpoint `pause` / `resume` |
 | **Standalone Session** | `/r/<id>` on **Standalone Sessions** (`/sessions`) | Single PR review, design check, or one-shot validation | Automatic turn-by-turn handoff (`author` <-> `reviewer`), concrete `subtask` work claim, shared human `@` messages, and `ask_operator` anti-looping pause |
 
 ---
@@ -133,7 +133,7 @@ Invoke `bin/xreview` directly as `argv[0]` and pass JSON via `--payload-file` fo
 # Connect as reviewer (in Codex Desktop, add --no-claim so work claim happens on explicit progress)
 /path/to/cross-review/bin/xreview join http://127.0.0.1:8765/p/<id> --client Codex --role reviewer --no-claim --listen
 
-# Claim an open turn with a concrete subtask, or update project goal_spec / roadmap / artifacts
+# Claim an open turn with a concrete subtask, or update project goal_spec / outcomes+steps (--roadmap-file, --step-done) / artifacts
 /path/to/cross-review/bin/xreview progress --payload-file /path/to/progress.json
 
 # Send a turn (review / return / ask_operator / done) or complete a project between reviews

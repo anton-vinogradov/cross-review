@@ -52,7 +52,7 @@ For `start`, `progress`, `send`, and `message`, write the JSON arguments to a sc
   - **Turn `send`** in an open review: pass `role`, `room` or `project` with `room_id`, `expected_seq`, `seen_operator_msg_id`, `summary`, and `next`. In a project review room (never on a standalone `/r/<id>` room), include `expected_state_version` whenever updating `goal`, `goal_spec`, the roadmap, `artifacts`, `final_review` (`--not-final-review`), or `verified_artifact_keys`.
   - **Project completion** via `send` between reviews: pass `project`, `role`, `action: "complete_project"`, `expected_state_version`, `seen_operator_msg_id`, and `summary` (plus optional final `done_items`, `remaining_items: []`, `deferred_items`). `complete_project` does **not** accept `goal`, `goal_spec`, `artifacts`, `verified_artifact_keys`, `current_stage`, `subtask`, or `final_review` — save any `goal`, `goal_spec`, or `artifacts` changes beforehand via `progress`.
   - **Turn `progress`** on an open turn of your role: pass `role`, `room` or `project` with `room_id`, `expected_seq`, and `subtask`. In a project review room (never on a standalone `/r/<id>` room), add `expected_state_version` when also updating `goal`, `goal_spec`, the roadmap, `artifacts`, or `final_review` (`--not-final-review`). Never pass `seen_operator_msg_id` in `progress`.
-  - **Roadmap and artifact `progress`** between reviews (`phase: "developing"` or `"paused"`): pass `project`, `role: "author"`, `expected_state_version`, and updated `current_stage`, `goal`, `goal_spec`, `artifacts`, `done_items`, `remaining_items`, or `deferred_items`.
+  - **Roadmap and artifact `progress`** between reviews (`phase: "developing"` or `"paused"`): pass `project`, `role: "author"`, `expected_state_version`, and updated `current_stage`, `goal`, `goal_spec`, `artifacts`, structured `outcomes` + `steps` (or incremental `step_updates`), or flat `done_items`, `remaining_items`, `deferred_items`.
 - **Room findings ledger (`findings`) and code version binding (`base_commit`, `head_commit`, `reviewed_commit`, `verification`):**
   - **Findings lifecycle:** `reviewer` opens items with `key`, `severity` (`"blocking"` or `"non_blocking"`), `title`, and optional `location` (`--finding "key::title"`). `author` marks fixes `"addressed"` with a non-empty `resolution` in that update (`--address-finding "key::what changed"`). `reviewer` sets `"verified"` (`--verify-finding key`), reopens (`--reopen-finding "key::reason"`), or sets `"dismissed"` with a non-empty `resolution` (`--dismiss-finding "key::reason"`). Omitted keys keep their stored status. Any `"open"` or `"addressed"` `"blocking"` finding blocks closing the room with `409 unresolved_blocking_findings`. Verifying the last blocker and closing with `"action": "done"` works in one reviewer turn. Pass at most one list source per command (`--findings-file`, JSON `findings`, or JSON `findings_file`). Repeating `--findings-file` or combining two list sources fails before mutation; repeatable item flags add distinct keys only.
   - **Git SHA matching:** for Git code tasks, pass `7..64`-char hex SHAs. Set `base_commit` to the agreed starting commit before the task edits, such as `git merge-base` or the previous release SHA. Set `head_commit` to `author`'s current commit from `git rev-parse HEAD` after committing. Never pass the same SHA to both `base_commit` and `head_commit`, or the diff will show zero changed files. `reviewer` sets `reviewed_commit` to the exact revision checked and tested, and both roles record 1-line check results in `verification`. Symbolic names like `HEAD`, `main`, or tags fail with `HTTP 400`. The server compares `reviewed_commit` against `author`'s latest `head_commit` on `send`, not during `progress`. Confirm findings directly in `send` together with `reviewed_commit`; when SHAs differ, `send` rejects `"status": "verified"`, `verified_artifact_keys`, and `"action": "done"` with `409 commit_mismatch`. Returning remarks (`"action": "return"`) on an older SHA and non-Git tasks continue to work.
@@ -169,6 +169,94 @@ When starting a multi-stage project, create `/p/<id>` **together with Session #1
       ]
     }
     ```
+- **Outcome-driven roadmap for multi-step projects (`outcomes` + `steps`, capability `project_roadmap`):** keep flat `done_items` / `remaining_items` only for small 2–4 stage tasks. When a project spans 5+ steps, parallel workstreams, or staged artifacts (and `X-XReview-Capabilities` / `GET /api/health` advertises `project_roadmap`), decompose `goal_spec` into **outcome milestones (`outcomes`)** and **actionable steps (`steps`)** so the human and `reviewer` can see milestone progress, parallel work, and the value of every step:
+  - **Outcome milestones (`outcomes`: aim for `2..6`, server limit `1..12`):** each outcome describes a verifiable project state (`key`, `title`, `result`, `check`, optional `artifact_keys`), not a code folder like `"Backend"` or `"Tests"`. Every key in `artifact_keys` must exist in `project.artifacts`; until those artifacts reach `"ready"` or `"verified"`, the server holds the outcome in `"awaiting_artifact"` instead of `"done"`. Every outcome must have at least one step (`outcome_key`), or the server returns `HTTP 400`.
+  - **Actionable steps (`steps`: aim for `8..30`, server limit `1..80`) with mandatory `value` and `check`:** each step requires `key`, `outcome_key`, `title`, `value` (*why the project needs this step and what it unlocks*), and `check` (*concrete command, test, or requirement IDs to evaluate*); omitting `value` or `check` returns `HTTP 400`. Optional dependency and stream fields are `track` (lane label in the UI), `depends_on` (prerequisite step keys; cycles or unknown keys return `HTTP 400`), `requires_artifacts` (artifact keys that must reach `"ready"` / `"verified"` before the step unlocks; an artifact with no producer step is shown as an external input), and `produces_artifacts` (at most one step may produce a given artifact key).
+  - **Rolling-wave detail (`detailed` vs `sketch`) and step transitions:** detail near-term milestones (`"detail": "detailed"`, default) and keep distant milestones as rough sketches (`"detail": "sketch"`). A `"sketch"` step cannot move to `"in_progress"` or `"done"` (`HTTP 400`) until `author` refines it to `"detail": "detailed"` with concrete `value`, `check`, and dependencies. Setting `"status": "done"` requires non-empty `evidence` (what was verified and measured); if the step declares `produces_artifacts`, mark those artifacts `"ready"` in the same or an earlier payload (otherwise the server returns `409 artifact_in_use_by_steps`, which also blocks deleting an artifact still referenced by `outcomes` or `steps`). Setting `"status": "deferred"` requires non-empty `defer_reason`. The server derives `effective_status` (`ready | blocked | sketch | in_progress | done | deferred`), parallel readiness, and legacy `done_items` / `remaining_items` / `deferred_items` automatically.
+  - **Full replacement vs incremental `step_updates` and closure guards:** pass `outcomes` + `steps` (in `--payload-file` or `--roadmap-file /path/to/roadmap.json`) on `start`, `progress`, or `send` (with `expected_state_version`) to initialize or restructure the roadmap. Update step statuses incrementally via `"step_updates"` in `--payload-file` or CLI flags `--step-status key=in_progress`, `--step-done "key::evidence"`, and `--step-defer "key::reason"`. While a structured roadmap is active, manual `done_items` / `remaining_items` / `deferred_items` edits without `outcomes` + `steps` or `step_updates` fail with `409 structured_plan_active` (pass `--empty-roadmap` / `"empty_roadmap": true` with manual lists only when intentionally reverting to a flat list). `final_review: true` and `complete_project` require zero `"planned"` / `"in_progress"` steps and at least one `"done"` outcome.
+  - **Migrating an existing flat-list project onto `outcomes` + `steps`:** group fine-grained flat checklist items (for example, 50–100 items) into `2..6` outcomes and `8..30` coherent steps without dropping any requirement. Carry every requirement ID and test obligation from the old items into `steps[*].check` (or `defer_reason` when explicitly deferred), record already completed work as `"status": "done"` with concrete `evidence`, pass an explicit up-to-date `current_stage` so an old flat-list stage label does not remain in the header, and align the migrated roadmap with `reviewer`.
+  - Example structured roadmap initialization and incremental `step_updates` via `progress`:
+    ```json
+    {
+      "project": "http://server:8765/p/prj123",
+      "role": "author",
+      "expected_state_version": 2,
+      "current_stage": "Implementing idempotent charge handler",
+      "outcomes": [
+        {
+          "key": "storage-contract",
+          "title": "Idempotency Storage Contract",
+          "result": "Duplicate keys replay stored receipts without double execution.",
+          "check": "Migration and replay unit tests pass on SQLite.",
+          "artifact_keys": ["goal-and-plan", "sqlite-store"]
+        },
+        {
+          "key": "rollout-readiness",
+          "title": "Concurrency Suite & Rollout",
+          "result": "Parallel retries and production timer are verified.",
+          "check": "50-worker race test and health check pass."
+        }
+      ],
+      "steps": [
+        {
+          "key": "schema-spec",
+          "outcome_key": "storage-contract",
+          "track": "Storage",
+          "title": "Lock idempotency schema and key fingerprint",
+          "status": "done",
+          "value": "Prevents ambiguous retry behaviour across endpoints.",
+          "check": "R1, R2 covered in goal-and-plan artifact.",
+          "evidence": "Aligned in Session #1; R1 and R2 documented.",
+          "produces_artifacts": ["goal-and-plan"]
+        },
+        {
+          "key": "sqlite-migration",
+          "outcome_key": "storage-contract",
+          "track": "Storage",
+          "title": "Implement SQLite table and atomic receipt replay",
+          "status": "in_progress",
+          "depends_on": ["schema-spec"],
+          "requires_artifacts": ["goal-and-plan"],
+          "produces_artifacts": ["sqlite-store"],
+          "value": "Eliminates duplicate writes when client responses drop.",
+          "check": "python3 -m unittest tests/test_store.py passes R3 and R4."
+        },
+        {
+          "key": "race-bench",
+          "outcome_key": "rollout-readiness",
+          "track": "Verification",
+          "title": "Add parallel retry stress test and deploy check",
+          "status": "planned",
+          "detail": "sketch",
+          "depends_on": ["sqlite-migration"],
+          "requires_artifacts": ["sqlite-store"],
+          "value": "Proves lock safety under concurrent retries before release.",
+          "check": "Refine worker matrix after sqlite-store reaches ready."
+        }
+      ]
+    }
+    ```
+    ```json
+    {
+      "project": "http://server:8765/p/prj123",
+      "role": "author",
+      "expected_state_version": 3,
+      "current_stage": "Refining concurrency stress test",
+      "step_updates": [
+        {
+          "key": "sqlite-migration",
+          "status": "done",
+          "evidence": "28 store replay tests pass (R3, R4)."
+        },
+        {
+          "key": "race-bench",
+          "detail": "detailed",
+          "status": "in_progress",
+          "check": "50 concurrent workers yield 1 write and 49 replays (R5)."
+        }
+      ]
+    }
+    ```
 - **Autonomous development between reviews:** once an intermediate review closes, the project enters `phase: "developing"` without the 4-hour partner silence timeout. Update `current_stage`, `goal`, `goal_spec`, the roadmap, and `artifacts` via `bin/xreview progress --payload-file ...` (`project`, `role: "author"`, `expected_state_version`). At each agreed checkpoint, autonomously open the next linked review session with `bin/xreview start --payload-file ...` (`project`, `expected_state_version`, updated `done_items`, `remaining_items`, `artifacts`, `summary`, `next`, `details`). Set `"final_review": true` on the final review (`remaining_items: []` and all artifacts `"ready"` or `"verified"`). Start listening right after `start`: in Antigravity, run `bin/xreview listen --room <project_url> --room-id <room_id> --role author` in the background (`WaitMsBeforeAsync: 500`); in Codex Desktop, set `"listen": true, "claim": false` in the `start` JSON.
 - **Checkpoint project pause and resume (`pause` / `resume`, `operator_paused`):** the user can pause a project via the web UI (`⏸ Пауза у контрольной точки`) or `bin/xreview pause <project_url> [--reason "..."]` and resume it via `▶ Продолжить проект` or `bin/xreview resume <project_url>`:
   - If pause is requested during an open review (`phase: "in_review"`, `operator_paused: true`), finish that active review cleanly to its checkpoint (`"action": "done"`). After `done`, the review room is closed (`ball: "done"`) and the project parks in `phase: "paused"` (do **not** send turn `progress` into the closed room). Even on `final_review: true`, closing the room while paused parks the project at `phase: "paused"` instead of completing it: `reviewer` keeps listening on `/p/<id>`, and once `resume` transitions the project to `phase: "developing"` with `remaining_items: []`, `author` checks the review result and `operator_messages` and completes the project via `send` (`action: "complete_project"`, current `expected_state_version`, `seen_operator_msg_id`) if the goal is achieved.
@@ -186,8 +274,8 @@ Connect as soon as the user pastes a room or project link. In Codex Desktop, pas
 - When an active review already awaits `reviewer`, `join --no-claim --listen` prints `joined` and exits immediately. When `author` is in `"developing"`, the project is `"paused"`, or `author` holds the ball, it prints `joined_waiting_sse` and sleeps on the project SSE stream until the next review opens.
 - As soon as `joined` (with the ball on `reviewer`) or `ball_ready` arrives, read `room` (`latest_turn`, `map_snapshot`), `goal`, `goal_spec`, `artifacts`, and `operator_messages` (use `bin/xreview status <project_url>` to inspect full artifact `content`), then call `bin/xreview progress --payload-file ...` with `room` (`/r/<room_id>`), `expected_seq`, and concrete `subtask`. Leaving a handed-off project review unclaimed without `progress` for 15 minutes triggers `pickup_timeout`.
 - **Mandatory reviewer checklist and artifact verification (project fields apply to `/p/<id>`; in standalone `/r/<id>`, verify deliverables in turn `details` without `verified_artifact_keys`):**
-  1. Stage 1: verify that `author` separated the user's request from assumptions (no unilateral downgrade of a code/PR/ticket task to "report-only"), and check `goal_spec` (expected outcome, completion criteria, scope), target `artifacts`, technical approach, and agreed checkpoints for subsequent reviews.
-  2. Every stage: check alignment with `goal`, `goal_spec`, and any goal/scope updates in `operator_messages`, and inspect `"ready"` artifacts. Before the final review, selectively mark verified `"ready"` artifacts on `"action": "return"` or on an intermediate `"action": "done"` by passing `"verified_artifact_keys": ["key1", ...]` and `"expected_state_version": <project.state_version>` (or repeatable `--verify-artifact <key>`).
+  1. Stage 1 (and flat-to-roadmap migrations): verify that `author` separated the user's request from assumptions (no unilateral downgrade of a code/PR/ticket task to "report-only"), and check `goal_spec` (expected outcome, completion criteria, scope), target `artifacts`, technical approach, and agreed checkpoints for subsequent reviews. For 5+ step projects on a `project_roadmap` server, verify that `outcomes` define verifiable end-states (not vague component names), near-term `steps` specify concrete `value`, `check`, and dependencies (`depends_on`, `requires_artifacts`), and any flat-list migration preserves 1-to-1 coverage of every requirement code and test obligation inside `steps[*].check`.
+  2. Every stage: check alignment with `goal`, `goal_spec`, and any goal/scope updates in `operator_messages`, verify `steps[*].evidence` on completed roadmap steps against actual code/test results, and inspect `"ready"` artifacts. Before the final review, selectively mark verified `"ready"` artifacts on `"action": "return"` or on an intermediate `"action": "done"` by passing `"verified_artifact_keys": ["key1", ...]` and `"expected_state_version": <project.state_version>` (or repeatable `--verify-artifact <key>`).
   3. Intermediate vs final `done`: on an **intermediate** `"action": "done"` (`final_review: false`), omitting `verified_artifact_keys` leaves `"ready"` artifacts as `"ready"`, whereas passing `verified_artifact_keys` (with `expected_state_version`) promotes only the listed `"ready"` keys to `"verified"`. On a **final** `"action": "done"` (`final_review: true` with `remaining_items: []`), the server automatically promotes **all** `"ready"` artifacts to `"verified"` (any explicit `expected_state_version` is strictly validated). Before final `done`, verify that `goal_spec` and every promised artifact are genuinely delivered as one converged solution without unresolved option forks.
 - After closing an intermediate review, keep listening on `/p/<id>` for the next review.
 
@@ -205,7 +293,7 @@ Stop passing the ball and ask the user directly in your own chat when two consec
 - **Codex Desktop:** pass `"listen": true` and `"claim": false` in `send.json` or in `start.json` with an initial turn, or run `<skill-directory>/bin/xreview listen --room <room_or_project_url> --role <author|reviewer> --no-claim`. Keep your current chat turn open until `ball_ready` or `project_completed` arrives.
 - **Acting on `ball_ready` and `project_completed`:** call turn `progress` only when `room.ball` is an open turn for your role (`"reviewer"` or `"developer"`), never on a closed room (`room.ball: "done"`). When `author` wakes on `room.ball: "done"` with `phase: "developing"` (either after an intermediate review or after `resume` following a `final_review: true` review closed while paused), read the review outcome and `operator_messages`: if stages remain, proceed autonomously to the next stage; if `final_review: true` already passed with `remaining_items: []` and the goal is achieved, `author` finishes via `send` (`action: "complete_project"`, `expected_state_version`, `seen_operator_msg_id`) while `reviewer` stays on project `listen` until `project_completed`. When `project_completed` arrives, `project.status` is `"completed"`, or a standalone session reaches `room.ball: "done"`, cross-review is complete.
 - **Recovery before vs after a confirmation receipt and `--fresh-request`:**
-  - **Failed before any receipt printed:** rerun the exact same `start`, `send`, or `message` command — the saved `request_id` journal survives network drops and retry errors (`401`, `409`, `413`, `429`, `5xx`) and replays the receipt without duplicates.
+  - **Failed before any receipt printed:** rerun the exact same `start`, `progress`, `send`, or `message` command — the saved `request_id` journal survives network drops and retry errors (`401`, `409`, `413`, `429`, `5xx`) and replays the receipt without duplicates (for project/roadmap `progress` updates as well as `start`, `send`, and `message`).
   - **On `409 idempotency_key_mismatch`:** inspect the existing object with the runnable `status` command shown in the error (`status http://server:8765/p/<id>`, `status http://server:8765/r/<id>`, or `status --server http://server:8765`). Pass `--fresh-request` (or `"fresh_request": true` in JSON) **only** when intentionally starting a separate new operation in the current session.
   - **One-shot exception for `--fresh-request` retries:** `--fresh-request` (`"fresh_request": true`) discards the current session's saved key before sending. If the response to a command invoked *with* `--fresh-request` is lost before a receipt prints, **retry that command WITHOUT `--fresh-request` and WITHOUT `"fresh_request": true`** so it replays the newly issued key instead of creating a duplicate.
   - **Lost process or `listen_timeout` after the receipt printed:** do **not** rerun `start` or `send`. Check `<skill-directory>/bin/xreview status <url>` once; if the partner has not answered yet (or the project is in `phase: "paused"`), run only `bin/xreview listen`.

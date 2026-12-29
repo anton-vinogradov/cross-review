@@ -1,11 +1,11 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 656" width="1120" height="656" role="img" aria-label="Cross-Review UI Mockup 1 — Projects Overview">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 684" width="1120" height="684" role="img" aria-label="Cross-Review UI Mockup 1 — Projects Overview">
   <title>Cross-Review UI Mockup 1 — Projects Overview</title>
-  <desc>Dark-theme UI mockup of the Projects screen (/) showing active multi-stage projects, who holds the ball, SSE badges, artifact counters, and checkpoint pause controls.</desc>
+  <desc>Dark-theme UI mockup of the Projects screen (/) showing active multi-stage projects, segmented outcome milestones, parallel readiness, who holds the ball, SSE badges, artifact counters, and checkpoint pause controls.</desc>
   <style>
     .sans { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Roboto, Helvetica, Arial, sans-serif; }
     .mono { font-family: ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace; }
   </style>
-  <rect x="0" y="0" width="1120" height="656" rx="16" fill="#0b0f17" stroke="#232f42" stroke-width="1.5"/>
+  <rect x="0" y="0" width="1120" height="684" rx="16" fill="#0b0f17" stroke="#232f42" stroke-width="1.5"/>
   <rect x="1" y="1" width="1118" height="52" rx="15" fill="#0e1420"/>
   <line x1="1" y1="53" x2="1119" y2="53" stroke="#1e293b" stroke-width="1"/>
   <circle cx="24" cy="27" r="5" fill="#ff5f57" opacity="0.85"/>
@@ -35,7 +35,7 @@
   <text x="804" y="89" text-anchor="middle" class="sans" font-size="11" font-weight="600" fill="#f0f6fc">Только активные (2)</text>
   <text x="951" y="89" text-anchor="middle" class="sans" font-size="11" font-weight="600" fill="#8b9bb0">Только завершённые (4)</text>
   <text x="1058" y="89" text-anchor="middle" class="sans" font-size="11" font-weight="600" fill="#8b9bb0">Все (6)</text>
-  <rect x="28" y="118" width="1064" height="264" rx="14" fill="#121824" stroke="#232f42" stroke-width="1.2"/>
+  <rect x="28" y="118" width="1064" height="292" rx="14" fill="#121824" stroke="#232f42" stroke-width="1.2"/>
   <text x="48" y="150" class="sans" font-size="16" font-weight="700" fill="#f0f6fc">Платёжный шлюз: идемпотентные списания</text>
   <rect x="444" y="133" width="92" height="22" rx="11" fill="#141d2c" stroke="#26354d" stroke-width="1"/>
   <text x="490" y="147" text-anchor="middle" class="mono" font-size="11.5" font-weight="600" fill="#9fb0c7">/p/bill-v2</text>
@@ -46,47 +46,54 @@
   <rect x="680" y="136" width="392" height="28" rx="14" fill="#211738" stroke="#5b3b98" stroke-width="1"/>
   <circle cx="694" cy="150" r="4" fill="#bc8cff"/>
   <text x="705" y="154" class="sans" font-size="12" font-weight="600" fill="#d2a8ff">Ревью № 2 · В работе у ревьюера: Codex (03:18)</text>
-  <rect x="48" y="200" width="1024" height="76" rx="10" fill="#0d131f" stroke="#1e293b" stroke-width="1"/>
-  <line x1="560" y1="208" x2="560" y2="268" stroke="#1e293b" stroke-width="1"/>
-  <text x="64" y="220" class="sans" font-size="11" font-weight="600" fill="#8b9bb0">Сделано по проекту (2 из 3)</text>
-  <text x="64" y="241" class="sans" font-size="12.5" fill="#e6edf3">Готова схема ключей и обработчик идемпотентных списаний.</text>
-  <text x="64" y="261" class="sans" font-size="12" fill="#c9d4e4">Выполнено этапов: 2 из 3 (67%) · открыто Ревью № 2</text>
-  <text x="578" y="220" class="sans" font-size="11" font-weight="600" fill="#8b9bb0">Осталось сделать (1)</text>
-  <text x="578" y="241" class="sans" font-size="12.5" fill="#e6edf3">Проверить блокировки SQLite и дописать стресс-тест гонок.</text>
-  <text x="578" y="261" class="sans" font-size="12" fill="#c9d4e4">После одобрения автор сам поведёт этап 3 без ручных отчётов.</text>
-  <rect x="48" y="286" width="1024" height="54" rx="10" fill="#090e17" stroke="#1b273a" stroke-width="1"/>
-  <text x="64" y="305" class="sans" font-size="11" font-weight="600" fill="#8b9bb0">Связанные сессии кросс-ревью (2)</text>
-  <rect x="64" y="312" width="304" height="22" rx="11" fill="#211738" stroke="#5b3b98" stroke-width="1"/>
-  <circle cx="78" cy="323" r="4" fill="#bc8cff"/>
-  <text x="89" y="326" class="sans" font-size="11" font-weight="600" fill="#d2a8ff">Сессия № 2 · В работе у ревьюера · 1 пер.</text>
-  <rect x="378" y="312" width="252" height="22" rx="11" fill="#10261a" stroke="#236836" stroke-width="1"/>
-  <circle cx="392" cy="323" r="4" fill="#3fb950"/>
-  <text x="403" y="326" class="sans" font-size="11" font-weight="600" fill="#8ce99a">Сессия № 1 · Одобрено ✓ · 4 пер.</text>
-  <text x="48" y="364" class="sans" font-size="12" fill="#8b9bb0">Обновлено в 19:14 · связанных сессий: 2 · артефакты: 2/3 готово (1 пров.)</text>
-  <rect x="856" y="348" width="88" height="24" rx="12" fill="#141d2c" stroke="#232f42" stroke-width="1"/>
-  <text x="900" y="364" text-anchor="middle" class="sans" font-size="11.5" font-weight="600" fill="#c9d4e4">⏸ Пауза</text>
-  <text x="958" y="364" class="sans" font-size="12.5" font-weight="600" fill="#58a6ff">Открыть проект →</text>
-  <rect x="28" y="398" width="1064" height="232" rx="14" fill="#121824" stroke="#232f42" stroke-width="1.2"/>
-  <text x="48" y="430" class="sans" font-size="16" font-weight="700" fill="#f0f6fc">Индексация полнотекстового поиска</text>
-  <rect x="392" y="413" width="110" height="22" rx="11" fill="#141d2c" stroke="#26354d" stroke-width="1"/>
-  <text x="447" y="427" text-anchor="middle" class="mono" font-size="11.5" font-weight="600" fill="#9fb0c7">/p/search-idx</text>
-  <rect x="48" y="444" width="156" height="23" rx="11" fill="#11223a" stroke="#1f4b82" stroke-width="1"/>
-  <text x="126" y="459" text-anchor="middle" class="sans" font-size="11.5" font-weight="600" fill="#9ecbff">Автор: Codex · SSE</text>
-  <rect x="212" y="444" width="198" height="23" rx="11" fill="#211738" stroke="#5b3b98" stroke-width="1"/>
-  <text x="311" y="459" text-anchor="middle" class="sans" font-size="11.5" font-weight="600" fill="#d2a8ff">Ревьюер: Antigravity · SSE</text>
-  <rect x="640" y="416" width="432" height="28" rx="14" fill="#221c12" stroke="#8b6a1e" stroke-width="1"/>
-  <circle cx="654" cy="430" r="4" fill="none" stroke="#e3b341" stroke-width="1.8"/>
-  <text x="665" y="434" class="sans" font-size="12" font-weight="600" fill="#f6dc9f">На паузе у контрольной точки · после ревью № 1 (14:05)</text>
-  <rect x="48" y="480" width="1024" height="76" rx="10" fill="#0d131f" stroke="#1e293b" stroke-width="1"/>
-  <line x1="560" y1="488" x2="560" y2="548" stroke="#1e293b" stroke-width="1"/>
-  <text x="64" y="500" class="sans" font-size="11" font-weight="600" fill="#8b9bb0">Сделано по проекту (1 из 2)</text>
-  <text x="64" y="521" class="sans" font-size="12.5" fill="#e6edf3">✓ Сессия № 1: согласована схема FTS5 и 2 артефакта.</text>
-  <text x="64" y="541" class="sans" font-size="12" fill="#c9d4e4">Сессия № 1 закрыта, обе модели ждут возобновления на SSE.</text>
-  <text x="578" y="500" class="sans" font-size="11" font-weight="600" fill="#8b9bb0">Осталось сделать (1)</text>
-  <text x="578" y="521" class="sans" font-size="12.5" fill="#e6edf3">→ Этап 2: выкатить фоновый пересчёт поискового индекса.</text>
-  <text x="578" y="541" class="sans" font-size="12" fill="#c9d4e4">Пройти финальное Ревью № 2 после снятия паузы.</text>
-  <text x="48" y="606" class="sans" font-size="12" fill="#8b9bb0">Обновлено в 18:50 · связанных сессий: 1 · артефакты: 1/2 готово (1 пров.)</text>
-  <rect x="818" y="590" width="126" height="24" rx="12" fill="#221c12" stroke="#8b6a1e" stroke-width="1"/>
-  <text x="881" y="606" text-anchor="middle" class="sans" font-size="11.5" font-weight="600" fill="#f6dc9f">▶ Продолжить</text>
-  <text x="958" y="606" class="sans" font-size="12.5" font-weight="600" fill="#58a6ff">Открыть проект →</text>
+  <rect x="48" y="198" width="1024" height="106" rx="10" fill="#0d131f" stroke="#1e293b" stroke-width="1"/>
+  <text x="64" y="216" class="sans" font-size="11" font-weight="600" fill="#c9d4e4">Цели по результатам: 1 из 3 достигнуто (50%)</text>
+  <text x="1056" y="216" text-anchor="end" class="sans" font-size="11" fill="#8b9bb0">Шагов готово: 3 из 6</text>
+  <rect x="64" y="226" width="324" height="44" rx="8" fill="#10261a" stroke="#236836" stroke-width="1"/>
+  <text x="76" y="244" class="sans" font-size="11.5" font-weight="600" fill="#b2f2bb">✓ 1. Схема и ключи SQLite</text>
+  <text x="76" y="261" class="sans" font-size="11" fill="#8ce99a">2 / 2 · достигнута ✓</text>
+  <rect x="398" y="226" width="324" height="44" rx="8" fill="#11223a" stroke="#1f4b82" stroke-width="1"/>
+  <text x="410" y="244" class="sans" font-size="11.5" font-weight="600" fill="#d2e8ff">▶ 2. Идемпотентный POST /charge</text>
+  <text x="410" y="261" class="sans" font-size="11" fill="#9ecbff">1 / 2 (50%) · 1 в работе · +1 паралл.</text>
+  <rect x="732" y="226" width="324" height="44" rx="8" fill="#221c12" stroke="#8b6a1e" stroke-width="1"/>
+  <text x="744" y="244" class="sans" font-size="11.5" font-weight="600" fill="#f6dc9f">✎ 3. Наблюдаемость и выкатка</text>
+  <text x="744" y="261" class="sans" font-size="11" fill="#e3b341">0 / 2 · набросок (2)</text>
+  <text x="64" y="292" class="sans" font-size="11.5" fill="#e6edf3">Сейчас в работе: #03 Обработчик POST /charge</text>
+  <rect x="824" y="277" width="232" height="21" rx="10" fill="#0e2729" stroke="#1e5e5e" stroke-width="1"/>
+  <text x="940" y="291" text-anchor="middle" class="sans" font-size="11" font-weight="600" fill="#5eead4">⇉ Параллельно доступно: 1</text>
+  <rect x="48" y="314" width="1024" height="54" rx="10" fill="#090e17" stroke="#1b273a" stroke-width="1"/>
+  <text x="64" y="333" class="sans" font-size="11" font-weight="600" fill="#8b9bb0">Связанные сессии кросс-ревью (2)</text>
+  <rect x="64" y="340" width="304" height="22" rx="11" fill="#211738" stroke="#5b3b98" stroke-width="1"/>
+  <circle cx="78" cy="351" r="4" fill="#bc8cff"/>
+  <text x="89" y="354" class="sans" font-size="11" font-weight="600" fill="#d2a8ff">Сессия № 2 · В работе у ревьюера · 1 пер.</text>
+  <rect x="378" y="340" width="252" height="22" rx="11" fill="#10261a" stroke="#236836" stroke-width="1"/>
+  <circle cx="392" cy="351" r="4" fill="#3fb950"/>
+  <text x="403" y="354" class="sans" font-size="11" font-weight="600" fill="#8ce99a">Сессия № 1 · Одобрено ✓ · 4 пер.</text>
+  <text x="48" y="392" class="sans" font-size="12" fill="#8b9bb0">Обновлено в 19:14 · связанных сессий: 2 · артефакты: 2/3 готово (1 пров.)</text>
+  <rect x="856" y="376" width="88" height="24" rx="12" fill="#141d2c" stroke="#232f42" stroke-width="1"/>
+  <text x="900" y="392" text-anchor="middle" class="sans" font-size="11.5" font-weight="600" fill="#c9d4e4">⏸ Пауза</text>
+  <text x="958" y="392" class="sans" font-size="12.5" font-weight="600" fill="#58a6ff">Открыть проект →</text>
+  <rect x="28" y="426" width="1064" height="232" rx="14" fill="#121824" stroke="#232f42" stroke-width="1.2"/>
+  <text x="48" y="458" class="sans" font-size="16" font-weight="700" fill="#f0f6fc">Индексация полнотекстового поиска</text>
+  <rect x="392" y="441" width="110" height="22" rx="11" fill="#141d2c" stroke="#26354d" stroke-width="1"/>
+  <text x="447" y="455" text-anchor="middle" class="mono" font-size="11.5" font-weight="600" fill="#9fb0c7">/p/search-idx</text>
+  <rect x="48" y="472" width="156" height="23" rx="11" fill="#11223a" stroke="#1f4b82" stroke-width="1"/>
+  <text x="126" y="487" text-anchor="middle" class="sans" font-size="11.5" font-weight="600" fill="#9ecbff">Автор: Codex · SSE</text>
+  <rect x="212" y="472" width="198" height="23" rx="11" fill="#211738" stroke="#5b3b98" stroke-width="1"/>
+  <text x="311" y="487" text-anchor="middle" class="sans" font-size="11.5" font-weight="600" fill="#d2a8ff">Ревьюер: Antigravity · SSE</text>
+  <rect x="640" y="444" width="432" height="28" rx="14" fill="#221c12" stroke="#8b6a1e" stroke-width="1"/>
+  <circle cx="654" cy="458" r="4" fill="none" stroke="#e3b341" stroke-width="1.8"/>
+  <text x="665" y="462" class="sans" font-size="12" font-weight="600" fill="#f6dc9f">На паузе у контрольной точки · после ревью № 1 (14:05)</text>
+  <rect x="48" y="508" width="1024" height="76" rx="10" fill="#0d131f" stroke="#1e293b" stroke-width="1"/>
+  <line x1="560" y1="516" x2="560" y2="576" stroke="#1e293b" stroke-width="1"/>
+  <text x="64" y="528" class="sans" font-size="11" font-weight="600" fill="#8b9bb0">Сделано по проекту (1 из 2)</text>
+  <text x="64" y="549" class="sans" font-size="12.5" fill="#e6edf3">✓ Сессия № 1: согласована схема FTS5 и 2 артефакта.</text>
+  <text x="64" y="569" class="sans" font-size="12" fill="#c9d4e4">Сессия № 1 закрыта, обе модели ждут возобновления на SSE.</text>
+  <text x="578" y="528" class="sans" font-size="11" font-weight="600" fill="#8b9bb0">Осталось сделать (1)</text>
+  <text x="578" y="549" class="sans" font-size="12.5" fill="#e6edf3">→ Этап 2: выкатить фоновый пересчёт поискового индекса.</text>
+  <text x="578" y="569" class="sans" font-size="12" fill="#c9d4e4">Пройти финальное Ревью № 2 после снятия паузы.</text>
+  <text x="48" y="634" class="sans" font-size="12" fill="#8b9bb0">Обновлено в 18:50 · связанных сессий: 1 · артефакты: 1/2 готово (1 пров.)</text>
+  <rect x="818" y="618" width="126" height="24" rx="12" fill="#221c12" stroke="#8b6a1e" stroke-width="1"/>
+  <text x="881" y="634" text-anchor="middle" class="sans" font-size="11.5" font-weight="600" fill="#f6dc9f">▶ Продолжить</text>
+  <text x="958" y="634" class="sans" font-size="12.5" font-weight="600" fill="#58a6ff">Открыть проект →</text>
 </svg>

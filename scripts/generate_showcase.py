@@ -166,12 +166,12 @@ def _pill(
 
 
 def build_mockup_1_projects_overview() -> str:
-    width, height = 1120, 656
+    width, height = 1120, 684
     lines = _svg_open(
         width,
         height,
         "Cross-Review UI Mockup 1 — Projects Overview",
-        "Dark-theme UI mockup of the Projects screen (/) showing active multi-stage projects, who holds the ball, SSE badges, artifact counters, and checkpoint pause controls.",
+        "Dark-theme UI mockup of the Projects screen (/) showing active multi-stage projects, segmented outcome milestones, parallel readiness, who holds the ball, SSE badges, artifact counters, and checkpoint pause controls.",
     )
     _topbar(lines, width, "projects", "http://127.0.0.1:8765/")
 
@@ -228,9 +228,9 @@ def build_mockup_1_projects_overview() -> str:
         f'  <text x="1058" y="89" text-anchor="middle" class="sans" font-size="11" font-weight="600" fill="{COLORS["muted"]}">Все (6)</text>'
     )
 
-    # Card 1: Active in-review project with Codex holding the ball
+    # Card 1: Active in-review project with structured Outcome Milestones & parallel readiness
     lines.append(
-        f'  <rect x="28" y="118" width="1064" height="264" rx="14" fill="{COLORS["card"]}" stroke="{COLORS["border"]}" stroke-width="1.2"/>'
+        f'  <rect x="28" y="118" width="1064" height="292" rx="14" fill="{COLORS["card"]}" stroke="{COLORS["border"]}" stroke-width="1.2"/>'
     )
     lines.append(
         f'  <text x="48" y="150" class="sans" font-size="16" font-weight="700" fill="{COLORS["text_bright"]}">Платёжный шлюз: идемпотентные списания</text>'
@@ -284,40 +284,71 @@ def build_mockup_1_projects_overview() -> str:
     )
 
     lines.append(
-        f'  <rect x="48" y="200" width="1024" height="76" rx="10" fill="{COLORS["subcard"]}" stroke="{COLORS["border_soft"]}" stroke-width="1"/>'
+        f'  <rect x="48" y="198" width="1024" height="106" rx="10" fill="{COLORS["subcard"]}" stroke="{COLORS["border_soft"]}" stroke-width="1"/>'
     )
     lines.append(
-        f'  <line x1="560" y1="208" x2="560" y2="268" stroke="{COLORS["border_soft"]}" stroke-width="1"/>'
+        f'  <text x="64" y="216" class="sans" font-size="11" font-weight="600" fill="{COLORS["sub"]}">Цели по результатам: 1 из 3 достигнуто (50%)</text>'
     )
     lines.append(
-        f'  <text x="64" y="220" class="sans" font-size="11" font-weight="600" fill="{COLORS["muted"]}">Сделано по проекту (2 из 3)</text>'
-    )
-    lines.append(
-        f'  <text x="64" y="241" class="sans" font-size="12.5" fill="{COLORS["text"]}">Готова схема ключей и обработчик идемпотентных списаний.</text>'
-    )
-    lines.append(
-        f'  <text x="64" y="261" class="sans" font-size="12" fill="{COLORS["sub"]}">Выполнено этапов: 2 из 3 (67%) · открыто Ревью № 2</text>'
-    )
-    lines.append(
-        f'  <text x="578" y="220" class="sans" font-size="11" font-weight="600" fill="{COLORS["muted"]}">Осталось сделать (1)</text>'
-    )
-    lines.append(
-        f'  <text x="578" y="241" class="sans" font-size="12.5" fill="{COLORS["text"]}">Проверить блокировки SQLite и дописать стресс-тест гонок.</text>'
-    )
-    lines.append(
-        f'  <text x="578" y="261" class="sans" font-size="12" fill="{COLORS["sub"]}">После одобрения автор сам поведёт этап 3 без ручных отчётов.</text>'
+        f'  <text x="1056" y="216" text-anchor="end" class="sans" font-size="11" fill="{COLORS["muted"]}">Шагов готово: 3 из 6</text>'
     )
 
     lines.append(
-        f'  <rect x="48" y="286" width="1024" height="54" rx="10" fill="{COLORS["deep"]}" stroke="#1b273a" stroke-width="1"/>'
+        f'  <rect x="64" y="226" width="324" height="44" rx="8" fill="{COLORS["green_bg"]}" stroke="{COLORS["green_border"]}" stroke-width="1"/>'
     )
     lines.append(
-        f'  <text x="64" y="305" class="sans" font-size="11" font-weight="600" fill="{COLORS["muted"]}">Связанные сессии кросс-ревью (2)</text>'
+        f'  <text x="76" y="244" class="sans" font-size="11.5" font-weight="600" fill="#b2f2bb">✓ 1. Схема и ключи SQLite</text>'
+    )
+    lines.append(
+        f'  <text x="76" y="261" class="sans" font-size="11" fill="#8ce99a">2 / 2 · достигнута ✓</text>'
+    )
+
+    lines.append(
+        f'  <rect x="398" y="226" width="324" height="44" rx="8" fill="{COLORS["blue_bg"]}" stroke="{COLORS["blue_border"]}" stroke-width="1"/>'
+    )
+    lines.append(
+        f'  <text x="410" y="244" class="sans" font-size="11.5" font-weight="600" fill="#d2e8ff">▶ 2. Идемпотентный POST /charge</text>'
+    )
+    lines.append(
+        f'  <text x="410" y="261" class="sans" font-size="11" fill="#9ecbff">1 / 2 (50%) · 1 в работе · +1 паралл.</text>'
+    )
+
+    lines.append(
+        f'  <rect x="732" y="226" width="324" height="44" rx="8" fill="{COLORS["amber_bg"]}" stroke="{COLORS["amber_border"]}" stroke-width="1"/>'
+    )
+    lines.append(
+        f'  <text x="744" y="244" class="sans" font-size="11.5" font-weight="600" fill="{COLORS["amber_text"]}">✎ 3. Наблюдаемость и выкатка</text>'
+    )
+    lines.append(
+        f'  <text x="744" y="261" class="sans" font-size="11" fill="{COLORS["amber"]}">0 / 2 · набросок (2)</text>'
+    )
+
+    lines.append(
+        f'  <text x="64" y="292" class="sans" font-size="11.5" fill="{COLORS["text"]}">Сейчас в работе: #03 Обработчик POST /charge</text>'
+    )
+    _pill(
+        lines,
+        824,
+        277,
+        232,
+        21,
+        "⇉ Параллельно доступно: 1",
+        bg=COLORS["teal_bg"],
+        border=COLORS["teal_border"],
+        fg="#5eead4",
+        font_size=11,
+    )
+
+    lines.append(
+        f'  <rect x="48" y="314" width="1024" height="54" rx="10" fill="{COLORS["deep"]}" stroke="#1b273a" stroke-width="1"/>'
+    )
+    lines.append(
+        f'  <text x="64" y="333" class="sans" font-size="11" font-weight="600" fill="{COLORS["muted"]}">Связанные сессии кросс-ревью (2)</text>'
     )
     _pill(
         lines,
         64,
-        312,
+        340,
         304,
         22,
         "Сессия № 2 · В работе у ревьюера · 1 пер.",
@@ -330,7 +361,7 @@ def build_mockup_1_projects_overview() -> str:
     _pill(
         lines,
         378,
-        312,
+        340,
         252,
         22,
         "Сессия № 1 · Одобрено ✓ · 4 пер.",
@@ -342,12 +373,12 @@ def build_mockup_1_projects_overview() -> str:
     )
 
     lines.append(
-        f'  <text x="48" y="364" class="sans" font-size="12" fill="{COLORS["muted"]}">Обновлено в 19:14 · связанных сессий: 2 · артефакты: 2/3 готово (1 пров.)</text>'
+        f'  <text x="48" y="392" class="sans" font-size="12" fill="{COLORS["muted"]}">Обновлено в 19:14 · связанных сессий: 2 · артефакты: 2/3 готово (1 пров.)</text>'
     )
     _pill(
         lines,
         856,
-        348,
+        376,
         88,
         24,
         "⏸ Пауза",
@@ -357,20 +388,20 @@ def build_mockup_1_projects_overview() -> str:
         font_size=11.5,
     )
     lines.append(
-        f'  <text x="958" y="364" class="sans" font-size="12.5" font-weight="600" fill="{COLORS["blue"]}">Открыть проект →</text>'
+        f'  <text x="958" y="392" class="sans" font-size="12.5" font-weight="600" fill="{COLORS["blue"]}">Открыть проект →</text>'
     )
 
-    # Card 2: Checkpoint-paused project
+    # Card 2: Checkpoint-paused small project using compact Done / Remaining summary
     lines.append(
-        f'  <rect x="28" y="398" width="1064" height="232" rx="14" fill="{COLORS["card"]}" stroke="{COLORS["border"]}" stroke-width="1.2"/>'
+        f'  <rect x="28" y="426" width="1064" height="232" rx="14" fill="{COLORS["card"]}" stroke="{COLORS["border"]}" stroke-width="1.2"/>'
     )
     lines.append(
-        f'  <text x="48" y="430" class="sans" font-size="16" font-weight="700" fill="{COLORS["text_bright"]}">Индексация полнотекстового поиска</text>'
+        f'  <text x="48" y="458" class="sans" font-size="16" font-weight="700" fill="{COLORS["text_bright"]}">Индексация полнотекстового поиска</text>'
     )
     _pill(
         lines,
         392,
-        413,
+        441,
         110,
         22,
         "/p/search-idx",
@@ -382,7 +413,7 @@ def build_mockup_1_projects_overview() -> str:
     _pill(
         lines,
         48,
-        444,
+        472,
         156,
         23,
         "Автор: Codex · SSE",
@@ -393,7 +424,7 @@ def build_mockup_1_projects_overview() -> str:
     _pill(
         lines,
         212,
-        444,
+        472,
         198,
         23,
         "Ревьюер: Antigravity · SSE",
@@ -404,7 +435,7 @@ def build_mockup_1_projects_overview() -> str:
     _pill(
         lines,
         640,
-        416,
+        444,
         432,
         28,
         "На паузе у контрольной точки · после ревью № 1 (14:05)",
@@ -417,37 +448,37 @@ def build_mockup_1_projects_overview() -> str:
     )
 
     lines.append(
-        f'  <rect x="48" y="480" width="1024" height="76" rx="10" fill="{COLORS["subcard"]}" stroke="{COLORS["border_soft"]}" stroke-width="1"/>'
+        f'  <rect x="48" y="508" width="1024" height="76" rx="10" fill="{COLORS["subcard"]}" stroke="{COLORS["border_soft"]}" stroke-width="1"/>'
     )
     lines.append(
-        f'  <line x1="560" y1="488" x2="560" y2="548" stroke="{COLORS["border_soft"]}" stroke-width="1"/>'
+        f'  <line x1="560" y1="516" x2="560" y2="576" stroke="{COLORS["border_soft"]}" stroke-width="1"/>'
     )
     lines.append(
-        f'  <text x="64" y="500" class="sans" font-size="11" font-weight="600" fill="{COLORS["muted"]}">Сделано по проекту (1 из 2)</text>'
+        f'  <text x="64" y="528" class="sans" font-size="11" font-weight="600" fill="{COLORS["muted"]}">Сделано по проекту (1 из 2)</text>'
     )
     lines.append(
-        f'  <text x="64" y="521" class="sans" font-size="12.5" fill="{COLORS["text"]}">✓ Сессия № 1: согласована схема FTS5 и 2 артефакта.</text>'
+        f'  <text x="64" y="549" class="sans" font-size="12.5" fill="{COLORS["text"]}">✓ Сессия № 1: согласована схема FTS5 и 2 артефакта.</text>'
     )
     lines.append(
-        f'  <text x="64" y="541" class="sans" font-size="12" fill="{COLORS["sub"]}">Сессия № 1 закрыта, обе модели ждут возобновления на SSE.</text>'
+        f'  <text x="64" y="569" class="sans" font-size="12" fill="{COLORS["sub"]}">Сессия № 1 закрыта, обе модели ждут возобновления на SSE.</text>'
     )
     lines.append(
-        f'  <text x="578" y="500" class="sans" font-size="11" font-weight="600" fill="{COLORS["muted"]}">Осталось сделать (1)</text>'
+        f'  <text x="578" y="528" class="sans" font-size="11" font-weight="600" fill="{COLORS["muted"]}">Осталось сделать (1)</text>'
     )
     lines.append(
-        f'  <text x="578" y="521" class="sans" font-size="12.5" fill="{COLORS["text"]}">→ Этап 2: выкатить фоновый пересчёт поискового индекса.</text>'
+        f'  <text x="578" y="549" class="sans" font-size="12.5" fill="{COLORS["text"]}">→ Этап 2: выкатить фоновый пересчёт поискового индекса.</text>'
     )
     lines.append(
-        f'  <text x="578" y="541" class="sans" font-size="12" fill="{COLORS["sub"]}">Пройти финальное Ревью № 2 после снятия паузы.</text>'
+        f'  <text x="578" y="569" class="sans" font-size="12" fill="{COLORS["sub"]}">Пройти финальное Ревью № 2 после снятия паузы.</text>'
     )
 
     lines.append(
-        f'  <text x="48" y="606" class="sans" font-size="12" fill="{COLORS["muted"]}">Обновлено в 18:50 · связанных сессий: 1 · артефакты: 1/2 готово (1 пров.)</text>'
+        f'  <text x="48" y="634" class="sans" font-size="12" fill="{COLORS["muted"]}">Обновлено в 18:50 · связанных сессий: 1 · артефакты: 1/2 готово (1 пров.)</text>'
     )
     _pill(
         lines,
         818,
-        590,
+        618,
         126,
         24,
         "▶ Продолжить",
@@ -457,7 +488,7 @@ def build_mockup_1_projects_overview() -> str:
         font_size=11.5,
     )
     lines.append(
-        f'  <text x="958" y="606" class="sans" font-size="12.5" font-weight="600" fill="{COLORS["blue"]}">Открыть проект →</text>'
+        f'  <text x="958" y="634" class="sans" font-size="12.5" font-weight="600" fill="{COLORS["blue"]}">Открыть проект →</text>'
     )
 
     lines.append("</svg>")
@@ -465,12 +496,12 @@ def build_mockup_1_projects_overview() -> str:
 
 
 def build_mockup_2_project_passport() -> str:
-    width, height = 1120, 815
+    width, height = 1120, 936
     lines = _svg_open(
         width,
         height,
-        "Cross-Review UI Mockup 2 — Project Passport, Formal Goal, and Live Artifacts",
-        "Dark-theme UI mockup of a project page (/p/bill-v2) showing the formal goal_spec, Done/Remaining progress bar, checkpoint pause button, and expandable verified/ready/in-progress artifacts.",
+        "Cross-Review UI Mockup 2 — Project Passport, Outcome Roadmap, and Live Artifacts",
+        "Dark-theme UI mockup of a project page (/p/bill-v2) showing the formal goal_spec, outcome milestones, parallel step readiness with project value and verification criteria, checkpoint pause button, and expandable verified/ready/in-progress artifacts.",
     )
     _topbar(lines, width, "projects", "http://127.0.0.1:8765/p/bill-v2")
 
@@ -548,9 +579,9 @@ def build_mockup_2_project_passport() -> str:
         font_size=12,
     )
 
-    # Card 2: Formal Goal (`goal_spec`) + Project Roadmap (`Сделано / Осталось`)
+    # Card 2: Formal Goal (`goal_spec`) + Outcome-Driven Roadmap (`outcomes` + `steps`)
     lines.append(
-        f'  <rect x="28" y="232" width="1064" height="266" rx="14" fill="{COLORS["card"]}" stroke="{COLORS["border"]}" stroke-width="1.2"/>'
+        f'  <rect x="28" y="232" width="1064" height="386" rx="14" fill="{COLORS["card"]}" stroke="{COLORS["border"]}" stroke-width="1.2"/>'
     )
     lines.append(
         f'  <rect x="48" y="248" width="1024" height="108" rx="11" fill="{COLORS["subcard"]}" stroke="#1f2d42" stroke-width="1"/>'
@@ -572,56 +603,143 @@ def build_mockup_2_project_passport() -> str:
     )
 
     lines.append(
-        f'  <text x="48" y="380" class="sans" font-size="14.5" font-weight="700" fill="{COLORS["text_bright"]}">Карта проекта · Сделано и осталось</text>'
+        f'  <text x="48" y="381" class="sans" font-size="14" font-weight="700" fill="{COLORS["text_bright"]}">Карта проекта · Цели по результатам (3) и шаги (6)</text>'
     )
     _pill(
         lines,
-        822,
-        363,
-        250,
-        24,
-        "Выполнено 2 из 3 (67%) · версия v4",
+        512,
+        364,
+        152,
+        23,
+        "✓ Вех закрыто: 1 / 3",
+        bg=COLORS["green_bg"],
+        border=COLORS["green_border"],
+        fg="#8ce99a",
+        font_size=11,
+    )
+    _pill(
+        lines,
+        672,
+        364,
+        194,
+        23,
+        "✓ Шагов готово: 3 / 6 (50%)",
         bg="#141d2c",
         border=COLORS["border"],
         fg=COLORS["sub"],
+        font_size=11,
+    )
+    _pill(
+        lines,
+        874,
+        364,
+        198,
+        23,
+        "⇉ Можно параллельно: 1",
+        bg=COLORS["teal_bg"],
+        border=COLORS["teal_border"],
+        fg="#5eead4",
+        font_size=11,
     )
     lines.append(
-        f'  <rect x="48" y="394" width="1024" height="7" rx="3.5" fill="{COLORS["deep"]}"/>'
+        f'  <rect x="48" y="395" width="1024" height="6" rx="3" fill="{COLORS["deep"]}"/>'
     )
     lines.append(
-        f'  <rect x="48" y="394" width="686" height="7" rx="3.5" fill="{COLORS["green"]}"/>'
+        f'  <rect x="48" y="395" width="512" height="6" rx="3" fill="{COLORS["green"]}"/>'
+    )
+
+    # 3 Outcome milestone cards
+    lines.append(
+        f'  <rect x="48" y="410" width="332" height="84" rx="10" fill="{COLORS["subcard"]}" stroke="{COLORS["green_border"]}" stroke-width="1"/>'
+    )
+    lines.append(
+        f'  <text x="62" y="429" class="sans" font-size="10.8" font-weight="700" fill="#8ce99a">ЦЕЛЬ 1 · ✓ ДОСТИГНУТА</text>'
+    )
+    lines.append(
+        f'  <text x="62" y="448" class="sans" font-size="12.5" font-weight="700" fill="{COLORS["text_bright"]}">Схема и ключи SQLite</text>'
+    )
+    lines.append(
+        f'  <text x="62" y="466" class="sans" font-size="11" fill="{COLORS["sub"]}">Повтор ключа отдаёт сохранённую квитанцию.</text>'
+    )
+    lines.append(
+        f'  <text x="62" y="484" class="sans" font-size="10.8" fill="#8ce99a">2 / 2 готово (100%) · 📄 idempotency-sql ✓</text>'
     )
 
     lines.append(
-        f'  <text x="48" y="422" class="sans" font-size="11.5" font-weight="600" fill="{COLORS["muted"]}">Сделано по проекту (2)</text>'
+        f'  <rect x="394" y="410" width="332" height="84" rx="10" fill="{COLORS["subcard"]}" stroke="{COLORS["blue_border"]}" stroke-width="1"/>'
     )
     lines.append(
-        f'  <text x="48" y="444" class="sans" font-size="12.2" fill="#8ce99a">✓ Сессия № 1: согласованы goal_spec и 3 целевых артефакта</text>'
+        f'  <text x="408" y="429" class="sans" font-size="10.8" font-weight="700" fill="#9ecbff">ЦЕЛЬ 2 · ▶ В РАБОТЕ</text>'
     )
     lines.append(
-        f'  <text x="48" y="466" class="sans" font-size="12.2" fill="#8ce99a">✓ Этап 2 (Ревью № 2): миграция SQLite и POST /charge</text>'
+        f'  <text x="408" y="448" class="sans" font-size="12.5" font-weight="700" fill="{COLORS["text_bright"]}">Идемпотентный POST /charge</text>'
     )
     lines.append(
-        f'  <line x1="560" y1="412" x2="560" y2="482" stroke="{COLORS["border_soft"]}" stroke-width="1"/>'
+        f'  <text x="408" y="466" class="sans" font-size="11" fill="{COLORS["sub"]}">Повтор POST /charge не списывает дважды.</text>'
     )
     lines.append(
-        f'  <text x="578" y="422" class="sans" font-size="11.5" font-weight="600" fill="{COLORS["muted"]}">Осталось до цели (1)</text>'
+        f'  <text x="408" y="484" class="sans" font-size="10.8" fill="#5eead4">1 / 2 готово (50%) · ⇉ +1 параллельно</text>'
+    )
+
+    lines.append(
+        f'  <rect x="740" y="410" width="332" height="84" rx="10" fill="{COLORS["subcard"]}" stroke="{COLORS["amber_border"]}" stroke-width="1"/>'
     )
     lines.append(
-        f'  <text x="578" y="444" class="sans" font-size="12.2" fill="{COLORS["text"]}">→ Этап 3 (Финал № 3): стресс-тест гонок и выкатка сервиса</text>'
+        f'  <text x="754" y="429" class="sans" font-size="10.8" font-weight="700" fill="{COLORS["amber_text"]}">ЦЕЛЬ 3 · ✎ НАБРОСОК (2)</text>'
+    )
+    lines.append(
+        f'  <text x="754" y="448" class="sans" font-size="12.5" font-weight="700" fill="{COLORS["text_bright"]}">Наблюдаемость и выкатка</text>'
+    )
+    lines.append(
+        f'  <text x="754" y="466" class="sans" font-size="11" fill="{COLORS["sub"]}">Метрики ретраев и автодеплой без простоя.</text>'
+    )
+    lines.append(
+        f'  <text x="754" y="484" class="sans" font-size="10.8" fill="{COLORS["amber"]}">0 / 2 готово · уточнить перед стартом</text>'
+    )
+
+    # Parallel-ready Step Card showing `value` and `check`
+    lines.append(
+        f'  <rect x="48" y="504" width="1024" height="100" rx="10" fill="{COLORS["subcard"]}" stroke="{COLORS["teal_border"]}" stroke-width="1"/>'
+    )
+    lines.append(
+        f'  <rect x="48" y="504" width="4" height="100" rx="2" fill="{COLORS["teal"]}"/>'
+    )
+    lines.append(
+        f'  <text x="64" y="525" class="sans" font-size="12.5" font-weight="700" fill="{COLORS["text_bright"]}">#04 · race-tests — Нагрузочный тест параллельных повторов</text>'
+    )
+    _pill(lines, 514, 510, 178, 21, "Цель 2 · Поток: Тесты", bg="#141d2c", border="#26354d", fg="#9fb0c7", font_size=10.5)
+    _pill(lines, 832, 510, 224, 21, "⇉ Можно параллельно сейчас", bg=COLORS["teal_bg"], border=COLORS["teal_border"], fg="#5eead4", font_size=10.5)
+
+    lines.append(
+        f'  <rect x="64" y="537" width="992" height="56" rx="8" fill="{COLORS["deep"]}" stroke="#1b273a" stroke-width="1"/>'
+    )
+    lines.append(
+        f'  <line x1="560" y1="543" x2="560" y2="587" stroke="{COLORS["border_soft"]}" stroke-width="1"/>'
+    )
+    lines.append(
+        f'  <text x="78" y="555" class="sans" font-size="10.8" font-weight="600" fill="{COLORS["muted"]}">Ценность для проекта (зачем делаем)</text>'
+    )
+    lines.append(
+        f'  <text x="78" y="576" class="sans" font-size="11.5" fill="{COLORS["text"]}">Доказывает отсутствие двойных списаний при гонке 50 клиентов.</text>'
+    )
+    lines.append(
+        f'  <text x="576" y="555" class="sans" font-size="10.8" font-weight="600" fill="#5eead4">Что можно оценить по итогам шага</text>'
+    )
+    lines.append(
+        f'  <text x="576" y="576" class="sans" font-size="11.5" fill="{COLORS["text"]}">pytest tests/test_race_charge.py: 1 списание и 49 повторов 200.</text>'
     )
 
     # Card 3: Live Project Artifacts (`Актуальные артефакты проекта (3)`)
     lines.append(
-        f'  <rect x="28" y="512" width="1064" height="278" rx="14" fill="{COLORS["card"]}" stroke="{COLORS["border"]}" stroke-width="1.2"/>'
+        f'  <rect x="28" y="632" width="1064" height="278" rx="14" fill="{COLORS["card"]}" stroke="{COLORS["border"]}" stroke-width="1.2"/>'
     )
     lines.append(
-        f'  <text x="48" y="542" class="sans" font-size="15" font-weight="700" fill="{COLORS["text_bright"]}">Актуальные артефакты проекта (3)</text>'
+        f'  <text x="48" y="662" class="sans" font-size="15" font-weight="700" fill="{COLORS["text_bright"]}">Актуальные артефакты проекта (3)</text>'
     )
     _pill(
         lines,
         540,
-        524,
+        644,
         332,
         25,
         "Готово: 2 из 3 (проверено: 1) · осталось: 1",
@@ -632,7 +750,7 @@ def build_mockup_2_project_passport() -> str:
     _pill(
         lines,
         880,
-        524,
+        644,
         192,
         25,
         "Свернуть все артефакты",
@@ -643,58 +761,58 @@ def build_mockup_2_project_passport() -> str:
 
     # Artifact 1: Verified (green left accent)
     lines.append(
-        f'  <rect x="48" y="560" width="1024" height="52" rx="10" fill="{COLORS["subcard"]}" stroke="#1e2a3d" stroke-width="1"/>'
+        f'  <rect x="48" y="680" width="1024" height="52" rx="10" fill="{COLORS["subcard"]}" stroke="#1e2a3d" stroke-width="1"/>'
     )
     lines.append(
-        f'  <rect x="48" y="560" width="4" height="52" rx="2" fill="{COLORS["green"]}"/>'
+        f'  <rect x="48" y="680" width="4" height="52" rx="2" fill="{COLORS["green"]}"/>'
     )
     lines.append(
-        f'  <text x="64" y="582" class="sans" font-size="13.5" font-weight="700" fill="{COLORS["text_bright"]}">Схема и миграция ключей идемпотентности</text>'
+        f'  <text x="64" y="702" class="sans" font-size="13.5" font-weight="700" fill="{COLORS["text_bright"]}">Схема и миграция ключей идемпотентности</text>'
     )
-    _pill(lines, 404, 567, 122, 20, "idempotency-sql", bg="#141d2c", border="#26354d", fg="#9fb0c7", mono=True, font_size=11)
-    _pill(lines, 534, 567, 206, 20, "db/migrations/004_keys.sql", bg="#101d30", border="#1f3d66", fg="#79c0ff", mono=True, font_size=11)
-    _pill(lines, 870, 566, 188, 22, "Проверено ревьюером ✓", bg=COLORS["green_bg"], border=COLORS["green_border"], fg="#8ce99a", font_size=11)
+    _pill(lines, 404, 687, 122, 20, "idempotency-sql", bg="#141d2c", border="#26354d", fg="#9fb0c7", mono=True, font_size=11)
+    _pill(lines, 534, 687, 206, 20, "db/migrations/004_keys.sql", bg="#101d30", border="#1f3d66", fg="#79c0ff", mono=True, font_size=11)
+    _pill(lines, 870, 686, 188, 22, "Проверено ревьюером ✓", bg=COLORS["green_bg"], border=COLORS["green_border"], fg="#8ce99a", font_size=11)
     lines.append(
-        f'  <text x="64" y="601" class="sans" font-size="12" fill="{COLORS["sub"]}">Уникальный индекс (merchant_id, idempotency_key) с сохранением SHA-256 отпечатка параметров и кода ответа.</text>'
+        f'  <text x="64" y="721" class="sans" font-size="12" fill="{COLORS["sub"]}">Уникальный индекс (merchant_id, idempotency_key) с сохранением SHA-256 отпечатка параметров и кода ответа.</text>'
     )
 
     # Artifact 2: Ready + Expanded Markdown content (teal left accent)
     lines.append(
-        f'  <rect x="48" y="622" width="1024" height="102" rx="10" fill="{COLORS["subcard"]}" stroke="#1e2a3d" stroke-width="1"/>'
+        f'  <rect x="48" y="742" width="1024" height="102" rx="10" fill="{COLORS["subcard"]}" stroke="#1e2a3d" stroke-width="1"/>'
     )
     lines.append(
-        f'  <rect x="48" y="622" width="4" height="102" rx="2" fill="{COLORS["teal"]}"/>'
+        f'  <rect x="48" y="742" width="4" height="102" rx="2" fill="{COLORS["teal"]}"/>'
     )
     lines.append(
-        f'  <text x="64" y="644" class="sans" font-size="13.5" font-weight="700" fill="{COLORS["text_bright"]}">Обработчик идемпотентного POST /charge</text>'
+        f'  <text x="64" y="764" class="sans" font-size="13.5" font-weight="700" fill="{COLORS["text_bright"]}">Обработчик идемпотентного POST /charge</text>'
     )
-    _pill(lines, 392, 629, 116, 20, "charge-handler", bg="#141d2c", border="#26354d", fg="#9fb0c7", mono=True, font_size=11)
-    _pill(lines, 516, 629, 158, 20, "payments/handler.py", bg="#101d30", border="#1f3d66", fg="#79c0ff", mono=True, font_size=11)
-    _pill(lines, 898, 628, 160, 22, "Готово к проверке", bg=COLORS["teal_bg"], border=COLORS["teal_border"], fg="#5eead4", font_size=11)
+    _pill(lines, 392, 749, 116, 20, "charge-handler", bg="#141d2c", border="#26354d", fg="#9fb0c7", mono=True, font_size=11)
+    _pill(lines, 516, 749, 158, 20, "payments/handler.py", bg="#101d30", border="#1f3d66", fg="#79c0ff", mono=True, font_size=11)
+    _pill(lines, 898, 748, 160, 22, "Готово к проверке", bg=COLORS["teal_bg"], border=COLORS["teal_border"], fg="#5eead4", font_size=11)
     lines.append(
-        f'  <rect x="64" y="656" width="992" height="58" rx="8" fill="{COLORS["deep"]}" stroke="#1b273a" stroke-width="1"/>'
+        f'  <rect x="64" y="776" width="992" height="58" rx="8" fill="{COLORS["deep"]}" stroke="#1b273a" stroke-width="1"/>'
     )
     lines.append(
-        f'  <text x="78" y="674" class="sans" font-size="11.5" font-weight="600" fill="#dbe7f5">▾ Читать актуальный артефакт</text>'
+        f'  <text x="78" y="794" class="sans" font-size="11.5" font-weight="600" fill="#dbe7f5">▾ Читать актуальный артефакт</text>'
     )
-    _pill(lines, 890, 661, 154, 20, "Копировать артефакт", bg="#141d2c", border=COLORS["border"], fg=COLORS["sub"], font_size=10.5)
+    _pill(lines, 890, 781, 154, 20, "Копировать артефакт", bg="#141d2c", border=COLORS["border"], fg=COLORS["sub"], font_size=10.5)
     lines.append(
-        f'  <text x="78" y="698" class="mono" font-size="11.5" fill="{COLORS["sub"]}">BEGIN IMMEDIATE -&gt; проверка ключа -&gt; списание один раз -&gt; сохранение квитанции 200/409 (28 тестов OK).</text>'
+        f'  <text x="78" y="818" class="mono" font-size="11.5" fill="{COLORS["sub"]}">BEGIN IMMEDIATE -&gt; проверка ключа -&gt; списание один раз -&gt; сохранение квитанции 200/409 (28 тестов OK).</text>'
     )
 
     # Artifact 3: In progress (blue left accent — blocks premature final completion!)
     lines.append(
-        f'  <rect x="48" y="734" width="1024" height="42" rx="10" fill="{COLORS["subcard"]}" stroke="#1e2a3d" stroke-width="1"/>'
+        f'  <rect x="48" y="854" width="1024" height="42" rx="10" fill="{COLORS["subcard"]}" stroke="#1e2a3d" stroke-width="1"/>'
     )
     lines.append(
-        f'  <rect x="48" y="734" width="4" height="42" rx="2" fill="{COLORS["blue"]}"/>'
+        f'  <rect x="48" y="854" width="4" height="42" rx="2" fill="{COLORS["blue"]}"/>'
     )
     lines.append(
-        f'  <text x="64" y="760" class="sans" font-size="13.5" font-weight="700" fill="{COLORS["text_bright"]}">Нагрузочный тест параллельных повторов</text>'
+        f'  <text x="64" y="880" class="sans" font-size="13.5" font-weight="700" fill="{COLORS["text_bright"]}">Нагрузочный тест параллельных повторов</text>'
     )
-    _pill(lines, 392, 745, 96, 20, "race-tests", bg="#141d2c", border="#26354d", fg="#9fb0c7", mono=True, font_size=11)
-    _pill(lines, 496, 745, 194, 20, "tests/test_race_charge.py", bg="#101d30", border="#1f3d66", fg="#79c0ff", mono=True, font_size=11)
-    _pill(lines, 964, 744, 94, 22, "В работе", bg=COLORS["blue_bg"], border=COLORS["blue_border"], fg="#9ecbff", font_size=11)
+    _pill(lines, 392, 865, 96, 20, "race-tests", bg="#141d2c", border="#26354d", fg="#9fb0c7", mono=True, font_size=11)
+    _pill(lines, 496, 865, 194, 20, "tests/test_race_charge.py", bg="#101d30", border="#1f3d66", fg="#79c0ff", mono=True, font_size=11)
+    _pill(lines, 964, 864, 94, 22, "В работе", bg=COLORS["blue_bg"], border=COLORS["blue_border"], fg="#9ecbff", font_size=11)
 
     lines.append("</svg>")
     return "\n".join(lines) + "\n"

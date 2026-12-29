@@ -1961,7 +1961,7 @@ def _resolve_roadmap_stage(
             return fallback_subtask or (eff_rem[0] if eff_rem else "")
         return prev_clean
 
-    if fallback_subtask:
+    if fallback_subtask is not None:
         return fallback_subtask
     return prev_stage or ""
 

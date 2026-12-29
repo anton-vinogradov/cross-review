@@ -52,7 +52,7 @@ description: "Автоматическое кросс-ревью любой за
   - **Отправка хода `send`** в открытом ревью: `role`, `room` или пара `project` и `room_id`, `expected_seq`, `seen_operator_msg_id`, `summary` и `next`. В комнате проекта (но не в разовой `/r/<id>`) при обновлении `goal`, `goal_spec`, карты, `artifacts`, `final_review` (`--not-final-review`) или выборочном подтверждении `verified_artifact_keys` передай `expected_state_version`.
   - **Завершение проекта** через `send` между ревью: `project`, `role`, `action: "complete_project"`, `expected_state_version`, `seen_operator_msg_id` и `summary` (при необходимости финальные `done_items`, `remaining_items: []`, `deferred_items`). Команда `complete_project` **не** принимает `goal`, `goal_spec`, `artifacts`, `verified_artifact_keys`, `current_stage`, `subtask` и `final_review` — сохрани правки `goal`, `goal_spec` или `artifacts` заранее через `progress`.
   - **Подтверждение открытого хода `progress`** своей роли: `role`, `room` или пара `project` и `room_id`, `expected_seq` и `subtask`. В комнате проекта (но не в разовой `/r/<id>`) при правке `goal`, `goal_spec`, карты, `artifacts` или `final_review` (`--not-final-review`) добавь `expected_state_version`. Не передавай `seen_operator_msg_id` в `progress`.
-  - **Обновление карты и артефактов `progress`** между ревью (`phase: "developing"` или `"paused"`): `project`, `role: "author"`, `expected_state_version` и обновлённые `current_stage`, `goal`, `goal_spec`, `artifacts`, `done_items`, `remaining_items` или `deferred_items`.
+  - **Обновление карты и артефактов `progress`** между ревью (`phase: "developing"` или `"paused"`): `project`, `role: "author"`, `expected_state_version` и обновлённые `current_stage`, `goal`, `goal_spec`, `artifacts`, структурная карта `outcomes` + `steps` (или точечные `step_updates`), либо плоские `done_items`, `remaining_items`, `deferred_items`.
 - **Реестр замечаний сессии (`findings`) и привязка к версии кода (`base_commit`, `head_commit`, `reviewed_commit`, `verification`):**
   - **Жизненный цикл `findings`:** `reviewer` открывает пункты с `key`, важностью `severity` (`"blocking"` или `"non_blocking"`), `title` и необязательным `location` (`--finding "key::заголовок"`). `author` ставит `"addressed"` с непустым `resolution` в этом же обновлении (`--address-finding "key::что исправлено"`). Ревьюер ставит `"verified"` (`--verify-finding key`), возвращает `"open"` (`--reopen-finding "key::причина"`) или ставит `"dismissed"` с непустым `resolution` (`--dismiss-finding "key::причина"`). Пропущенные ключи сохраняют прежний статус. Любой `"blocking"` пункт в `"open"` или `"addressed"` блокирует закрытие комнаты с `409 unresolved_blocking_findings`. Подтверждение последнего блокера и `"action": "done"` проходят одним ходом ревьюера. В одной команде передавай не более одного спискового источника (`--findings-file`, JSON `findings` или JSON `findings_file`). Повтор `--findings-file` или два списка сразу отклоняются до запроса; флаги пунктов добавляют только новые ключи.
   - **Сверка Git SHA:** в задачах по коду передавай hex-SHA из `7..64` символов. В `base_commit` укажи согласованную стартовую ревизию до начала правок, например `git merge-base` или прошлый проверенный релиз. В `head_commit` укажи текущий коммит автора из `git rev-parse HEAD`. Не подставляй один и тот же SHA в `base_commit` и `head_commit`, иначе `diff` окажется пустым. Ревьюер передаёт фактически проверенную ревизию в `reviewed_commit`, а обе роли пишут однострочный итог тестов в `verification`. Имена `HEAD`, `main` и теги отклоняются с `HTTP 400`. Сервер сверяет `reviewed_commit` с актуальным `head_commit` при отправке хода `send`, а не во время `progress`. Подтверждай пункты сразу в `send` вместе с проверенным `reviewed_commit`: при расхождении SHA `send` отклонит `"status": "verified"`, непустой `verified_artifact_keys` и `"action": "done"` с `409 commit_mismatch`. Обычный `"action": "return"` на старом SHA и задачи без Git продолжают работать.
@@ -169,6 +169,94 @@ description: "Автоматическое кросс-ревью любой за
       ]
     }
     ```
+- **Структурная карта по результатам для больших проектов (`outcomes` + `steps`, возможность `project_roadmap`):** оставляй плоские списки `done_items` / `remaining_items` только для коротких задач на 2–4 шага. Если в проекте 5 и более шагов, есть параллельные потоки или цепочка артефактов (и сервер отдаёт `project_roadmap` в `X-XReview-Capabilities` / `GET /api/health`), раскладывай `goal_spec` на **цели по результатам (`outcomes`)** и **шаги с ценностью и проверкой (`steps`)**, чтобы человек и `reviewer` видели вехи, параллельные работы и смысл каждого шага:
+  - **Цели по результатам (`outcomes`: ориентир `2..6`, лимит сервера `1..12`):** каждая цель описывает проверяемое достигнутое состояние проекта (`key`, `title`, `result`, `check`, необязательный `artifact_keys`), а не область кода вроде «Бэкенд» или «Тесты». Все ключи из `artifact_keys` должны существовать в `project.artifacts`: пока эти артефакты не дошли до `"ready"` или `"verified"`, сервер держит цель в `"awaiting_artifact"` вместо `"done"`. За каждой целью должен быть закреплён хотя бы один шаг (`outcome_key`), иначе сервер вернёт `HTTP 400`.
+  - **Шаги проекта (`steps`: ориентир `8..30`, лимит сервера `1..80`) с обязательными `value` и `check`:** у каждого шага обязательны `key`, `outcome_key`, `title`, `value` (*зачем этот шаг проекту и что он разблокирует*) и `check` (*команда, сценарий или коды требований для оценки итога*); без `value` или `check` сервер возвращает `HTTP 400`. Необязательные поля потоков и зависимостей: `track` (название дорожки в панели), `depends_on` (ключи предшествующих шагов; циклы и неизвестные ключи дают `HTTP 400`), `requires_artifacts` (ключи артефактов, которые должны стать `"ready"` / `"verified"` до старта шага; артефакт без шага-производителя помечается как внешний вход) и `produces_artifacts` (один ключ артефакта может выпускаться не более чем одним шагом).
+  - **Набегающая детализация (`detailed` и `sketch`) и смена статусов:** ближайшие шаги расписывай подробно (`"detail": "detailed"`, по умолчанию), а дальние вехи держи наброском (`"detail": "sketch"`). Шаг в `"sketch"` нельзя перевести в `"in_progress"` или `"done"` (`HTTP 400`), пока `author` не уточнит его до `"detail": "detailed"` с конкретными `value`, `check` и зависимостями. Переход в `"status": "done"` требует непустого `evidence` (что именно проверено и измерено); если у шага указаны `produces_artifacts`, переведи эти артефакты в `"ready"` в том же или более раннем обновлении (иначе сервер вернёт `409 artifact_in_use_by_steps`; этот же код блокирует удаление артефакта, на который ссылаются `outcomes` или `steps`). Переход в `"status": "deferred"` требует непустого `defer_reason`. Сервер сам вычисляет `effective_status` (`ready | blocked | sketch | in_progress | done | deferred`), доступные параллельные шаги и сводные `done_items` / `remaining_items` / `deferred_items`.
+  - **Полная замена карты, точечные `step_updates` и условия закрытия:** передавай `outcomes` + `steps` (в `--payload-file` или `--roadmap-file /путь/к/roadmap.json`) в `start`, `progress` или `send` (с `expected_state_version`) при создании или перестройке плана. По ходу разработки обновляй отдельные шаги через `"step_updates"` в `--payload-file` либо флагами `--step-status key=in_progress`, `--step-done "key::результат проверки"` и `--step-defer "key::причина"`. Пока активна структурная карта, ручная отправка `done_items` / `remaining_items` / `deferred_items` без `outcomes` + `steps` или `step_updates` отклоняется с `409 structured_plan_active` (передавай `--empty-roadmap` / `"empty_roadmap": true` вместе с плоскими списками только при осознанном откате к простому списку). Открытие `final_review: true` и `complete_project` требуют нуля шагов в `"planned"` / `"in_progress"` и хотя бы одной достигнутой цели `"done"`.
+  - **Перевод существующего проекта с длинного плоского списка на `outcomes` + `steps`:** сгруппируй мелкие строки чек-листа (например, 50–100 пунктов) в `2..6` целей и `8..30` осмысленных шагов без потери обязательств. Перенеси все коды требований и проверочные условия из старых пунктов в `steps[*].check` (или `defer_reason` для явно отложенного), отметь уже выполненную работу как `"status": "done"` с конкретным `evidence`, явно передай актуальный `current_stage` (чтобы в шапке не застряла старая подпись этапа из плоского списка) и согласуй новую карту с `reviewer`.
+  - Пример инициализации структурной карты и последующего точечного обновления `step_updates` через `progress`:
+    ```json
+    {
+      "project": "http://server:8765/p/prj123",
+      "role": "author",
+      "expected_state_version": 2,
+      "current_stage": "Реализация идемпотентного сохранения квитанций",
+      "outcomes": [
+        {
+          "key": "storage-contract",
+          "title": "Контракт идемпотентного хранилища",
+          "result": "Повторный запрос с тем же ключом возвращает квитанцию без второго выполнения.",
+          "check": "Миграция и тесты повторов проходят на SQLite.",
+          "artifact_keys": ["goal-and-plan", "sqlite-store"]
+        },
+        {
+          "key": "rollout-readiness",
+          "title": "Проверка гонок и готовность к выкатке",
+          "result": "Параллельные повторы и проверка здоровья сервиса подтверждены.",
+          "check": "Стресс-тест на 50 потоков и проверка /api/health зелёные."
+        }
+      ],
+      "steps": [
+        {
+          "key": "schema-spec",
+          "outcome_key": "storage-contract",
+          "track": "Хранилище",
+          "title": "Зафиксировать схему ключей и отпечаток запроса",
+          "status": "done",
+          "value": "Убирает неоднозначность при повторах между ручками API.",
+          "check": "Требования R1 и R2 отражены в артефакте goal-and-plan.",
+          "evidence": "Согласовано в Сессии № 1; R1 и R2 зафиксированы.",
+          "produces_artifacts": ["goal-and-plan"]
+        },
+        {
+          "key": "sqlite-migration",
+          "outcome_key": "storage-contract",
+          "track": "Хранилище",
+          "title": "Реализовать таблицу SQLite и атомарный возврат квитанции",
+          "status": "in_progress",
+          "depends_on": ["schema-spec"],
+          "requires_artifacts": ["goal-and-plan"],
+          "produces_artifacts": ["sqlite-store"],
+          "value": "Исключает повторную запись при обрыве ответа клиенту.",
+          "check": "python3 -m unittest tests/test_store.py проверяет R3 и R4."
+        },
+        {
+          "key": "race-bench",
+          "outcome_key": "rollout-readiness",
+          "track": "Проверка",
+          "title": "Добавить стресс-тест параллельных повторов и проверку выкатки",
+          "status": "planned",
+          "detail": "sketch",
+          "depends_on": ["sqlite-migration"],
+          "requires_artifacts": ["sqlite-store"],
+          "value": "Доказывает отсутствие гонок блокировок перед релизом.",
+          "check": "Уточнить матрицу потоков после готовности sqlite-store."
+        }
+      ]
+    }
+    ```
+    ```json
+    {
+      "project": "http://server:8765/p/prj123",
+      "role": "author",
+      "expected_state_version": 3,
+      "current_stage": "Детализация и запуск стресс-теста гонок",
+      "step_updates": [
+        {
+          "key": "sqlite-migration",
+          "status": "done",
+          "evidence": "28 тестов повторов хранилища зелёные (R3, R4)."
+        },
+        {
+          "key": "race-bench",
+          "detail": "detailed",
+          "status": "in_progress",
+          "check": "50 параллельных запросов дают 1 запись и 49 повторов (R5)."
+        }
+      ]
+    }
+    ```
 - **Разработка между ревью и автономные переходы:** после одобрения промежуточного ревью проект переходит в `phase: "developing"` без 4-часового тайм-аута молчания. Обновляй `current_stage`, `goal`, `goal_spec`, карту и `artifacts` через `bin/xreview progress --payload-file ...` (`project`, `role: "author"`, `expected_state_version`). Достигнув согласованной контрольной точки, сразу сам открывай следующую связанную сессию ревью командой `bin/xreview start --payload-file ...` (`project`, `expected_state_version`, обновлённые `done_items`, `remaining_items`, `artifacts`, `summary`, `next`, `details`). Для финального ревью укажи `"final_review": true` (`remaining_items: []`, все артефакты в `"ready"` или `"verified"`). Сразу после `start` запусти `listen`: в Antigravity — в фоне `bin/xreview listen --room <project_url> --room-id <room_id> --role author` (`WaitMsBeforeAsync: 500`), в Codex Desktop — `"listen": true, "claim": false` в JSON для `start`.
 - **Пауза проекта у контрольной точки (`pause` / `resume`, `operator_paused`):** человек может поставить проект на паузу кнопкой «⏸ Пауза у контрольной точки» в панели или командой `bin/xreview pause <project_url> [--reason "..."]` и снять её кнопкой «▶ Продолжить проект» или `bin/xreview resume <project_url>`:
   - Если пауза включена во время открытого ревью (`phase: "in_review"`, `operator_paused: true`), спокойно доведи текущую сессию ревью до её закрытия (`"action": "done"`). После `done` комната закрывается (`ball: "done"`), а проект встаёт в `phase: "paused"` (**не** отправляй `progress` по ходу в закрытую комнату). Даже при `final_review: true` закрытие комнаты на паузе переводит проект в `phase: "paused"` вместо окончательного завершения: `reviewer` продолжает ждать на `listen --room <project_url> --role reviewer`, а после `resume` автор получает `phase: "developing"` с закрытой комнатой и пустым `remaining_items`, сверяет итог и `operator_messages` и при достигнутой цели завершает проект через `send` (`action: "complete_project"`, актуальный `expected_state_version`, `seen_operator_msg_id`).
@@ -186,8 +274,8 @@ description: "Автоматическое кросс-ревью любой за
 - Если открытое ревью уже ждёт ревьюера, `join --no-claim --listen` напечатает `joined` и завершится. Если автор в разработке (`phase: "developing"`), проект на паузе (`phase: "paused"`) или ход у автора, команда напечатает `joined_waiting_sse` и дождётся следующего открытого ревью на потоке проекта.
 - Сразу после получения `joined` (когда мяч у ревьюера) или `ball_ready` прочитай `room` (`latest_turn`, `map_snapshot`), `goal`, `goal_spec`, `artifacts` и `operator_messages` (чтобы прочитать полный `content` артефактов, используй `bin/xreview status <project_url>`), затем подтверди начало проверки командой `bin/xreview progress --payload-file ...` с `room` (`/r/<active_room_id>`), `expected_seq` и конкретной подзадачей `subtask`. Без `progress` через 15 минут сработает `pickup_timeout`.
 - **Обязательный чек-лист ревьюера и подтверждение артефактов (поля карты и `verified_artifact_keys` работают только в `/p/<id>`; в разовой `/r/<id>` проверяй артефакты по `details`):**
-  1. На первом этапе: проверь, что автор отделил запрос человека от своих допущений (не сузив задачу по коду/PR/тикету до «только отчёта»), а также полноту `goal_spec` (ожидаемый итог, критерии завершения, границы), список целевых `artifacts`, выбранный подход и точки следующих ревью.
-  2. На каждом следующем этапе: сверяй работу с `goal`, `goal_spec` и корректировками цели в `operator_messages` и проверяй готовые артефакты (`"status": "ready"`). До финального ревью выборочно подтверждай проверенные `"ready"` артефакты при возврате замечаний (`"action": "return"`) или при промежуточном закрытии (`"action": "done"`), передавая `"verified_artifact_keys": ["key1", ...]` и `"expected_state_version": <project.state_version>` (или повторяющийся флаг `--verify-artifact <key>`).
+  1. На первом этапе (и при переводе проекта с плоского списка на структурную карту): проверь, что автор отделил запрос человека от своих допущений (не сузив задачу по коду/PR/тикету до «только отчёта»), а также полноту `goal_spec` (ожидаемый итог, критерии завершения, границы), список целевых `artifacts`, выбранный подход и точки следующих ревью. В проектах от 5 шагов на сервере с `project_roadmap` проверь, что `outcomes` задают проверяемые состояния результата (а не общие названия слоёв), ближайшие `steps` содержат конкретные `value`, `check` и зависимости (`depends_on`, `requires_artifacts`), а при миграции с плоского списка все прежние коды требований и проверочные обязательства перенесены 1-к-1 в `steps[*].check`.
+  2. На каждом следующем этапе: сверяй работу с `goal`, `goal_spec` и корректировками цели в `operator_messages`, проверяй `steps[*].evidence` у закрытых шагов карты по реальному коду и тестам и проверяй готовые артефакты (`"status": "ready"`). До финального ревью выборочно подтверждай проверенные `"ready"` артефакты при возврате замечаний (`"action": "return"`) или при промежуточном закрытии (`"action": "done"`), передавая `"verified_artifact_keys": ["key1", ...]` и `"expected_state_version": <project.state_version>` (или повторяющийся флаг `--verify-artifact <key>`).
   3. Промежуточный и финальный `done`: в **промежуточном** ревью (`final_review: false`) `"action": "done"` без `verified_artifact_keys` оставляет `"ready"` артефакты в статусе `"ready"`, а с переданным `verified_artifact_keys` (и `expected_state_version`) переводит в `"verified"` только указанные ключи. В **финальном** ревью (`final_review: true` с пустым `remaining_items`) `"action": "done"` автоматически переводит **все** текущие `"ready"` артефакты проекта в `"verified"` (любой явно переданный `expected_state_version` строго проверяется). Перед финальным `done` убедись, что цель `goal_spec` достигнута и все обещанные артефакты выпущены как одно доведённое решение без развилок вариантов.
 - После промежуточного `done` сразу оставайся слушать `/p/<id>` для автоподхвата следующего ревью.
 
@@ -205,7 +293,7 @@ description: "Автоматическое кросс-ревью любой за
 - **В Codex Desktop:** указывай `"listen": true` и `"claim": false` в `send.json` или в `start.json` с первым ходом, либо запускай `<каталог-навыка>/bin/xreview listen --room <room_or_project_url> --role <author|reviewer> --no-claim`. Сохраняй текущий ход чата открытым до прихода `ball_ready` или `project_completed`.
 - **Действия после `ball_ready` и `project_completed`:** вызывай `progress` по ходу только для открытого хода своей роли (`room.ball` равен `"reviewer"` или `"developer"`), никогда не отправляй `progress` в закрытую комнату (`room.ball: "done"`). Когда автор получает `ball_ready` с `room.ball: "done"` и `phase: "developing"` (после промежуточного ревью либо после `resume` вслед за закрытым на паузе финальным ревью), прочитай итог и `operator_messages`: если остались этапы — автономно переходи к следующему этапу; если `final_review: true` уже одобрен при пустом `remaining_items` и цель достигнута — заверши проект через `send` (`action: "complete_project"`, `expected_state_version`, `seen_operator_msg_id`), пока `reviewer` ждёт на `listen` до `project_completed`. При `project_completed`, `project.status: "completed"` или `room.ball: "done"` в разовой сессии работа завершена.
 - **Восстановление до и после вывода квитанции и правило `--fresh-request`:**
-  - **Сбой до вывода квитанции:** повтори ту же команду `start`, `send` или `message` — сохранённый в журнале `request_id` переживает обрывы сети и ошибки повторных попыток (`401`, `409`, `413`, `429`, `5xx`) и вернёт квитанцию без создания дублей.
+  - **Сбой до вывода квитанции:** повтори ту же команду `start`, `progress`, `send` или `message` — сохранённый в журнале `request_id` переживает обрывы сети и ошибки повторных попыток (`401`, `409`, `413`, `429`, `5xx`) и вернёт квитанцию без создания дублей (как для `start`, `send` и `message`, так и для проектных обновлений `progress`).
   - **Конфликт `409 idempotency_key_mismatch`:** проверь уже созданный объект готовой командой `status` из текста ошибки (`status http://server:8765/p/<id>`, `status http://server:8765/r/<id>` или `status --server http://server:8765`). Передавай разовый флаг `--fresh-request` (или `"fresh_request": true` в JSON) **только** когда осознанно начинаешь отдельную новую операцию в текущей сессии.
   - **Исключение для повтора после `--fresh-request`:** флаг `--fresh-request` (`"fresh_request": true`) сбрасывает ключ текущей сессии перед отправкой. Если ответ на команду, запущенную с `--fresh-request`, потерялся до вывода квитанции, **повторяй её уже БЕЗ `--fresh-request` и БЕЗ `"fresh_request": true`**, чтобы переиспользовать только что выданный ключ и не создать дубликат.
   - **Потеря процесса или `listen_timeout` после вывода квитанции:** **не** повторяй `start` или `send`. Один раз проверь `<каталог-навыка>/bin/xreview status <url>`; если ответа партнёра ещё нет (или проект стоит в `phase: "paused"`), запусти только `bin/xreview listen`.

@@ -2351,6 +2351,142 @@ class SkillAndConfigTest(unittest.TestCase):
             finally:
                 harness.close()
 
+    def test_skill_docs_cover_outcome_roadmap_and_execute_documented_roadmap_examples(
+        self,
+    ) -> None:
+        """Stage 3: SKILL.md & SKILL.ru.md document outcomes+steps, flat-list migration, CLI flags, and runnable JSON payloads."""
+        import re
+
+        en_text = (REPO_ROOT / "SKILL.md").read_text(encoding="utf-8")
+        ru_text = (REPO_ROOT / "SKILL.ru.md").read_text(encoding="utf-8")
+
+        for doc_name, text in (("SKILL.md", en_text), ("SKILL.ru.md", ru_text)):
+            for token in (
+                "project_roadmap",
+                "outcomes",
+                "steps",
+                "step_updates",
+                "--roadmap-file",
+                "--empty-roadmap",
+                "--step-status",
+                "--step-done",
+                "--step-defer",
+                "structured_plan_active",
+                "awaiting_artifact",
+                '"sketch"',
+                "evidence",
+                "defer_reason",
+                "depends_on",
+                "requires_artifacts",
+                "produces_artifacts",
+                "`start`, `progress`, `send`",
+            ):
+                self.assertIn(token, text, f"{doc_name} missing roadmap documentation token: {token!r}")
+
+        self.assertIn("1-to-1", en_text)
+        self.assertIn("1-к-1", ru_text)
+
+        # Verify CLI --help exposes all documented roadmap and progress-idempotency flags:
+        for subcmd in ("start", "progress", "send"):
+            help_buf = io.StringIO()
+            with patch("sys.stdout", help_buf):
+                with self.assertRaises(SystemExit) as ex:
+                    cli.main([subcmd, "--help"])
+            self.assertEqual(ex.exception.code, 0, subcmd)
+            help_out = help_buf.getvalue()
+            for fl in ("--roadmap-file", "--empty-roadmap", "--step-status", "--step-done", "--step-defer", "--fresh-request"):
+                self.assertIn(fl, help_out, f"CLI '{subcmd} --help' missing roadmap flag {fl!r}")
+            if subcmd == "progress":
+                self.assertIn("--request-id", help_out)
+
+        # Mechanically execute the documented structured roadmap initialization + incremental `step_updates` JSON payloads
+        # from BOTH SKILL.md and SKILL.ru.md against a real server!
+        for idx, (doc_name, text) in enumerate((("SKILL.md", en_text), ("SKILL.ru.md", ru_text))):
+            json_blocks = [json.loads(m.group(1)) for m in re.finditer(r" *```json\n(.*?)\n *```", text, re.S)]
+            start_proj_ex = next(b for b in json_blocks if "goal_spec" in b and "artifacts" in b)
+            prog_art_ex = next(b for b in json_blocks if "expected_state_version" in b and "artifacts" in b)
+            roadmap_init_ex = next(b for b in json_blocks if "outcomes" in b and "steps" in b)
+            step_upd_ex = next(b for b in json_blocks if "step_updates" in b)
+
+            with tempfile.TemporaryDirectory() as tmp_str:
+                tmp = Path(tmp_str).resolve()
+                harness = SwappableServerHarness(tmp / f"roadmap_doc_{idx}.db", version="1" * 40)
+                try:
+                    env_patch = patch.dict(
+                        os.environ,
+                        {
+                            "XREVIEW_SERVER": "http://127.0.0.1:8765",
+                            "XREVIEW_CONFIG_DIR": str(tmp / "cfg"),
+                            "XREVIEW_STATE_DIR": str(tmp / "state"),
+                        },
+                        clear=False,
+                    )
+                    start_pf = tmp / "start-project.json"
+                    start_pf.write_text(json.dumps(start_proj_ex, ensure_ascii=False), encoding="utf-8")
+                    start_out = io.StringIO()
+                    with env_patch, patch("xreview.cli.ReviewClient", side_effect=lambda *a, **kw: harness.client()), patch("sys.stdout", start_out):
+                        self.assertEqual(cli.main(["start", "--payload-file", str(start_pf)]), 0, doc_name)
+                    created = json.loads(start_out.getvalue())
+                    pid = created["project_id"]
+                    r1_id = created["active_room"]["room_id"]
+
+                    harness.client().send_turn(
+                        room_id=r1_id,
+                        actor="reviewer",
+                        client_name="Codex",
+                        action="done",
+                        expected_turn_seq=1,
+                        seen_operator_msg_id=0,
+                        summary_primary="Stage 1 aligned.",
+                        summary_next="Proceed to structured roadmap.",
+                        request_id=f"rm-r1-done-{idx}",
+                    )
+
+                    # Bring `sqlite-store` to `"ready"` first using the documented `prog_art_ex`, then apply `roadmap_init_ex` and `step_upd_ex`:
+                    art_pf = tmp / "prog-art.json"
+                    art_pf.write_text(
+                        json.dumps(dict(prog_art_ex, project=f"http://127.0.0.1:8765/p/{pid}", fresh_request=True), ensure_ascii=False),
+                        encoding="utf-8",
+                    )
+                    with env_patch, patch("xreview.cli.ReviewClient", side_effect=lambda *a, **kw: harness.client()), patch("sys.stdout", io.StringIO()):
+                        self.assertEqual(cli.main(["progress", "--payload-file", str(art_pf)]), 0, doc_name)
+
+                    rm_payload = dict(
+                        roadmap_init_ex,
+                        project=f"http://127.0.0.1:8765/p/{pid}",
+                        expected_state_version=3,
+                        fresh_request=True,
+                    )
+                    rm_pf = tmp / "prog-rm.json"
+                    rm_pf.write_text(json.dumps(rm_payload, ensure_ascii=False), encoding="utf-8")
+                    rm_out = io.StringIO()
+                    with env_patch, patch("xreview.cli.ReviewClient", side_effect=lambda *a, **kw: harness.client()), patch("sys.stdout", rm_out):
+                        self.assertEqual(cli.main(["progress", "--payload-file", str(rm_pf)]), 0, doc_name)
+                    rm_proj = json.loads(rm_out.getvalue())["project"]
+                    self.assertTrue(rm_proj["roadmap_summary"]["has_roadmap"], doc_name)
+                    self.assertEqual(rm_proj["outcomes"][0]["status"], "in_progress", doc_name)
+                    self.assertEqual(rm_proj["outcomes"][1]["status"], "blocked", doc_name)
+                    self.assertEqual(rm_proj["steps"][2]["effective_status"], "blocked", doc_name)
+
+                    upd_payload = dict(
+                        step_upd_ex,
+                        project=f"http://127.0.0.1:8765/p/{pid}",
+                        expected_state_version=4,
+                        fresh_request=True,
+                    )
+                    upd_pf = tmp / "prog-step-upd.json"
+                    upd_pf.write_text(json.dumps(upd_payload, ensure_ascii=False), encoding="utf-8")
+                    upd_out = io.StringIO()
+                    with env_patch, patch("xreview.cli.ReviewClient", side_effect=lambda *a, **kw: harness.client()), patch("sys.stdout", upd_out):
+                        self.assertEqual(cli.main(["progress", "--payload-file", str(upd_pf)]), 0, doc_name)
+                    upd_proj = json.loads(upd_out.getvalue())["project"]
+                    self.assertEqual(upd_proj["outcomes"][0]["status"], "done", doc_name)
+                    self.assertEqual(upd_proj["steps"][1]["status"], "done", doc_name)
+                    self.assertEqual(upd_proj["steps"][2]["status"], "in_progress", doc_name)
+                    self.assertEqual(upd_proj["steps"][2]["detail"], "detailed", doc_name)
+                finally:
+                    harness.close()
+
 
 if __name__ == "__main__":
     unittest.main()
