@@ -372,6 +372,8 @@ PROGRESS_PAYLOAD_KEYS = frozenset(
         "final_review",
         "claim",
         "client",
+        "request_id",
+        "fresh_request",
     }
 )
 SEND_PAYLOAD_KEYS = frozenset(
@@ -2887,6 +2889,13 @@ def cmd_progress(args: argparse.Namespace) -> int:
     )
     claim = _pick_bool(args.claim, payload, "claim", default=True)
     client_name = _pick_opt_str(args.client, payload, ("client",))
+    explicit_req_id = _pick_opt_str(getattr(args, "request_id", None), payload, ("request_id",))
+    fresh_request = _pick_bool(
+        getattr(args, "fresh_request", None),
+        payload,
+        "fresh_request",
+        default=False,
+    )
 
     server_url, target_kind, target_id = parse_any_target(
         raw_target, explicit_server, cfg_dir, default_kind=def_kind
@@ -2895,6 +2904,24 @@ def cmd_progress(args: argparse.Namespace) -> int:
     client = ReviewClient(base_url=server_url, token=token)
     canonical_role = normalize_role(role_raw, "role")
     expected_seq = _pick_opt_int(args.expected_seq, payload, ("expected_seq", "expected_turn_seq"))
+    has_map_fields = empty_roadmap or any(
+        val is not None
+        for val in (
+            expected_state_ver,
+            goal,
+            goal_spec,
+            artifacts,
+            outcomes,
+            steps,
+            step_updates,
+            done_items,
+            remaining_items,
+            deferred_items,
+            current_stage,
+            final_review_opt,
+        )
+    )
+    use_durable_req = bool(explicit_req_id or has_map_fields)
 
     if target_kind == "project":
         project_id = target_id
@@ -2921,35 +2948,85 @@ def cmd_progress(args: argparse.Namespace) -> int:
                     "--expected-state-version (or --room-id with --expected-seq) is required for project progress"
                 )
 
-        res_p = client.update_project_progress(
-            project_id=project_id,
-            actor=canonical_role,
-            expected_state_version=expected_state_ver,
-            room_id=explicit_room_id,
-            expected_turn_seq=expected_seq,
-            subtask=subtask,
-            current_stage=current_stage,
-            goal=goal,
-            goal_spec=goal_spec,
-            artifacts=artifacts,
-            outcomes=outcomes,
-            steps=steps,
-            step_updates=step_updates,
-            empty_roadmap=empty_roadmap,
-            findings=findings_prog,
-            done_items=done_items,
-            remaining_items=remaining_items,
-            deferred_items=deferred_items,
-            final_review=final_review_opt,
-            claim=claim,
-            client_name=client_name,
-        )
+        req_id_p: str | None = None
+        journal_path_p: Path | None = None
+        reused_prog_p = False
+        if use_durable_req:
+            p_prog_intent: dict[str, Any] = {
+                "op": "project_progress",
+                "server": server_url,
+                "project_id": project_id,
+                "room_id": explicit_room_id,
+                "role": canonical_role,
+                "expected_turn_seq": expected_seq,
+                "expected_state_version": expected_state_ver,
+                "subtask": subtask,
+                "current_stage": current_stage,
+                "goal": goal,
+                "goal_spec": goal_spec,
+                "artifacts": artifacts,
+                "outcomes": outcomes,
+                "steps": steps,
+                "step_updates": step_updates,
+                "empty_roadmap": empty_roadmap,
+                "findings": findings_prog,
+                "done_items": done_items,
+                "remaining_items": remaining_items,
+                "deferred_items": deferred_items,
+                "final_review": final_review_opt,
+                "claim": claim,
+                "client": client_name,
+                "session": session_id,
+            }
+            req_id_p, journal_path_p, reused_prog_p = acquire_durable_request_id(
+                intent=p_prog_intent,
+                explicit_request_id=explicit_req_id,
+                prefix="prog",
+                config_dir=cfg_dir,
+                session_id=session_id,
+                server_url=server_url,
+                room_id=explicit_room_id or project_id,
+                canonical_role=canonical_role,
+                fresh_request=fresh_request,
+            )
+        try:
+            res_p = client.update_project_progress(
+                project_id=project_id,
+                actor=canonical_role,
+                expected_state_version=expected_state_ver,
+                room_id=explicit_room_id,
+                expected_turn_seq=expected_seq,
+                subtask=subtask,
+                current_stage=current_stage,
+                goal=goal,
+                goal_spec=goal_spec,
+                artifacts=artifacts,
+                outcomes=outcomes,
+                steps=steps,
+                step_updates=step_updates,
+                empty_roadmap=empty_roadmap,
+                findings=findings_prog,
+                done_items=done_items,
+                remaining_items=remaining_items,
+                deferred_items=deferred_items,
+                final_review=final_review_opt,
+                claim=claim,
+                client_name=client_name,
+                request_id=req_id_p,
+            )
+        except RemoteAPIError as exc:
+            _handle_journal_on_remote_error(exc, journal_path_p, reused_prog_p, server_url)
+            raise
+
         proj = res_p["project"]
         room_p = res_p.get("room")
         out_pp: dict[str, Any] = {
             "event": "progress_updated",
             "changed": bool(res_p.get("changed", False)),
+            "replayed": bool(res_p.get("replayed", False)),
         }
+        if req_id_p is not None:
+            out_pp["request_id"] = req_id_p
         if isinstance(room_p, dict):
             out_pp["turn_count"] = room_p["turn_count"]
             out_pp["ball"] = room_p["ball"]
@@ -2972,6 +3049,7 @@ def cmd_progress(args: argparse.Namespace) -> int:
                 last_operator_msg_id=int(proj.get("last_operator_msg_id", 0)),
                 session_id=session_id,
             )
+        clear_durable_request_id(journal_path_p)
         return 0
 
     room_id = target_id
@@ -2984,28 +3062,75 @@ def cmd_progress(args: argparse.Namespace) -> int:
             "--expected-seq is required (via CLI flag, --payload-file, or a bound per-chat --session)"
         )
 
-    res = client.update_progress(
-        room_id=room_id,
-        actor=canonical_role,
-        expected_turn_seq=expected_seq,
-        subtask=subtask,
-        claim=claim,
-        client_name=client_name,
-        expected_state_version=expected_state_ver,
-        goal=goal,
-        goal_spec=goal_spec,
-        artifacts=artifacts,
-        outcomes=outcomes,
-        steps=steps,
-        step_updates=step_updates,
-        empty_roadmap=empty_roadmap,
-        findings=findings_prog,
-        done_items=done_items,
-        remaining_items=remaining_items,
-        deferred_items=deferred_items,
-        current_stage=current_stage,
-        final_review=final_review_opt,
-    )
+    req_id_r: str | None = None
+    journal_path_r: Path | None = None
+    reused_prog_r = False
+    if use_durable_req:
+        r_prog_intent: dict[str, Any] = {
+            "op": "room_progress",
+            "server": server_url,
+            "room_id": room_id,
+            "role": canonical_role,
+            "expected_turn_seq": expected_seq,
+            "expected_state_version": expected_state_ver,
+            "subtask": subtask,
+            "current_stage": current_stage,
+            "goal": goal,
+            "goal_spec": goal_spec,
+            "artifacts": artifacts,
+            "outcomes": outcomes,
+            "steps": steps,
+            "step_updates": step_updates,
+            "empty_roadmap": empty_roadmap,
+            "findings": findings_prog,
+            "done_items": done_items,
+            "remaining_items": remaining_items,
+            "deferred_items": deferred_items,
+            "final_review": final_review_opt,
+            "claim": claim,
+            "client": client_name,
+            "session": session_id,
+        }
+        req_id_r, journal_path_r, reused_prog_r = acquire_durable_request_id(
+            intent=r_prog_intent,
+            explicit_request_id=explicit_req_id,
+            prefix="prog",
+            config_dir=cfg_dir,
+            session_id=session_id,
+            server_url=server_url,
+            room_id=room_id,
+            canonical_role=canonical_role,
+            fresh_request=fresh_request,
+        )
+
+    try:
+        res = client.update_progress(
+            room_id=room_id,
+            actor=canonical_role,
+            expected_turn_seq=expected_seq,
+            subtask=subtask,
+            claim=claim,
+            client_name=client_name,
+            expected_state_version=expected_state_ver,
+            goal=goal,
+            goal_spec=goal_spec,
+            artifacts=artifacts,
+            outcomes=outcomes,
+            steps=steps,
+            step_updates=step_updates,
+            empty_roadmap=empty_roadmap,
+            findings=findings_prog,
+            done_items=done_items,
+            remaining_items=remaining_items,
+            deferred_items=deferred_items,
+            current_stage=current_stage,
+            final_review=final_review_opt,
+            request_id=req_id_r,
+        )
+    except RemoteAPIError as exc:
+        _handle_journal_on_remote_error(exc, journal_path_r, reused_prog_r, server_url)
+        raise
+
     room = res["room"]
     room_url = f"{server_url}/r/{room_id}"
     out_r: dict[str, Any] = {
@@ -3017,8 +3142,11 @@ def cmd_progress(args: argparse.Namespace) -> int:
         "work_state": room["work_state"],
         "subtask": room["subtask"],
         "changed": bool(res.get("changed", False)),
+        "replayed": bool(res.get("replayed", False)),
         "room": _compact_primary_room(room),
     }
+    if req_id_r is not None:
+        out_r["request_id"] = req_id_r
     if isinstance(res.get("project"), dict):
         proj_r = res["project"]
         out_r.update(_project_view_fields(server_url, proj_r, room))
@@ -3033,6 +3161,7 @@ def cmd_progress(args: argparse.Namespace) -> int:
         last_operator_msg_id=int(room.get("last_operator_msg_id", 0)),
         session_id=session_id,
     )
+    clear_durable_request_id(journal_path_r)
     return 0
 
 
@@ -4254,6 +4383,13 @@ def main(argv: list[str] | None = None) -> int:
     p_prog.add_argument("--not-final-review", dest="final_review", action="store_false", default=None)
     p_prog.add_argument("--no-claim", dest="claim", action="store_false", default=None)
     p_prog.add_argument("--client", default=None, help="Optional client display name")
+    p_prog.add_argument("--request-id", default=None)
+    p_prog.add_argument(
+        "--fresh-request",
+        action="store_true",
+        default=None,
+        help="Discard any saved pending request_id journal for this command and generate a fresh request_id",
+    )
 
     p_send = sub.add_parser("send", parents=[common])
     p_send.add_argument("--payload-file", default=None, help="JSON file with send arguments")

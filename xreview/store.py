@@ -35,8 +35,9 @@ BALL_STATES = frozenset({"developer", "reviewer", "operator_dev", "operator_rev"
 MAX_TITLE_CHARS = 200
 MAX_GOAL_CHARS = 1_000
 MAX_GOAL_SPEC_CHARS = 4_000
-MAX_SUBTASK_CHARS = 240
+MAX_SUBTASK_CHARS = 300
 MAX_MAP_ITEM_CHARS = 300
+MAX_DEFERRED_REASON_CHARS = 360
 MAX_MAP_ITEMS = 100
 MAX_CLIENT_CHARS = 80
 MAX_SUMMARY_CHARS = 400
@@ -563,10 +564,23 @@ def _clean_deferred_items(value: Any) -> list[dict[str, str]]:
         reason_txt = _clean_required_line(
             entry.get("reason"),
             f"deferred_items[{idx}].reason",
-            MAX_MAP_ITEM_CHARS,
+            MAX_DEFERRED_REASON_CHARS,
         )
         cleaned.append({"item": item_txt, "reason": reason_txt})
     return cleaned
+
+
+def _normalize_legacy_list_for_hash(
+    has_field: bool,
+    raw_value: Any,
+    cleaner: Callable[[Any], Any],
+) -> Any:
+    if not has_field or raw_value is None:
+        return None
+    try:
+        return cleaner(raw_value)
+    except ValidationError:
+        return {"__raw__": repr(raw_value)}
 
 
 def _safe_json_list(raw: Any) -> list[Any]:
@@ -1886,11 +1900,55 @@ def _derive_legacy_map_from_steps(
     return done_items, remaining_items, deferred_items
 
 
-def _default_stage_from_steps(steps: list[dict[str, Any]], remaining_items: list[str]) -> str:
-    for s in steps:
-        if s.get("status") == "in_progress":
-            return f"{s['key']} · {s['title']}"
-    return remaining_items[0] if remaining_items else ""
+def _default_stage_from_steps(
+    outcomes: list[dict[str, Any]],
+    steps: list[dict[str, Any]],
+    artifacts: list[dict[str, Any]],
+) -> str:
+    if not steps:
+        return ""
+    _, enriched_steps, _ = _enrich_roadmap_views(outcomes, steps, artifacts)
+    for target_eff in ("in_progress", "ready", "sketch", "blocked"):
+        for s in enriched_steps:
+            if s.get("effective_status") == target_eff:
+                return f"{s['key']} · {s['title']}"
+    return ""
+
+
+def _resolve_roadmap_stage(
+    *,
+    explicit_stage: str | None,
+    fallback_subtask: str | None,
+    prev_stage: str,
+    cur_outcomes: list[dict[str, Any]],
+    cur_steps: list[dict[str, Any]],
+    cur_artifacts: list[dict[str, Any]],
+    eff_outcomes: list[dict[str, Any]],
+    eff_steps: list[dict[str, Any]],
+    eff_artifacts: list[dict[str, Any]],
+) -> str:
+    if explicit_stage is not None:
+        return explicit_stage
+    auto_now = _default_stage_from_steps(eff_outcomes, eff_steps, eff_artifacts)
+    prev_clean = str(prev_stage or "").strip()
+    if prev_clean:
+        prev_auto = (
+            _default_stage_from_steps(cur_outcomes, cur_steps, cur_artifacts)
+            if cur_steps
+            else ""
+        )
+        cur_step_labels = {f"{s['key']} · {s['title']}" for s in cur_steps}
+        open_eff_labels = {
+            f"{s['key']} · {s['title']}"
+            for s in eff_steps
+            if s.get("status") in ("planned", "in_progress")
+        }
+        is_prev_auto_managed = prev_clean == prev_auto or (
+            prev_clean in cur_step_labels and prev_clean not in open_eff_labels
+        )
+        if not is_prev_auto_managed:
+            return prev_clean
+    return auto_now or (fallback_subtask or "")
 
 
 def _resolve_project_roadmap_mutation(
@@ -1906,11 +1964,15 @@ def _resolve_project_roadmap_mutation(
     steps_in: list[dict[str, Any]] | None,
     step_updates_in: list[dict[str, Any]] | None,
     empty_roadmap: bool,
-    done_in: list[str] | None,
-    rem_in: list[str] | None,
-    def_in: list[dict[str, str]] | None,
+    raw_done_in: Any = None,
+    has_done_in: bool = False,
+    raw_rem_in: Any = None,
+    has_rem_in: bool = False,
+    raw_def_in: Any = None,
+    has_def_in: bool = False,
     now: float,
     is_create: bool = False,
+    require_rem_list_when_legacy_create: bool = False,
 ) -> tuple[
     list[dict[str, Any]],
     list[dict[str, Any]],
@@ -1925,9 +1987,17 @@ def _resolve_project_roadmap_mutation(
             raise ValidationError(
                 "cannot combine empty_roadmap=True with outcomes, steps, or step_updates"
             )
-        eff_done = done_in if done_in is not None else []
-        eff_rem = rem_in if rem_in is not None else []
-        eff_def = def_in if def_in is not None else []
+        eff_done = (
+            _clean_map_items(raw_done_in, "done_items", allow_empty=True)
+            if has_done_in
+            else []
+        )
+        eff_rem = (
+            _clean_map_items(raw_rem_in, "remaining_items", allow_empty=True)
+            if has_rem_in
+            else []
+        )
+        eff_def = _clean_deferred_items(raw_def_in) if has_def_in else []
         if not eff_done and not eff_rem and not eff_def:
             raise ValidationError(
                 "empty_roadmap=True requires non-empty replacement map items "
@@ -1952,7 +2022,7 @@ def _resolve_project_roadmap_mutation(
         or step_updates_in is not None
     )
     if wants_structured:
-        if done_in is not None or rem_in is not None or def_in is not None:
+        if has_done_in or has_rem_in or has_def_in:
             raise ConflictError(
                 "structured_plan_active",
                 (
@@ -1990,6 +2060,20 @@ def _resolve_project_roadmap_mutation(
         eff_done, eff_rem, eff_def = _derive_legacy_map_from_steps(eff_steps)
         return eff_outcomes, eff_steps, eff_done, eff_rem, eff_def
 
+    done_in = (
+        _clean_map_items(raw_done_in, "done_items", allow_empty=True)
+        if has_done_in
+        else None
+    )
+    if has_rem_in or require_rem_list_when_legacy_create:
+        rem_in: list[str] | None = _clean_map_items(
+            raw_rem_in,
+            "remaining_items",
+            allow_empty=True,
+        )
+    else:
+        rem_in = None
+    def_in = _clean_deferred_items(raw_def_in) if has_def_in else None
     eff_done = done_in if done_in is not None else cur_done
     eff_rem = rem_in if rem_in is not None else cur_rem
     eff_def = def_in if def_in is not None else cur_def
@@ -3285,6 +3369,16 @@ class ReviewStore:
 
                 CREATE INDEX IF NOT EXISTS idx_webhook_notifications_due
                     ON webhook_notifications(status, next_attempt_at);
+
+                CREATE TABLE IF NOT EXISTS progress_requests (
+                    request_id TEXT PRIMARY KEY,
+                    project_id TEXT REFERENCES projects(project_id),
+                    room_id TEXT REFERENCES rooms(room_id),
+                    actor TEXT NOT NULL,
+                    payload_hash TEXT NOT NULL,
+                    changed INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL
+                );
                 """
             )
             wh_cols = {
@@ -5935,21 +6029,12 @@ class ReviewStore:
             if has_verified_keys
             else None
         )
-        cleaned_done_edit: list[str] | None = (
-            _clean_map_items(payload["done_items"], "done_items", allow_empty=True)
-            if "done_items" in payload and payload.get("done_items") is not None
-            else None
-        )
-        cleaned_rem_edit: list[str] | None = (
-            _clean_map_items(payload["remaining_items"], "remaining_items", allow_empty=True)
-            if "remaining_items" in payload and payload.get("remaining_items") is not None
-            else None
-        )
-        cleaned_def_edit: list[dict[str, str]] | None = (
-            _clean_deferred_items(payload["deferred_items"])
-            if "deferred_items" in payload and payload.get("deferred_items") is not None
-            else None
-        )
+        has_done_edit = "done_items" in payload and payload.get("done_items") is not None
+        raw_done_edit = payload.get("done_items") if has_done_edit else None
+        has_rem_edit = "remaining_items" in payload and payload.get("remaining_items") is not None
+        raw_rem_edit = payload.get("remaining_items") if has_rem_edit else None
+        has_def_edit = "deferred_items" in payload and payload.get("deferred_items") is not None
+        raw_def_edit = payload.get("deferred_items") if has_def_edit else None
         cleaned_stage_edit: str | None = None
         if "current_stage" in payload and payload.get("current_stage") is not None:
             cleaned_stage_edit = " ".join(
@@ -5993,9 +6078,21 @@ class ReviewStore:
         if has_map_edit:
             map_hash_obj: dict[str, Any] = {
                 "expected_state_version": exp_state_ver,
-                "done_items": cleaned_done_edit,
-                "remaining_items": cleaned_rem_edit,
-                "deferred_items": cleaned_def_edit,
+                "done_items": _normalize_legacy_list_for_hash(
+                    has_done_edit,
+                    raw_done_edit,
+                    lambda v: _clean_map_items(v, "done_items", allow_empty=True),
+                ),
+                "remaining_items": _normalize_legacy_list_for_hash(
+                    has_rem_edit,
+                    raw_rem_edit,
+                    lambda v: _clean_map_items(v, "remaining_items", allow_empty=True),
+                ),
+                "deferred_items": _normalize_legacy_list_for_hash(
+                    has_def_edit,
+                    raw_def_edit,
+                    _clean_deferred_items,
+                ),
                 "current_stage": cleaned_stage_edit,
                 "final_review": final_rev_edit,
             }
@@ -6285,6 +6382,13 @@ class ReviewStore:
                     ]
                     cur_outcomes = _load_stored_outcomes(proj_row["outcomes_json"])
                     cur_steps = _load_stored_steps(proj_row["steps_json"])
+                    was_map_empty_turn = (
+                        not cur_outcomes
+                        and not cur_steps
+                        and not cur_done
+                        and not cur_rem
+                        and not cur_def
+                    )
                     prev_artifacts_snap = list(cur_artifacts)
                     eff_goal = (
                         cleaned_goal_edit
@@ -6295,11 +6399,6 @@ class ReviewStore:
                         cleaned_goal_spec_edit
                         if cleaned_goal_spec_edit is not None
                         else str(proj_row["goal_spec"] or "")
-                    )
-                    eff_stage = (
-                        cleaned_stage_edit
-                        if cleaned_stage_edit is not None
-                        else (cleaned_subtask if has_subtask else (proj_row["current_stage"] or ""))
                     )
                     if parsed_artifacts_edit is not None:
                         cur_artifacts, _ = _apply_author_artifacts_update(
@@ -6317,14 +6416,49 @@ class ReviewStore:
                         steps_in=parsed_steps_edit,
                         step_updates_in=parsed_step_updates_edit,
                         empty_roadmap=empty_roadmap_edit,
-                        done_in=cleaned_done_edit,
-                        rem_in=cleaned_rem_edit,
-                        def_in=cleaned_def_edit,
+                        raw_done_in=raw_done_edit,
+                        has_done_in=has_done_edit,
+                        raw_rem_in=raw_rem_edit,
+                        has_rem_in=has_rem_edit,
+                        raw_def_in=raw_def_edit,
+                        has_def_in=has_def_edit,
                         now=now,
                     )
+                    if eff_steps:
+                        prev_p_stage = str(proj_row["current_stage"] or "")
+                        eff_stage = _resolve_roadmap_stage(
+                            explicit_stage=cleaned_stage_edit,
+                            fallback_subtask=(cleaned_subtask if (has_subtask and not prev_p_stage) else None),
+                            prev_stage=prev_p_stage,
+                            cur_outcomes=cur_outcomes,
+                            cur_steps=cur_steps,
+                            cur_artifacts=prev_artifacts_snap,
+                            eff_outcomes=eff_outcomes,
+                            eff_steps=eff_steps,
+                            eff_artifacts=cur_artifacts,
+                        )
+                    else:
+                        eff_stage = (
+                            cleaned_stage_edit
+                            if cleaned_stage_edit is not None
+                            else (cleaned_subtask if has_subtask else (proj_row["current_stage"] or ""))
+                        )
                     if final_rev_edit is not None:
                         next_is_final = final_rev_edit
-                    if not eff_outcomes and not eff_done and not eff_rem and not eff_def:
+                    touched_turn_map = (
+                        bool(eff_outcomes)
+                        or empty_roadmap_edit
+                        or has_done_edit
+                        or has_rem_edit
+                        or has_def_edit
+                    )
+                    if was_map_empty_turn:
+                        if touched_turn_map and not eff_rem:
+                            raise ValidationError(
+                                "initial project plan must include at least one item in remaining_items "
+                                "(or at least one planned/in_progress roadmap step)"
+                            )
+                    elif not eff_outcomes and not eff_done and not eff_rem and not eff_def:
                         raise ValidationError("project map cannot have empty done_items and remaining_items")
                     if next_is_final:
                         _ensure_project_ready_for_closure(
@@ -6660,23 +6794,15 @@ class ReviewStore:
             if "artifacts" in payload and payload.get("artifacts") is not None
             else None
         )
-        cleaned_done_edit: list[str] | None = (
-            _clean_map_items(payload["done_items"], "done_items", allow_empty=True)
-            if "done_items" in payload and payload.get("done_items") is not None
-            else None
-        )
-        cleaned_rem_edit: list[str] | None = (
-            _clean_map_items(payload["remaining_items"], "remaining_items", allow_empty=True)
-            if "remaining_items" in payload and payload.get("remaining_items") is not None
-            else None
-        )
-        cleaned_def_edit: list[dict[str, str]] | None = (
-            _clean_deferred_items(payload["deferred_items"])
-            if "deferred_items" in payload and payload.get("deferred_items") is not None
-            else None
-        )
+        has_done_edit = "done_items" in payload and payload.get("done_items") is not None
+        raw_done_edit = payload.get("done_items") if has_done_edit else None
+        has_rem_edit = "remaining_items" in payload and payload.get("remaining_items") is not None
+        raw_rem_edit = payload.get("remaining_items") if has_rem_edit else None
+        has_def_edit = "deferred_items" in payload and payload.get("deferred_items") is not None
+        raw_def_edit = payload.get("deferred_items") if has_def_edit else None
+        has_stage_edit = "current_stage" in payload and payload.get("current_stage") is not None
         cleaned_stage_edit: str | None = None
-        if "current_stage" in payload and payload.get("current_stage") is not None:
+        if has_stage_edit:
             cleaned_stage_edit = " ".join(
                 _clean_optional_text(payload.get("current_stage"), "current_stage", MAX_SUBTASK_CHARS).split()
             )
@@ -6700,6 +6826,7 @@ class ReviewStore:
             if "findings" in payload and payload.get("findings") is not None
             else None
         )
+        req_id = _clean_optional_request_id(payload.get("request_id"))
 
         now = self._clock()
         role_flag = "author" if actor == "developer" else "reviewer"
@@ -6721,6 +6848,87 @@ class ReviewStore:
                     )
                 if has_map_edit and not room_proj_id:
                     raise ValidationError("project map and artifact fields can only be updated on a project review room")
+
+                prog_req_hash = ""
+                if req_id is not None:
+                    prog_req_hash = _payload_digest(
+                        {
+                            "op": "room_progress",
+                            "project_id": room_proj_id,
+                            "room_id": room_id,
+                            "actor": actor,
+                            "expected_turn_seq": expected_seq,
+                            "claim": raw_claim,
+                            "has_subtask": has_subtask,
+                            "subtask": cleaned_subtask,
+                            "client_name": explicit_client,
+                            "expected_state_version": exp_state_ver,
+                            "has_map_edit": has_map_edit,
+                            "goal": cleaned_goal_edit,
+                            "goal_spec": cleaned_goal_spec_edit,
+                            "artifacts": parsed_artifacts_edit,
+                            "outcomes": parsed_outcomes_edit,
+                            "steps": parsed_steps_edit,
+                            "step_updates": parsed_step_updates_edit,
+                            "empty_roadmap": empty_roadmap_edit,
+                            "done_items": _normalize_legacy_list_for_hash(
+                                has_done_edit,
+                                raw_done_edit,
+                                lambda v: _clean_map_items(v, "done_items", allow_empty=True),
+                            ),
+                            "remaining_items": _normalize_legacy_list_for_hash(
+                                has_rem_edit,
+                                raw_rem_edit,
+                                lambda v: _clean_map_items(v, "remaining_items", allow_empty=True),
+                            ),
+                            "deferred_items": _normalize_legacy_list_for_hash(
+                                has_def_edit,
+                                raw_def_edit,
+                                _clean_deferred_items,
+                            ),
+                            "has_current_stage": has_stage_edit,
+                            "current_stage": cleaned_stage_edit,
+                            "final_review": final_rev_edit,
+                            "findings": parsed_findings_edit,
+                        }
+                    )
+                    prior_prog = conn.execute(
+                        "SELECT * FROM progress_requests WHERE request_id = ?",
+                        (req_id,),
+                    ).fetchone()
+                    if prior_prog is not None:
+                        if (
+                            prior_prog["room_id"] != room_id
+                            or prior_prog["project_id"] != room_proj_id
+                            or prior_prog["payload_hash"] != prog_req_hash
+                        ):
+                            loc_parts: list[str] = []
+                            if prior_prog["project_id"]:
+                                loc_parts.append(f"existing project_id={prior_prog['project_id']}")
+                            if prior_prog["room_id"]:
+                                loc_parts.append(f"existing room_id={prior_prog['room_id']}")
+                            loc_suffix = f" ({', '.join(loc_parts)})" if loc_parts else ""
+                            raise ConflictError(
+                                "idempotency_key_mismatch",
+                                f"request_id was already used with different progress parameters{loc_suffix}",
+                            )
+                        view_rep = self._build_room_view(conn, room_row, include_turns=True)
+                        out_rep: dict[str, Any] = {
+                            "room": view_rep,
+                            "changed": bool(prior_prog["changed"]),
+                            "replayed": True,
+                        }
+                        if room_proj_id:
+                            pr_rep = conn.execute(
+                                "SELECT * FROM projects WHERE project_id = ?",
+                                (room_proj_id,),
+                            ).fetchone()
+                            if pr_rep is not None:
+                                out_rep["project"] = self._build_project_view(
+                                    conn, pr_rep, include_details=True
+                                )
+                        conn.execute("COMMIT")
+                        return out_rep
 
                 current_ball = room_row["ball"]
                 if current_ball == "done":
@@ -6797,6 +7005,13 @@ class ReviewStore:
                     cur_artifacts = _load_stored_artifacts(proj_row["artifacts_json"])
                     cur_outcomes = _load_stored_outcomes(proj_row["outcomes_json"])
                     cur_steps = _load_stored_steps(proj_row["steps_json"])
+                    was_map_empty_prog = (
+                        not cur_outcomes
+                        and not cur_steps
+                        and not cur_done
+                        and not cur_rem
+                        and not cur_def
+                    )
                     eff_goal = (
                         cleaned_goal_edit
                         if cleaned_goal_edit is not None
@@ -6806,11 +7021,6 @@ class ReviewStore:
                         cleaned_goal_spec_edit
                         if cleaned_goal_spec_edit is not None
                         else str(proj_row["goal_spec"] or "")
-                    )
-                    eff_stage = (
-                        cleaned_stage_edit
-                        if cleaned_stage_edit is not None
-                        else (proj_row["current_stage"] or "")
                     )
                     eff_artifacts = cur_artifacts
                     if parsed_artifacts_edit is not None:
@@ -6829,14 +7039,48 @@ class ReviewStore:
                         steps_in=parsed_steps_edit,
                         step_updates_in=parsed_step_updates_edit,
                         empty_roadmap=empty_roadmap_edit,
-                        done_in=cleaned_done_edit,
-                        rem_in=cleaned_rem_edit,
-                        def_in=cleaned_def_edit,
+                        raw_done_in=raw_done_edit,
+                        has_done_in=has_done_edit,
+                        raw_rem_in=raw_rem_edit,
+                        has_rem_in=has_rem_edit,
+                        raw_def_in=raw_def_edit,
+                        has_def_in=has_def_edit,
                         now=now,
                     )
+                    if eff_steps:
+                        eff_stage = _resolve_roadmap_stage(
+                            explicit_stage=cleaned_stage_edit,
+                            fallback_subtask=None,
+                            prev_stage=str(proj_row["current_stage"] or ""),
+                            cur_outcomes=cur_outcomes,
+                            cur_steps=cur_steps,
+                            cur_artifacts=cur_artifacts,
+                            eff_outcomes=eff_outcomes,
+                            eff_steps=eff_steps,
+                            eff_artifacts=eff_artifacts,
+                        )
+                    else:
+                        eff_stage = (
+                            cleaned_stage_edit
+                            if cleaned_stage_edit is not None
+                            else (proj_row["current_stage"] or "")
+                        )
                     if final_rev_edit is not None:
                         next_is_final = final_rev_edit
-                    if not eff_outcomes and not eff_done and not eff_rem and not eff_def:
+                    touched_prog_map = (
+                        bool(eff_outcomes)
+                        or empty_roadmap_edit
+                        or has_done_edit
+                        or has_rem_edit
+                        or has_def_edit
+                    )
+                    if was_map_empty_prog:
+                        if touched_prog_map and not eff_rem:
+                            raise ValidationError(
+                                "initial project plan must include at least one item in remaining_items "
+                                "(or at least one planned/in_progress roadmap step)"
+                            )
+                    elif not eff_outcomes and not eff_done and not eff_rem and not eff_def:
                         raise ValidationError("project map cannot have empty done_items and remaining_items")
                     if next_is_final:
                         _ensure_project_ready_for_closure(
@@ -6998,6 +7242,15 @@ class ReviewStore:
                         (now, room_id),
                     )
 
+                if req_id is not None:
+                    conn.execute(
+                        """
+                        INSERT INTO progress_requests (
+                            request_id, project_id, room_id, actor, payload_hash, changed, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (req_id, room_proj_id, room_id, actor, prog_req_hash, 1 if changed else 0, now),
+                    )
                 updated_room = conn.execute(
                     "SELECT * FROM rooms WHERE room_id = ?", (room_id,)
                 ).fetchone()
@@ -7031,7 +7284,7 @@ class ReviewStore:
             view["work_state"],
             view["subtask"],
         )
-        out_res: dict[str, Any] = {"room": view, "changed": changed}
+        out_res: dict[str, Any] = {"room": view, "changed": changed, "replayed": False}
         if proj_view_out is not None:
             out_res["project"] = proj_view_out
         return out_res
@@ -7244,30 +7497,9 @@ class ReviewStore:
             has_init_roadmap,
         ) = _parse_roadmap_edit_inputs(payload)
 
-        done_in = (
-            _clean_map_items(payload.get("done_items"), "done_items", allow_empty=True)
-            if payload.get("done_items") is not None
-            else None
-        )
-        if payload.get("remaining_items") is not None:
-            rem_in: list[str] | None = _clean_map_items(
-                payload.get("remaining_items"),
-                "remaining_items",
-                allow_empty=True,
-            )
-        elif is_operator_created or has_init_roadmap:
-            rem_in = None
-        else:
-            rem_in = _clean_map_items(
-                payload.get("remaining_items"),
-                "remaining_items",
-                allow_empty=True,
-            )
-        def_in = (
-            _clean_deferred_items(payload.get("deferred_items"))
-            if payload.get("deferred_items") is not None
-            else None
-        )
+        has_init_done = payload.get("done_items") is not None
+        has_init_rem = payload.get("remaining_items") is not None
+        has_init_def = payload.get("deferred_items") is not None
 
         raw_final_rev = payload.get("final_review", False)
         if not isinstance(raw_final_rev, bool):
@@ -7288,11 +7520,15 @@ class ReviewStore:
                 steps_in=parsed_init_steps,
                 step_updates_in=parsed_init_step_updates,
                 empty_roadmap=init_empty_roadmap,
-                done_in=done_in,
-                rem_in=rem_in,
-                def_in=def_in,
+                raw_done_in=payload.get("done_items"),
+                has_done_in=has_init_done,
+                raw_rem_in=payload.get("remaining_items"),
+                has_rem_in=has_init_rem,
+                raw_def_in=payload.get("deferred_items"),
+                has_def_in=has_init_def,
                 now=now,
                 is_create=True,
+                require_rem_list_when_legacy_create=not (is_operator_created or has_init_roadmap),
             )
         )
 
@@ -7339,8 +7575,13 @@ class ReviewStore:
             "review_title",
             MAX_TITLE_CHARS,
         )
+        has_explicit_init_stage = (
+            "current_stage" in payload and payload.get("current_stage") is not None
+        )
         raw_stage = _clean_optional_text(
-            payload.get("current_stage") or payload.get("subtask"),
+            payload.get("current_stage")
+            if (has_explicit_init_stage or init_steps)
+            else payload.get("subtask"),
             "current_stage",
             MAX_SUBTASK_CHARS,
         )
@@ -7348,7 +7589,7 @@ class ReviewStore:
             " ".join(raw_stage.split())
             if raw_stage
             else (
-                _default_stage_from_steps(init_steps, remaining_items)
+                _default_stage_from_steps(init_outcomes, init_steps, init_artifacts)
                 if init_steps
                 else (remaining_items[0] if remaining_items else "")
             )
@@ -8024,18 +8265,12 @@ class ReviewStore:
             has_roadmap_in,
         ) = _parse_roadmap_edit_inputs(payload)
 
-        done_items_in = (
-            _clean_map_items(payload.get("done_items"), "done_items", allow_empty=True)
-            if payload.get("done_items") is not None
-            else None
-        )
-        remaining_items_in = (
-            _clean_map_items(payload.get("remaining_items"), "remaining_items", allow_empty=True)
-            if payload.get("remaining_items") is not None
-            else None
-        )
+        has_done_rev = payload.get("done_items") is not None
+        raw_done_rev = payload.get("done_items") if has_done_rev else None
+        has_rem_rev = payload.get("remaining_items") is not None
+        raw_rem_rev = payload.get("remaining_items") if has_rem_rev else None
         has_def = "deferred_items" in payload and payload.get("deferred_items") is not None
-        deferred_items_in = _clean_deferred_items(payload.get("deferred_items")) if has_def else None
+        raw_def_rev = payload.get("deferred_items") if has_def else None
         goal_in: str | None = (
             _clean_required_line(payload["goal"], "goal", MAX_GOAL_CHARS)
             if "goal" in payload and payload.get("goal") is not None
@@ -8126,9 +8361,21 @@ class ReviewStore:
             "title": explicit_title or "",
             "subtask": cleaned_subtask,
             "current_stage": cleaned_stage,
-            "done_items": done_items_in,
-            "remaining_items": remaining_items_in,
-            "deferred_items": deferred_items_in,
+            "done_items": _normalize_legacy_list_for_hash(
+                has_done_rev,
+                raw_done_rev,
+                lambda v: _clean_map_items(v, "done_items", allow_empty=True),
+            ),
+            "remaining_items": _normalize_legacy_list_for_hash(
+                has_rem_rev,
+                raw_rem_rev,
+                lambda v: _clean_map_items(v, "remaining_items", allow_empty=True),
+            ),
+            "deferred_items": _normalize_legacy_list_for_hash(
+                has_def,
+                raw_def_rev,
+                _clean_deferred_items,
+            ),
             "final_review": raw_final_rev,
             "initial_turn": rev_init_turn_hash,
         }
@@ -8257,14 +8504,17 @@ class ReviewStore:
                         steps_in=parsed_steps_in,
                         step_updates_in=parsed_step_updates_in,
                         empty_roadmap=empty_roadmap_in,
-                        done_in=done_items_in,
-                        rem_in=remaining_items_in,
-                        def_in=deferred_items_in,
+                        raw_done_in=raw_done_rev,
+                        has_done_in=has_done_rev,
+                        raw_rem_in=raw_rem_rev,
+                        has_rem_in=has_rem_rev,
+                        raw_def_in=raw_def_rev,
+                        has_def_in=has_def,
                         now=now,
                     )
                 )
 
-                if not eff_outcomes and (done_items_in is None or remaining_items_in is None):
+                if not eff_outcomes and (not has_done_rev or not has_rem_rev):
                     raise ValidationError(
                         "done_items and remaining_items are required when opening a project review "
                         "(unless the project uses a structured outcomes+steps roadmap)"
@@ -8272,13 +8522,15 @@ class ReviewStore:
 
                 was_map_empty = (
                     not cur_outcomes_before
+                    and not cur_steps_before
                     and not cur_done_before
                     and not cur_rem_before
                     and not cur_def_before
                 )
-                if was_map_empty and not eff_outcomes and not remaining_items:
+                if was_map_empty and not remaining_items:
                     raise ValidationError(
-                        "initialize project plan (remaining_items) before opening a final or empty-remaining review"
+                        "initialize project plan (remaining_items or at least one planned/in_progress roadmap step) "
+                        "before opening a final or empty-remaining review"
                     )
                 if not eff_outcomes and not done_items and not remaining_items and not eff_deferred:
                     raise ValidationError("project map must contain at least one item")
@@ -8311,12 +8563,25 @@ class ReviewStore:
                 eff_goal_spec = (
                     goal_spec_in if goal_spec_in is not None else str(p_row["goal_spec"] or "")
                 )
-                default_stage = (
-                    _default_stage_from_steps(eff_steps, remaining_items)
-                    if eff_steps
-                    else (remaining_items[0] if remaining_items else "")
-                )
-                eff_stage = cleaned_stage or cleaned_subtask or default_stage or (p_row["current_stage"] or "")
+                if eff_steps:
+                    eff_stage = _resolve_roadmap_stage(
+                        explicit_stage=(cleaned_stage if cleaned_stage else None),
+                        fallback_subtask=(cleaned_subtask if cleaned_subtask else None),
+                        prev_stage=str(p_row["current_stage"] or ""),
+                        cur_outcomes=cur_outcomes_before,
+                        cur_steps=cur_steps_before,
+                        cur_artifacts=cur_artifacts_before,
+                        eff_outcomes=eff_outcomes,
+                        eff_steps=eff_steps,
+                        eff_artifacts=eff_artifacts,
+                    )
+                else:
+                    eff_stage = (
+                        cleaned_stage
+                        or cleaned_subtask
+                        or (remaining_items[0] if remaining_items else "")
+                        or (p_row["current_stage"] or "")
+                    )
                 eff_subtask = cleaned_subtask or eff_stage
                 room_title = explicit_title or f"{p_row['title']} · Ревью № {next_rev_num}"
                 initial_ball = "reviewer" if act == "review" else "operator_dev"
@@ -8528,21 +8793,12 @@ class ReviewStore:
         )
         cleaned_stage = " ".join(raw_stage.split()) if raw_stage else ""
 
-        done_in = (
-            _clean_map_items(payload["done_items"], "done_items", allow_empty=True)
-            if "done_items" in payload and payload.get("done_items") is not None
-            else None
-        )
-        rem_in = (
-            _clean_map_items(payload["remaining_items"], "remaining_items", allow_empty=True)
-            if "remaining_items" in payload and payload.get("remaining_items") is not None
-            else None
-        )
-        def_in = (
-            _clean_deferred_items(payload["deferred_items"])
-            if "deferred_items" in payload and payload.get("deferred_items") is not None
-            else None
-        )
+        has_done_p = "done_items" in payload and payload.get("done_items") is not None
+        raw_done_p = payload.get("done_items") if has_done_p else None
+        has_rem_p = "remaining_items" in payload and payload.get("remaining_items") is not None
+        raw_rem_p = payload.get("remaining_items") if has_rem_p else None
+        has_def_p = "deferred_items" in payload and payload.get("deferred_items") is not None
+        raw_def_p = payload.get("deferred_items") if has_def_p else None
         goal_in: str | None = (
             _clean_required_line(payload["goal"], "goal", MAX_GOAL_CHARS)
             if "goal" in payload and payload.get("goal") is not None
@@ -8572,6 +8828,43 @@ class ReviewStore:
         )
         if explicit_client:
             explicit_client = " ".join(explicit_client.split())
+        req_id = _clean_optional_request_id(payload.get("request_id"))
+        pprog_req_hash = ""
+        if req_id is not None:
+            pprog_req_hash = _payload_digest(
+                {
+                    "op": "project_progress",
+                    "project_id": project_id,
+                    "room_id": None,
+                    "actor": actor,
+                    "expected_state_version": exp_state_ver,
+                    "has_stage": has_stage,
+                    "current_stage": cleaned_stage,
+                    "client_name": explicit_client,
+                    "goal": goal_in,
+                    "goal_spec": goal_spec_in,
+                    "artifacts": parsed_artifacts_in,
+                    "outcomes": parsed_outcomes_in,
+                    "steps": parsed_steps_in,
+                    "step_updates": parsed_step_updates_in,
+                    "empty_roadmap": empty_roadmap_in,
+                    "done_items": _normalize_legacy_list_for_hash(
+                        has_done_p,
+                        raw_done_p,
+                        lambda v: _clean_map_items(v, "done_items", allow_empty=True),
+                    ),
+                    "remaining_items": _normalize_legacy_list_for_hash(
+                        has_rem_p,
+                        raw_rem_p,
+                        lambda v: _clean_map_items(v, "remaining_items", allow_empty=True),
+                    ),
+                    "deferred_items": _normalize_legacy_list_for_hash(
+                        has_def_p,
+                        raw_def_p,
+                        _clean_deferred_items,
+                    ),
+                }
+            )
 
         now = self._clock()
         with self._cond:
@@ -8584,6 +8877,37 @@ class ReviewStore:
                 ).fetchone()
                 if p_row is None:
                     raise NotFoundError(f"project not found: {project_id}")
+
+                if req_id is not None:
+                    prior_prog = conn.execute(
+                        "SELECT * FROM progress_requests WHERE request_id = ?",
+                        (req_id,),
+                    ).fetchone()
+                    if prior_prog is not None:
+                        if (
+                            prior_prog["project_id"] != project_id
+                            or prior_prog["room_id"] is not None
+                            or prior_prog["payload_hash"] != pprog_req_hash
+                        ):
+                            loc_parts_p: list[str] = []
+                            if prior_prog["project_id"]:
+                                loc_parts_p.append(f"existing project_id={prior_prog['project_id']}")
+                            if prior_prog["room_id"]:
+                                loc_parts_p.append(f"existing room_id={prior_prog['room_id']}")
+                            loc_suffix_p = f" ({', '.join(loc_parts_p)})" if loc_parts_p else ""
+                            raise ConflictError(
+                                "idempotency_key_mismatch",
+                                f"request_id was already used with different project progress parameters{loc_suffix_p}",
+                            )
+                        pview_rep = self._build_project_view(conn, p_row, include_details=True)
+                        conn.execute("COMMIT")
+                        return {
+                            "project": pview_rep,
+                            "room": pview_rep["active_room"],
+                            "changed": bool(prior_prog["changed"]),
+                            "replayed": True,
+                        }
+
                 if p_row["status"] == "completed":
                     raise ConflictError("project_closed", "project is already completed")
 
@@ -8625,16 +8949,16 @@ class ReviewStore:
                 cur_outcomes = _load_stored_outcomes(p_row["outcomes_json"])
                 cur_steps = _load_stored_steps(p_row["steps_json"])
                 was_map_empty = (
-                    not cur_outcomes and not cur_done and not cur_rem and not cur_def
-                )
-                touched_map_lists = (
-                    done_in is not None or rem_in is not None or def_in is not None
+                    not cur_outcomes
+                    and not cur_steps
+                    and not cur_done
+                    and not cur_rem
+                    and not cur_def
                 )
                 eff_goal = goal_in if goal_in is not None else str(p_row["goal"] or "")
                 eff_goal_spec = (
                     goal_spec_in if goal_spec_in is not None else str(p_row["goal_spec"] or "")
                 )
-                eff_stage = cleaned_stage if has_stage else (p_row["current_stage"] or "")
                 eff_dev = explicit_client or p_row["developer_client"]
                 eff_artifacts = cur_artifacts
                 artifacts_changed = False
@@ -8655,24 +8979,46 @@ class ReviewStore:
                         steps_in=parsed_steps_in,
                         step_updates_in=parsed_step_updates_in,
                         empty_roadmap=empty_roadmap_in,
-                        done_in=done_in,
-                        rem_in=rem_in,
-                        def_in=def_in,
+                        raw_done_in=raw_done_p,
+                        has_done_in=has_done_p,
+                        raw_rem_in=raw_rem_p,
+                        has_rem_in=has_rem_p,
+                        raw_def_in=raw_def_p,
+                        has_def_in=has_def_p,
                         now=now,
                     )
                 )
 
-                if not has_stage and not eff_stage and eff_steps:
-                    eff_stage = _default_stage_from_steps(eff_steps, eff_rem)
+                if eff_steps:
+                    eff_stage = _resolve_roadmap_stage(
+                        explicit_stage=(cleaned_stage if has_stage else None),
+                        fallback_subtask=None,
+                        prev_stage=str(p_row["current_stage"] or ""),
+                        cur_outcomes=cur_outcomes,
+                        cur_steps=cur_steps,
+                        cur_artifacts=cur_artifacts,
+                        eff_outcomes=eff_outcomes,
+                        eff_steps=eff_steps,
+                        eff_artifacts=eff_artifacts,
+                    )
+                else:
+                    eff_stage = cleaned_stage if has_stage else (p_row["current_stage"] or "")
 
-                if not eff_outcomes:
-                    if was_map_empty:
-                        if touched_map_lists and not eff_rem:
-                            raise ValidationError(
-                                "initial project plan must include at least one item in remaining_items"
-                            )
-                    elif not eff_done and not eff_rem and not eff_def:
-                        raise ValidationError("project map cannot have empty done_items and remaining_items")
+                touched_map_lists = (
+                    bool(eff_outcomes)
+                    or empty_roadmap_in
+                    or has_done_p
+                    or has_rem_p
+                    or has_def_p
+                )
+                if was_map_empty:
+                    if touched_map_lists and not eff_rem:
+                        raise ValidationError(
+                            "initial project plan must include at least one item in remaining_items "
+                            "(or at least one planned/in_progress roadmap step)"
+                        )
+                elif not eff_outcomes and not eff_done and not eff_rem and not eff_def:
+                    raise ValidationError("project map cannot have empty done_items and remaining_items")
                 if ar_row is not None and bool(ar_row["is_final_review"]):
                     _ensure_project_ready_for_closure(
                         outcomes=eff_outcomes,
@@ -8749,6 +9095,15 @@ class ReviewStore:
                         project_id=project_id,
                     )
 
+                if req_id is not None:
+                    conn.execute(
+                        """
+                        INSERT INTO progress_requests (
+                            request_id, project_id, room_id, actor, payload_hash, changed, created_at
+                        ) VALUES (?, ?, NULL, ?, ?, ?, ?)
+                        """,
+                        (req_id, project_id, actor, pprog_req_hash, 1 if changed else 0, now),
+                    )
                 updated_p = conn.execute(
                     "SELECT * FROM projects WHERE project_id = ?",
                     (project_id,),
@@ -8767,7 +9122,7 @@ class ReviewStore:
                 self._refresh_deadline_db_sig()
                 self._bump_write_gen_and_notify()
 
-        return {"project": pview, "room": pview["active_room"], "changed": changed}
+        return {"project": pview, "room": pview["active_room"], "changed": changed, "replayed": False}
 
     def complete_project(
         self,
@@ -8830,21 +9185,12 @@ class ReviewStore:
             "summary_next",
             MAX_SUMMARY_CHARS,
         )
-        done_in = (
-            _clean_map_items(payload["done_items"], "done_items", allow_empty=True)
-            if "done_items" in payload and payload.get("done_items") is not None
-            else None
-        )
-        rem_in = (
-            _clean_map_items(payload["remaining_items"], "remaining_items", allow_empty=True)
-            if "remaining_items" in payload and payload.get("remaining_items") is not None
-            else None
-        )
-        def_in = (
-            _clean_deferred_items(payload["deferred_items"])
-            if "deferred_items" in payload and payload.get("deferred_items") is not None
-            else None
-        )
+        has_done_comp = "done_items" in payload and payload.get("done_items") is not None
+        raw_done_comp = payload.get("done_items") if has_done_comp else None
+        has_rem_comp = "remaining_items" in payload and payload.get("remaining_items") is not None
+        raw_rem_comp = payload.get("remaining_items") if has_rem_comp else None
+        has_def_comp = "deferred_items" in payload and payload.get("deferred_items") is not None
+        raw_def_comp = payload.get("deferred_items") if has_def_comp else None
         req_id = _clean_request_id(payload.get("request_id"))
         comp_hash = _payload_digest(
             {
@@ -8854,9 +9200,21 @@ class ReviewStore:
                 "expected_state_version": exp_state_ver,
                 "summary_primary": summary_primary,
                 "summary_next": summary_next,
-                "done_items": done_in,
-                "remaining_items": rem_in,
-                "deferred_items": def_in,
+                "done_items": _normalize_legacy_list_for_hash(
+                    has_done_comp,
+                    raw_done_comp,
+                    lambda v: _clean_map_items(v, "done_items", allow_empty=True),
+                ),
+                "remaining_items": _normalize_legacy_list_for_hash(
+                    has_rem_comp,
+                    raw_rem_comp,
+                    lambda v: _clean_map_items(v, "remaining_items", allow_empty=True),
+                ),
+                "deferred_items": _normalize_legacy_list_for_hash(
+                    has_def_comp,
+                    raw_def_comp,
+                    _clean_deferred_items,
+                ),
             }
         )
 
@@ -8934,7 +9292,7 @@ class ReviewStore:
                 cur_steps = _load_stored_steps(p_row["steps_json"])
                 cur_artifacts = _load_stored_artifacts(p_row["artifacts_json"])
                 if cur_outcomes or cur_steps:
-                    if done_in is not None or rem_in is not None or def_in is not None:
+                    if has_done_comp or has_rem_comp or has_def_comp:
                         raise ConflictError(
                             "structured_plan_active",
                             (
@@ -8945,6 +9303,17 @@ class ReviewStore:
                         )
                     eff_done, eff_rem, eff_def = _derive_legacy_map_from_steps(cur_steps)
                 else:
+                    done_in = (
+                        _clean_map_items(raw_done_comp, "done_items", allow_empty=True)
+                        if has_done_comp
+                        else None
+                    )
+                    rem_in = (
+                        _clean_map_items(raw_rem_comp, "remaining_items", allow_empty=True)
+                        if has_rem_comp
+                        else None
+                    )
+                    def_in = _clean_deferred_items(raw_def_comp) if has_def_comp else None
                     if not cur_done and not cur_rem and not cur_def:
                         raise ValidationError(
                             "cannot complete project before project plan (remaining_items) has been initialized"

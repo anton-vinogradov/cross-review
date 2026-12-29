@@ -870,6 +870,7 @@ class ReviewClient:
         current_stage: str | None = None,
         final_review: bool | None = None,
         findings: list[dict[str, Any]] | None = None,
+        request_id: str | None = None,
     ) -> dict[str, Any]:
         req_caps: set[str] = set()
         if goal is not None or goal_spec is not None:
@@ -924,6 +925,8 @@ class ReviewClient:
             payload["current_stage"] = current_stage
         if final_review is not None:
             payload["final_review"] = final_review
+        if request_id is not None:
+            payload["request_id"] = request_id
         res = self._request(
             "POST",
             f"/api/rooms/{room_id}/progress",
@@ -1316,6 +1319,7 @@ class ReviewClient:
         step_updates: list[dict[str, Any]] | None = None,
         empty_roadmap: bool = False,
         findings: list[dict[str, Any]] | None = None,
+        request_id: str | None = None,
     ) -> dict[str, Any]:
         req_caps: set[str] = set()
         if goal is not None or goal_spec is not None:
@@ -1373,6 +1377,8 @@ class ReviewClient:
             payload["final_review"] = final_review
         if client_name is not None:
             payload["client_name"] = client_name
+        if request_id is not None:
+            payload["request_id"] = request_id
         res = self._request(
             "POST",
             f"/api/projects/{project_id}/progress",

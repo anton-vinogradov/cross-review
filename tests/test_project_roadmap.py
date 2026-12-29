@@ -1426,6 +1426,592 @@ class ProjectRoadmapStoreAndApiTest(unittest.TestCase):
                 self.assertTrue(r2_out["room"]["is_final_review"])
                 self.assertEqual(r2_out["project"]["roadmap_summary"]["outcomes_done"], 1)
 
+    def test_empty_operator_project_first_roadmap_requires_open_step(self) -> None:
+        """Review #2 `roadmap-first-plan`: operator-created empty project rejects all-done / all-deferred first roadmaps while preserving stage-only init and later completion."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            harness = SwappableServerHarness(Path(tmp_str) / "first_plan.sqlite3")
+            self.addCleanup(harness.close)
+            client = harness.client(harness.admin_token)
+
+            proj = harness.store.create_project(
+                {
+                    "created_by": "operator",
+                    "project_id": "p-op-empty",
+                    "title": "Operator Empty Project",
+                    "goal": "Author composes structured roadmap after joining",
+                }
+            )
+            self.assertEqual(proj["state_version"], 1)
+            self.assertEqual(proj["review_count"], 0)
+            client.join_project("p-op-empty", client_name="Antigravity", role="author")
+
+            # 1. Updating current_stage alone on an empty project remains allowed.
+            stg_res = client.update_project_progress(
+                "p-op-empty",
+                actor="author",
+                expected_state_version=1,
+                current_stage="Изучаю кодовую базу перед декомпозицией вех",
+            )
+            self.assertEqual(stg_res["project"]["state_version"], 2)
+
+            outcomes = [{"key": "o1", "title": "Outcome 1", "result": "R1", "check": "C1"}]
+            all_done_steps = [
+                {
+                    "key": "s1",
+                    "outcome_key": "o1",
+                    "title": "Pre-finished step",
+                    "status": "done",
+                    "value": "V1",
+                    "check": "C1",
+                    "evidence": "Already green",
+                }
+            ]
+            all_deferred_steps = [
+                {
+                    "key": "s1",
+                    "outcome_key": "o1",
+                    "title": "Postponed step",
+                    "status": "deferred",
+                    "value": "V1",
+                    "check": "C1",
+                    "defer_reason": "Postponed",
+                }
+            ]
+            done_and_deferred_steps = [
+                all_done_steps[0],
+                {
+                    "key": "s2",
+                    "outcome_key": "o1",
+                    "title": "Postponed second step",
+                    "status": "deferred",
+                    "value": "V2",
+                    "check": "C2",
+                    "defer_reason": "Out of scope",
+                },
+            ]
+
+            # 2. Initializing first roadmap with 0 open steps is rejected on both `progress` and `start_project_review`!
+            for bad_steps in (all_done_steps, all_deferred_steps, done_and_deferred_steps):
+                with self.assertRaises(RemoteAPIError) as err_prog:
+                    client.update_project_progress(
+                        "p-op-empty",
+                        actor="author",
+                        expected_state_version=2,
+                        outcomes=outcomes,
+                        steps=bad_steps,
+                    )
+                self.assertEqual(err_prog.exception.status, 400)
+
+                with self.assertRaises(RemoteAPIError) as err_rev:
+                    client.start_project_review(
+                        "p-op-empty",
+                        expected_state_version=2,
+                        outcomes=outcomes,
+                        steps=bad_steps,
+                        final_review=(bad_steps is not all_deferred_steps),
+                        summary_primary="Attempt to skip initial open plan",
+                        summary_next="Close",
+                    )
+                self.assertEqual(err_rev.exception.status, 400)
+
+            # 3. `complete_project` on still-empty project remains blocked (`review_count` stays 0).
+            with self.assertRaises(RemoteAPIError) as err_comp:
+                client.complete_project(
+                    "p-op-empty",
+                    actor="author",
+                    expected_state_version=2,
+                    summary_primary="Attempt 0-review close",
+                )
+            self.assertEqual(err_comp.exception.status, 400)
+            self.assertEqual(client.get_project("p-op-empty")["review_count"], 0)
+
+            # 4. Initializing first roadmap with >=1 open step succeeds, and finishing that already-started plan later succeeds!
+            init_ok = client.update_project_progress(
+                "p-op-empty",
+                actor="author",
+                expected_state_version=2,
+                outcomes=outcomes,
+                steps=[
+                    {
+                        "key": "s1",
+                        "outcome_key": "o1",
+                        "title": "Active step",
+                        "status": "in_progress",
+                        "value": "V1",
+                        "check": "C1",
+                    }
+                ],
+            )["project"]
+            self.assertEqual(init_ok["state_version"], 3)
+            self.assertEqual(init_ok["remaining_items"], ["s1 · Active step"])
+
+            done_after_init = client.update_project_progress(
+                "p-op-empty",
+                actor="author",
+                expected_state_version=3,
+                step_updates=[{"key": "s1", "status": "done", "evidence": "Verified in tests"}],
+            )["project"]
+            self.assertEqual(done_after_init["state_version"], 4)
+            self.assertEqual(done_after_init["remaining_items"], [])
+
+            fin_rev = client.start_project_review(
+                "p-op-empty",
+                room_id="r-op-fin",
+                expected_state_version=4,
+                final_review=True,
+                summary_primary="Completed initialized plan",
+                summary_next="Final review",
+            )
+            self.assertTrue(fin_rev["room"]["is_final_review"])
+
+    def test_progress_idempotency_replay_across_restart_and_mismatch_both_paths(self) -> None:
+        """Review #2 `roadmap-progress-replay`: durable request_id replay across store restart and 409 idempotency_key_mismatch on both /api/projects/<id>/progress and /api/rooms/<id>/progress + CLI."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp_dir = Path(tmp_str)
+            db_path = tmp_dir / "prog_replay.sqlite3"
+            cfg_dir = tmp_dir / "cfg"
+            state_dir = tmp_dir / "state"
+            harness = SwappableServerHarness(db_path)
+            self.addCleanup(harness.close)
+            client = harness.client(harness.admin_token)
+
+            outcomes = [{"key": "o1", "title": "O1", "result": "R1", "check": "C1"}]
+            steps = [
+                {"key": "a", "outcome_key": "o1", "title": "Step A", "status": "in_progress", "value": "VA", "check": "CA"},
+                {"key": "b", "outcome_key": "o1", "title": "Step B", "status": "planned", "value": "VB", "check": "CB", "depends_on": ["a"]},
+                {"key": "c", "outcome_key": "o1", "title": "Step C", "status": "planned", "value": "VC", "check": "CC", "depends_on": ["b"]},
+            ]
+            created = client.create_project(
+                project_id="p-replay",
+                title="Progress Replay Project",
+                goal="Guarantee idempotent roadmap updates",
+                outcomes=outcomes,
+                steps=steps,
+            )
+            self.assertEqual(created["state_version"], 1)
+
+            def _count_events() -> int:
+                conn = sqlite3.connect(str(db_path))
+                try:
+                    row = conn.execute(
+                        "SELECT COUNT(*) FROM room_events WHERE project_id = 'p-replay'"
+                    ).fetchone()
+                    return int(row[0]) if row else 0
+                finally:
+                    conn.close()
+
+            # --- Part A: Between reviews (`/api/projects/<id>/progress`) across store restart ---
+            ev_before_a = _count_events()
+            patch_ab = [
+                {"key": "a", "status": "done", "evidence": "A passed"},
+                {"key": "b", "status": "in_progress"},
+            ]
+            res1 = client.update_project_progress(
+                "p-replay",
+                actor="author",
+                expected_state_version=1,
+                step_updates=patch_ab,
+                request_id="req-between-1",
+            )
+            self.assertFalse(res1["replayed"])
+            self.assertTrue(res1["changed"])
+            self.assertEqual(res1["project"]["state_version"], 2)
+            ev_after_a1 = _count_events()
+            self.assertEqual(ev_after_a1, ev_before_a + 1)
+
+            # Restart ReviewStore on the same SQLite DB and replay exact same request (with original expected_state_version=1!).
+            harness.restart()
+            client = harness.client(harness.admin_token)
+            rep1 = client.update_project_progress(
+                "p-replay",
+                actor="author",
+                expected_state_version=1,
+                step_updates=patch_ab,
+                request_id="req-between-1",
+            )
+            self.assertTrue(rep1["replayed"])
+            self.assertTrue(rep1["changed"])
+            self.assertEqual(rep1["project"]["state_version"], 2)
+            self.assertEqual(_count_events(), ev_after_a1)
+
+            # Reusing `req-between-1` with a DIFFERENT edit of B (even with current expected_state_version=2) -> 409 idempotency_key_mismatch!
+            with self.assertRaises(RemoteAPIError) as err_mis_between:
+                client.update_project_progress(
+                    "p-replay",
+                    actor="author",
+                    expected_state_version=2,
+                    step_updates=[{"key": "b", "status": "done", "evidence": "Different B edit"}],
+                    request_id="req-between-1",
+                )
+            self.assertEqual(err_mis_between.exception.status, 409)
+            self.assertEqual(err_mis_between.exception.code, "idempotency_key_mismatch")
+            self.assertEqual(client.get_project("p-replay")["state_version"], 2)
+            self.assertEqual(_count_events(), ev_after_a1)
+
+            # --- Part B: Inside an open review room after `return`, via BOTH `/api/rooms/<rid>/progress` and `/api/projects/<pid>/progress` ---
+            rev_open = client.start_project_review(
+                "p-replay",
+                room_id="r-rep-1",
+                expected_state_version=2,
+                summary_primary="Submit A done + B in_progress",
+                summary_next="Review",
+            )
+            self.assertEqual(rev_open["project"]["state_version"], 3)
+            # Reviewer returns the ball (`turn_count == 2`, `ball == 'developer'`).
+            client.send_project_turn(
+                "p-replay",
+                room_id="r-rep-1",
+                actor="reviewer",
+                expected_turn_seq=1,
+                action="return",
+                summary_primary="Finish B and start C",
+                summary_next="Return updated commit",
+            )
+
+            # Ordinary `progress` without plan edits and without `request_id` stays stateless & repeatable!
+            ord1 = client.update_progress("r-rep-1", actor="author", expected_turn_seq=2, subtask="Subtask 1")
+            ord2 = client.update_progress("r-rep-1", actor="author", expected_turn_seq=2, subtask="Subtask 2")
+            self.assertFalse(ord1["replayed"])
+            self.assertFalse(ord2["replayed"])
+            self.assertEqual(ord2["room"]["subtask"], "Subtask 2")
+
+            # Room progress with roadmap edit via `/api/rooms/r-rep-1/progress` + restart + replay + mismatch:
+            ev_before_b = _count_events()
+            patch_bc = [
+                {"key": "b", "status": "done", "evidence": "B passed"},
+                {"key": "c", "status": "in_progress"},
+            ]
+            r_prog1 = client.update_progress(
+                "r-rep-1",
+                actor="author",
+                expected_turn_seq=2,
+                expected_state_version=3,
+                subtask="Finishing B and starting C",
+                step_updates=patch_bc,
+                request_id="req-in-room-1",
+            )
+            self.assertFalse(r_prog1["replayed"])
+            self.assertEqual(r_prog1["project"]["state_version"], 4)
+            ev_after_b1 = _count_events()
+            self.assertEqual(ev_after_b1, ev_before_b + 1)
+
+            harness.restart()
+            client = harness.client(harness.admin_token)
+            # Exact replay works via BOTH `/api/rooms/r-rep-1/progress` AND `/api/projects/p-replay/progress` (`room_id='r-rep-1'`)!
+            r_rep_room = client.update_progress(
+                "r-rep-1",
+                actor="author",
+                expected_turn_seq=2,
+                expected_state_version=3,
+                subtask="Finishing B and starting C",
+                step_updates=patch_bc,
+                request_id="req-in-room-1",
+            )
+            self.assertTrue(r_rep_room["replayed"])
+            self.assertEqual(r_rep_room["project"]["state_version"], 4)
+            r_rep_proj = client.update_project_progress(
+                "p-replay",
+                actor="author",
+                room_id="r-rep-1",
+                expected_turn_seq=2,
+                expected_state_version=3,
+                subtask="Finishing B and starting C",
+                step_updates=patch_bc,
+                request_id="req-in-room-1",
+            )
+            self.assertTrue(r_rep_proj["replayed"])
+            self.assertEqual(r_rep_proj["project"]["state_version"], 4)
+            self.assertEqual(_count_events(), ev_after_b1)
+
+            with self.assertRaises(RemoteAPIError) as err_mis_room:
+                client.update_project_progress(
+                    "p-replay",
+                    actor="author",
+                    room_id="r-rep-1",
+                    expected_turn_seq=2,
+                    expected_state_version=4,
+                    subtask="Different edit with same key",
+                    step_updates=[{"key": "c", "status": "done", "evidence": "C done"}],
+                    request_id="req-in-room-1",
+                )
+            self.assertEqual(err_mis_room.exception.status, 409)
+            self.assertEqual(err_mis_room.exception.code, "idempotency_key_mismatch")
+            self.assertEqual(client.get_project("p-replay")["state_version"], 4)
+            self.assertEqual(_count_events(), ev_after_b1)
+
+            # --- Part C: CLI `--payload-file` accepts `request_id` / `fresh_request` and auto-recovers lost response ---
+            pf_path = tmp_dir / "cli-progress.json"
+            pf_path.write_text(
+                json.dumps(
+                    {
+                        "project": "http://127.0.0.1:8765/p/p-replay",
+                        "room_id": "r-rep-1",
+                        "role": "author",
+                        "expected_seq": 2,
+                        "expected_state_version": 4,
+                        "subtask": "Completing C via CLI payload",
+                        "step_updates": [{"key": "c", "status": "done", "evidence": "CLI green"}],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            drop_first_response = [True]
+
+            def _flaky_client_factory(base_url: str = "http://127.0.0.1:8765", token: str | None = None) -> ReviewClient:
+                real = harness.client(token or harness.admin_token)
+                orig_transport = real._transport
+
+                def _wrapped_transport(
+                    method: str,
+                    path: str,
+                    headers: dict[str, str],
+                    body: bytes | None,
+                    timeout: float,
+                ) -> tuple[int, bytes]:
+                    st, raw = orig_transport(method, path, headers, body, timeout)
+                    if method == "POST" and path.endswith("/progress") and drop_first_response[0]:
+                        drop_first_response[0] = False
+                        raise RemoteAPIError(502, "bad_gateway", "simulated lost response after SQLite commit")
+                    return st, raw
+
+                real._transport = _wrapped_transport  # type: ignore[method-assign]
+                return real
+
+            env_patch = {
+                "XREVIEW_CONFIG_DIR": str(cfg_dir),
+                "XREVIEW_STATE_DIR": str(state_dir),
+                "XREVIEW_DISABLE_AUTO_UPDATE": "1",
+            }
+            with patch.dict(os.environ, env_patch, clear=False), patch.object(
+                cli, "ReviewClient", side_effect=_flaky_client_factory
+            ):
+                with self.assertRaises(RemoteAPIError) as err_502:
+                    cli.main(["progress", "--payload-file", str(pf_path)])
+                self.assertEqual(err_502.exception.status, 502)
+                # Server already committed state_version=5!
+                self.assertEqual(harness.client(harness.admin_token).get_project("p-replay")["state_version"], 5)
+
+                # Retry exact same `--payload-file` (still `expected_state_version: 4`!) -> reuses journaled `request_id` and succeeds with `replayed=true`!
+                buf_retry = io.StringIO()
+                with patch("sys.stdout", buf_retry):
+                    rc_retry = cli.main(["progress", "--payload-file", str(pf_path)])
+                self.assertEqual(rc_retry, 0)
+                retry_out = json.loads(buf_retry.getvalue())
+                self.assertTrue(retry_out["replayed"])
+                self.assertEqual(retry_out["state_version"], 5)
+
+    def test_roadmap_derived_field_limits_and_lossless_roundtrip(self) -> None:
+        """Review #2 `roadmap-legacy-limits`: 64-char key + 200-char title (267-char stage) and 300/301/360-char defer_reason round-trip losslessly."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            harness = SwappableServerHarness(Path(tmp_str) / "limits.sqlite3")
+            self.addCleanup(harness.close)
+            client = harness.client(harness.admin_token)
+
+            k64 = "k" * 64
+            t200 = "T" * 200
+            expected_stage = f"{k64} · {t200}"
+            self.assertEqual(len(expected_stage), 267)
+
+            for idx, reason_len in enumerate((300, 301, 360), start=1):
+                pid = f"p-lim-{reason_len}"
+                reason_txt = ("R" * (reason_len - 3)) + f"{reason_len}"
+                self.assertEqual(len(reason_txt), reason_len)
+
+                created = client.create_project(
+                    project_id=pid,
+                    room_id=f"r-lim-{idx}",
+                    title=f"Limits {reason_len}",
+                    goal="Verify lossless roundtrip of max-length roadmap fields",
+                    outcomes=[{"key": "o1", "title": "O1", "result": "R1", "check": "C1"}],
+                    steps=[
+                        {
+                            "key": k64,
+                            "outcome_key": "o1",
+                            "title": t200,
+                            "status": "in_progress",
+                            "value": "V1",
+                            "check": "C1",
+                        },
+                        {
+                            "key": "d" * 64,
+                            "outcome_key": "o1",
+                            "title": "D" * 200,
+                            "status": "deferred",
+                            "value": "V2",
+                            "check": "C2",
+                            "defer_reason": reason_txt,
+                        },
+                    ],
+                    initial_turn={
+                        "summary_primary": "Open with 267-char stage and max defer_reason",
+                        "summary_next": "Check limits",
+                    },
+                )
+                # Original key and title are preserved untouched on the step!
+                self.assertEqual(created["steps"][0]["key"], k64)
+                self.assertEqual(created["steps"][0]["title"], t200)
+                self.assertEqual(created["current_stage"], expected_stage)
+                self.assertEqual(created["active_room"]["subtask"], expected_stage)
+                self.assertEqual(created["deferred_items"][0]["reason"], reason_txt)
+
+                # Echoing back 267-char `subtask` in room `progress` also succeeds!
+                r_prog = client.update_progress(
+                    f"r-lim-{idx}",
+                    actor="reviewer",
+                    expected_turn_seq=1,
+                    subtask=created["active_room"]["subtask"],
+                )
+                self.assertEqual(r_prog["room"]["subtask"], expected_stage)
+
+                # Close review so we can test `update_project_progress` directly.
+                closed = client.send_project_turn(
+                    pid,
+                    room_id=f"r-lim-{idx}",
+                    actor="reviewer",
+                    expected_turn_seq=1,
+                    action="done",
+                    summary_primary="Approved",
+                    summary_next="Test progress echo",
+                )["project"]
+
+                # 1. Echoing back 267-char `current_stage` in `progress` succeeds!
+                echoed = client.update_project_progress(
+                    pid,
+                    actor="author",
+                    expected_state_version=closed["state_version"],
+                    current_stage=closed["current_stage"],
+                )["project"]
+                self.assertEqual(echoed["current_stage"], expected_stage)
+
+                # 2. Passing server's derived lists WITHOUT `empty_roadmap=True` returns `409 structured_plan_active` (NOT `400`)!
+                with self.assertRaises(RemoteAPIError) as err_409:
+                    client.update_project_progress(
+                        pid,
+                        actor="author",
+                        expected_state_version=echoed["state_version"],
+                        done_items=echoed["done_items"],
+                        remaining_items=echoed["remaining_items"],
+                        deferred_items=echoed["deferred_items"],
+                    )
+                self.assertEqual(err_409.exception.status, 409)
+                self.assertEqual(err_409.exception.code, "structured_plan_active")
+
+                # 3. Passing server's derived lists WITH `empty_roadmap=True` switches back losslessly with full 300/301/360-char reason!
+                switched = client.update_project_progress(
+                    pid,
+                    actor="author",
+                    expected_state_version=echoed["state_version"],
+                    empty_roadmap=True,
+                    done_items=echoed["done_items"],
+                    remaining_items=echoed["remaining_items"],
+                    deferred_items=echoed["deferred_items"],
+                )["project"]
+                self.assertFalse(switched["roadmap_summary"]["has_roadmap"])
+                self.assertEqual(switched["remaining_items"], [expected_stage])
+                self.assertEqual(switched["deferred_items"][0]["reason"], reason_txt)
+
+            # 361-char deferred reason is still rejected with 400!
+            with self.assertRaises(RemoteAPIError) as err_361:
+                client.update_project_progress(
+                    "p-lim-360",
+                    actor="author",
+                    expected_state_version=client.get_project("p-lim-360")["state_version"],
+                    deferred_items=[{"item": "Too long", "reason": "X" * 361}],
+                )
+            self.assertEqual(err_361.exception.status, 400)
+
+    def test_automatic_current_stage_prefers_active_and_ready_steps_and_preserves_custom_stage(
+        self,
+    ) -> None:
+        """Review #2 `roadmap-default-stage`: auto `current_stage` skips blocked steps for ready/active ones, advances when steps advance, and keeps explicit custom stage."""
+        with tempfile.TemporaryDirectory() as tmp_str:
+            harness = SwappableServerHarness(Path(tmp_str) / "stage_auto.sqlite3")
+            self.addCleanup(harness.close)
+            client = harness.client(harness.admin_token)
+
+            outcomes = [{"key": "o1", "title": "O1", "result": "R1", "check": "C1"}]
+            # 1. Step B is listed FIRST and depends on Step A -> auto `current_stage` must pick ready A, not blocked B!
+            p_ba = client.create_project(
+                project_id="p-stage-ba",
+                title="B Waits For A",
+                goal="Show ready step instead of blocked step",
+                outcomes=outcomes,
+                steps=[
+                    {"key": "b", "outcome_key": "o1", "title": "Step B", "value": "VB", "check": "CB", "depends_on": ["a"]},
+                    {"key": "a", "outcome_key": "o1", "title": "Step A", "value": "VA", "check": "CA"},
+                ],
+            )
+            self.assertEqual(p_ba["current_stage"], "a · Step A")
+
+            # 2. Reverse order `[A, B (depends_on=[A])]`: after A finishes and B starts, auto `current_stage` advances from A to B!
+            p_ab = client.create_project(
+                project_id="p-stage-ab",
+                title="A Then B",
+                goal="Advance auto stage as steps progress",
+                outcomes=outcomes,
+                steps=[
+                    {"key": "a", "outcome_key": "o1", "title": "Step A", "status": "in_progress", "value": "VA", "check": "CA"},
+                    {"key": "b", "outcome_key": "o1", "title": "Step B", "status": "planned", "value": "VB", "check": "CB", "depends_on": ["a"]},
+                ],
+            )
+            self.assertEqual(p_ab["current_stage"], "a · Step A")
+
+            p_ab_next = client.update_project_progress(
+                "p-stage-ab",
+                actor="author",
+                expected_state_version=1,
+                step_updates=[
+                    {"key": "a", "status": "done", "evidence": "A green"},
+                    {"key": "b", "status": "in_progress"},
+                ],
+            )["project"]
+            self.assertEqual(p_ab_next["current_stage"], "b · Step B")
+
+            # 3. Explicitly set custom author `current_stage` is preserved across step updates and review opening!
+            p_custom = client.update_project_progress(
+                "p-stage-ba",
+                actor="author",
+                expected_state_version=1,
+                current_stage="Фаза 1: стендовые испытания протокола",
+                step_updates=[{"key": "a", "status": "in_progress"}],
+            )["project"]
+            self.assertEqual(p_custom["current_stage"], "Фаза 1: стендовые испытания протокола")
+
+            p_custom_after = client.update_project_progress(
+                "p-stage-ba",
+                actor="author",
+                expected_state_version=2,
+                step_updates=[
+                    {"key": "a", "status": "done", "evidence": "A green"},
+                    {"key": "b", "status": "in_progress"},
+                ],
+            )["project"]
+            self.assertEqual(p_custom_after["current_stage"], "Фаза 1: стендовые испытания протокола")
+
+            rev_custom = client.start_project_review(
+                "p-stage-ba",
+                room_id="r-stage-ba",
+                expected_state_version=3,
+                subtask="Проверяю шаг B на ревью без затирания этапа проекта",
+                summary_primary="Check custom stage preservation",
+                summary_next="Review",
+            )
+            self.assertEqual(rev_custom["project"]["current_stage"], "Фаза 1: стендовые испытания протокола")
+            self.assertEqual(rev_custom["room"]["subtask"], "Проверяю шаг B на ревью без затирания этапа проекта")
+
+            # Opening a review with `subtask` on an auto-stage project keeps `current_stage` auto-managed across reviews!
+            rev_ab = client.start_project_review(
+                "p-stage-ab",
+                room_id="r-stage-ab",
+                expected_state_version=2,
+                subtask="Ревью перехода на шаг B",
+                summary_primary="Review B",
+                summary_next="Approve",
+            )
+            self.assertEqual(rev_ab["project"]["current_stage"], "b · Step B")
+            self.assertEqual(rev_ab["room"]["subtask"], "Ревью перехода на шаг B")
+
 
 if __name__ == "__main__":
     unittest.main()
