@@ -2480,6 +2480,53 @@ class SkillAndConfigTest(unittest.TestCase):
                     self.assertEqual(upd_proj["steps"][1]["status"], "done", doc_name)
                     self.assertEqual(upd_proj["steps"][2]["status"], "in_progress", doc_name)
                     self.assertEqual(upd_proj["steps"][2]["detail"], "detailed", doc_name)
+                    self.assertEqual(upd_proj["state_version"], 5, doc_name)
+
+                    # Verify documented structured-mode `complete_project` sequence: save final step via `progress` (v5 -> v6),
+                    # then run `send` (`action: "complete_project"`) at `expected_state_version: 6` with NO roadmap/flat-list fields (v6 -> v7):
+                    fin_step_pf = tmp / "prog-finish-step.json"
+                    fin_step_pf.write_text(
+                        json.dumps(
+                            {
+                                "project": f"http://127.0.0.1:8765/p/{pid}",
+                                "role": "author",
+                                "expected_state_version": 5,
+                                "step_updates": [
+                                    {
+                                        "key": "race-bench",
+                                        "status": "done",
+                                        "evidence": "50 workers yielded 1 write and 49 replays (R5).",
+                                    }
+                                ],
+                            },
+                            ensure_ascii=False,
+                        ),
+                        encoding="utf-8",
+                    )
+                    with env_patch, patch("xreview.cli.ReviewClient", side_effect=lambda *a, **kw: harness.client()), patch("sys.stdout", io.StringIO()):
+                        self.assertEqual(cli.main(["progress", "--payload-file", str(fin_step_pf)]), 0, doc_name)
+
+                    comp_pf = tmp / "send-complete-proj.json"
+                    comp_pf.write_text(
+                        json.dumps(
+                            {
+                                "project": f"http://127.0.0.1:8765/p/{pid}",
+                                "role": "author",
+                                "action": "complete_project",
+                                "expected_state_version": 6,
+                                "seen_operator_msg_id": 0,
+                                "summary": "All outcomes and artifacts verified and delivered.",
+                            },
+                            ensure_ascii=False,
+                        ),
+                        encoding="utf-8",
+                    )
+                    comp_out = io.StringIO()
+                    with env_patch, patch("xreview.cli.ReviewClient", side_effect=lambda *a, **kw: harness.client()), patch("sys.stdout", comp_out):
+                        self.assertEqual(cli.main(["send", "--payload-file", str(comp_pf)]), 0, doc_name)
+                    comp_proj = json.loads(comp_out.getvalue())["project"]
+                    self.assertEqual(comp_proj["status"], "completed", doc_name)
+                    self.assertEqual(comp_proj["state_version"], 7, doc_name)
                 finally:
                     harness.close()
 
