@@ -14,6 +14,9 @@ import sqlite3
 import threading
 import time
 from typing import Any, Callable, Iterator, Mapping
+import urllib.error
+from urllib.parse import urlparse
+import urllib.request
 import uuid
 
 LOGGER = logging.getLogger("xreview.store")
@@ -81,6 +84,100 @@ HEX_COMMIT_RE = re.compile(r"^[0-9A-Fa-f]{7,64}$")
 
 DEFAULT_OPPONENT_TIMEOUT_SEC = 4 * 3600.0
 DEFAULT_PICKUP_TIMEOUT_SEC = 15 * 60.0
+DEFAULT_WEBHOOK_TIMEOUT_SEC = 5.0
+DEFAULT_WEBHOOK_MAX_ATTEMPTS = 3
+DEFAULT_WEBHOOK_RETRY_BASE_SEC = 2.0
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject automatic 3xx redirects on outbound webhook POST deliveries."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        return None
+
+
+_WEBHOOK_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+def _clean_webhook_url(value: str | None, field_name: str) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a string")
+    trimmed = value.strip()
+    if not trimmed:
+        return ""
+    if any(ch.isspace() for ch in trimmed):
+        raise ValueError(f"{field_name} must not contain whitespace")
+    parsed = urlparse(trimmed)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError(f"{field_name} must be a valid http:// or https:// URL")
+    return trimmed
+
+
+def _default_webhook_sender(
+    url: str,
+    headers: dict[str, str],
+    body: bytes,
+    timeout: float,
+) -> tuple[int, str]:
+    deadline = time.monotonic() + max(0.01, float(timeout))
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    try:
+        rem = max(0.01, deadline - time.monotonic())
+        with _WEBHOOK_OPENER.open(req, timeout=rem) as resp:
+            raw_fp = getattr(resp, "fp", None)
+            raw_sock = getattr(getattr(raw_fp, "raw", None), "_sock", None)
+            if raw_sock is not None:
+                rem_read = deadline - time.monotonic()
+                if rem_read <= 0:
+                    raise TimeoutError("webhook response read timed out")
+                raw_sock.settimeout(max(0.005, rem_read))
+            snippet = resp.read(512).decode("utf-8", errors="replace").strip()
+            return int(resp.status), snippet
+    except urllib.error.HTTPError as exc:
+        try:
+            rem_err = deadline - time.monotonic()
+            err_fp = getattr(exc, "fp", None)
+            raw_sock = getattr(getattr(err_fp, "raw", None), "_sock", None)
+            if raw_sock is not None and rem_err > 0:
+                raw_sock.settimeout(max(0.005, rem_err))
+            snippet = (
+                exc.read(512).decode("utf-8", errors="replace").strip()
+                if rem_err > 0
+                else ""
+            )
+        except Exception:
+            snippet = ""
+        finally:
+            exc.close()
+        return int(exc.code), snippet
+
+
+def _classify_operator_notification(
+    event_type: str,
+    room_view: Mapping[str, Any] | None,
+) -> str | None:
+    if event_type == "turn_ask_operator":
+        return "ask_operator"
+    if event_type in ("room_created", "review_started") and isinstance(room_view, Mapping):
+        if room_view.get("ball") in ("operator_dev", "operator_rev"):
+            return "ask_operator"
+    if event_type == "pickup_timeout":
+        return "pickup_timeout"
+    if event_type == "opponent_timeout":
+        return "opponent_timeout"
+    if event_type in ("project_approved", "project_closed_by_author"):
+        return "project_completed"
+    return None
 
 
 def _format_timeout_duration(seconds: float) -> str:
@@ -1292,6 +1389,13 @@ class ReviewStore:
         admin_token: str | None = None,
         opponent_timeout_sec: float = DEFAULT_OPPONENT_TIMEOUT_SEC,
         pickup_timeout_sec: float = DEFAULT_PICKUP_TIMEOUT_SEC,
+        *,
+        notify_webhook_url: str | None = None,
+        notify_webhook_timeout_sec: float = DEFAULT_WEBHOOK_TIMEOUT_SEC,
+        notify_webhook_max_attempts: int = DEFAULT_WEBHOOK_MAX_ATTEMPTS,
+        notify_webhook_retry_base_sec: float = DEFAULT_WEBHOOK_RETRY_BASE_SEC,
+        public_base_url: str | None = None,
+        webhook_sender: Callable[[str, dict[str, str], bytes, float], tuple[int, str]] | None = None,
     ) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1299,6 +1403,20 @@ class ReviewStore:
         self._clock = clock
         self.opponent_timeout_sec = float(opponent_timeout_sec)
         self.pickup_timeout_sec = float(pickup_timeout_sec)
+        self.notify_webhook_url = _clean_webhook_url(notify_webhook_url, "notify_webhook_url")
+        cleaned_pub = _clean_webhook_url(public_base_url, "public_base_url")
+        self.public_base_url = cleaned_pub.rstrip("/") if cleaned_pub else ""
+        if float(notify_webhook_timeout_sec) <= 0:
+            raise ValueError("notify_webhook_timeout_sec must be positive")
+        if int(notify_webhook_max_attempts) < 1:
+            raise ValueError("notify_webhook_max_attempts must be >= 1")
+        if float(notify_webhook_retry_base_sec) < 0:
+            raise ValueError("notify_webhook_retry_base_sec must be >= 0")
+        self.notify_webhook_timeout_sec = float(notify_webhook_timeout_sec)
+        self.notify_webhook_max_attempts = int(notify_webhook_max_attempts)
+        self.notify_webhook_retry_base_sec = float(notify_webhook_retry_base_sec)
+        self._webhook_sender = webhook_sender or _default_webhook_sender
+        self._webhook_enabled = bool(self.notify_webhook_url)
         self.admin_token = admin_token or secrets.token_hex(24)
         self._admin_token_hash = _hash_token(self.admin_token)
         self.browser_read_token = hmac.new(
@@ -1314,7 +1432,20 @@ class ReviewStore:
         self._next_timeout_deadline_ts: float | None = None
         self._deadline_db_sig: tuple[int, int, int, int] = (0, 0, 0, 0)
         self._cli_listeners: dict[tuple[str, str], int] = {}
+        self._webhook_delivery_lock = threading.Lock()
+        self._webhook_wake_lock = threading.Lock()
+        self._webhook_cond = threading.Condition(self._webhook_wake_lock)
+        self._webhook_wake_gen = 0
+        self._webhook_stop = threading.Event()
+        self._webhook_thread: threading.Thread | None = None
         self._init_schema()
+        if self._webhook_enabled:
+            self._webhook_thread = threading.Thread(
+                target=self._webhook_worker_loop,
+                name="xreview-webhook-notifier",
+                daemon=True,
+            )
+            self._webhook_thread.start()
 
     def _on_empty_timeout_scan(self) -> None:
         """Hook point for deterministic concurrency tests between empty timeout read and publication."""
@@ -1531,18 +1662,33 @@ class ReviewStore:
             return out
 
     def close(self) -> None:
+        self._webhook_stop.set()
+        with self._webhook_cond:
+            self._webhook_wake_gen += 1
+            self._webhook_cond.notify_all()
         with self._cond:
             self._closed = True
             self._cond.notify_all()
+        if self._webhook_thread is not None and self._webhook_thread.is_alive():
+            self._webhook_thread.join(
+                timeout=min(5.0, max(0.5, self.notify_webhook_timeout_sec + 1.0))
+            )
 
     def notify_all(self) -> None:
         with self._cond:
             self._cond.notify_all()
+        if self._webhook_enabled:
+            with self._webhook_cond:
+                self._webhook_cond.notify_all()
 
     def _bump_write_gen_and_notify(self) -> None:
         with self._cond:
             self._write_gen += 1
             self._cond.notify_all()
+        if self._webhook_enabled:
+            with self._webhook_cond:
+                self._webhook_wake_gen += 1
+                self._webhook_cond.notify_all()
 
     def _db_file_signature(self) -> tuple[int, int, int, int]:
         """Fast stat-only signature to spot writes made by other OS processes without SQL polling."""
@@ -1716,6 +1862,26 @@ class ReviewStore:
                     project_snapshot_json TEXT,
                     created_at REAL NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS webhook_notifications (
+                    event_seq INTEGER PRIMARY KEY,
+                    notification_type TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    room_id TEXT,
+                    project_id TEXT,
+                    payload_json TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    next_attempt_at REAL NOT NULL,
+                    claiming_until REAL,
+                    last_error TEXT NOT NULL DEFAULT '',
+                    delivered_at REAL,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_webhook_notifications_due
+                    ON webhook_notifications(status, next_attempt_at);
                 """
             )
 
@@ -2176,6 +2342,8 @@ class ReviewStore:
             )
 
         room_snap_str: str | None = None
+        room_row: sqlite3.Row | None = None
+        overview_snapshot: dict[str, Any] | None = None
         if room_id is not None:
             room_row = conn.execute(
                 "SELECT * FROM rooms WHERE room_id = ?", (room_id,)
@@ -2185,6 +2353,7 @@ class ReviewStore:
             room_snap_str = json.dumps(overview_snapshot, ensure_ascii=False, separators=(",", ":"))
 
         proj_snap_str: str | None = None
+        proj_overview: dict[str, Any] | None = None
         if project_id is not None:
             proj_row = conn.execute(
                 "SELECT * FROM projects WHERE project_id = ?", (project_id,)
@@ -2197,7 +2366,532 @@ class ReviewStore:
             "UPDATE room_events SET snapshot_json = ?, project_snapshot_json = ? WHERE event_seq = ?",
             (room_snap_str, proj_snap_str, event_seq),
         )
+        if self._webhook_enabled:
+            notif_type = _classify_operator_notification(event_type, overview_snapshot)
+            if notif_type is not None:
+                wh_payload = self._build_webhook_payload(
+                    conn,
+                    event_seq=event_seq,
+                    notification_type=notif_type,
+                    event_type=event_type,
+                    now=now,
+                    turn_seq=turn_seq,
+                    room_id=room_id,
+                    project_id=project_id,
+                    room_row=room_row,
+                    room_view=overview_snapshot,
+                    proj_view=proj_overview,
+                )
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO webhook_notifications (
+                        event_seq, notification_type, event_type, room_id, project_id,
+                        payload_json, status, attempts, next_attempt_at,
+                        claiming_until, last_error, delivered_at, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, NULL, '', NULL, ?, ?)
+                    """,
+                    (
+                        event_seq,
+                        notif_type,
+                        event_type,
+                        room_id,
+                        project_id,
+                        json.dumps(wh_payload, ensure_ascii=False, separators=(",", ":")),
+                        now,
+                        now,
+                        now,
+                    ),
+                )
         return event_seq
+
+    def _build_webhook_payload(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        event_seq: int,
+        notification_type: str,
+        event_type: str,
+        now: float,
+        turn_seq: int | None,
+        room_id: str | None,
+        project_id: str | None,
+        room_row: sqlite3.Row | None,
+        room_view: Mapping[str, Any] | None,
+        proj_view: Mapping[str, Any] | None,
+    ) -> dict[str, Any]:
+        project_path = f"/p/{project_id}" if project_id else None
+        room_path = f"/r/{room_id}" if room_id else None
+        target_path = project_path or room_path or "/"
+        base = self.public_base_url
+        project_url = f"{base}{project_path}" if (base and project_path) else None
+        room_url = f"{base}{room_path}" if (base and room_path) else None
+        target_url = f"{base}{target_path}" if base else None
+
+        title = (
+            str(proj_view.get("title") or "")
+            if isinstance(proj_view, Mapping)
+            else (str(room_view.get("title") or "") if isinstance(room_view, Mapping) else "")
+        )
+        room_title = str(room_view.get("title") or "") if isinstance(room_view, Mapping) else None
+        author_client = (
+            (str(room_view.get("developer_client") or "") if isinstance(room_view, Mapping) else "")
+            or (str(proj_view.get("developer_client") or "") if isinstance(proj_view, Mapping) else "")
+        )
+        reviewer_client = (
+            (str(room_view.get("reviewer_client") or "") if isinstance(room_view, Mapping) else "")
+            or (str(proj_view.get("reviewer_client") or "") if isinstance(proj_view, Mapping) else "")
+        )
+        ball = str(room_view.get("ball")) if (isinstance(room_view, Mapping) and room_view.get("ball")) else None
+        phase = str(proj_view.get("phase")) if (isinstance(proj_view, Mapping) and proj_view.get("phase")) else None
+        project_status = (
+            str(proj_view.get("status"))
+            if (isinstance(proj_view, Mapping) and proj_view.get("status"))
+            else None
+        )
+        eff_turn_seq = (
+            int(turn_seq)
+            if turn_seq is not None
+            else (
+                int(room_view["turn_count"])
+                if (isinstance(room_view, Mapping) and room_view.get("turn_count") is not None)
+                else None
+            )
+        )
+
+        actor_role: str | None = None
+        waiting_role: str | None = None
+        silent_role: str | None = None
+        completed_by: str | None = None
+        approved_by_reviewer = False
+        summary = ""
+        next_step = ""
+
+        if notification_type == "ask_operator":
+            actor_role = "author" if ball == "operator_dev" else "reviewer"
+            waiting_role = "operator"
+            latest_t = room_view.get("latest_turn") if isinstance(room_view, Mapping) else None
+            if isinstance(latest_t, Mapping):
+                summary = str(latest_t.get("summary_primary") or "")
+                next_step = str(latest_t.get("summary_next") or "")
+        elif notification_type in ("pickup_timeout", "opponent_timeout"):
+            if ball == "reviewer":
+                waiting_role = "author"
+                silent_role = "reviewer"
+            elif ball == "developer":
+                waiting_role = "reviewer"
+                silent_role = "author"
+            msg_col = (
+                "pickup_timeout_message_id"
+                if notification_type == "pickup_timeout"
+                else "timeout_message_id"
+            )
+            msg_id_val = (
+                room_row[msg_col]
+                if (room_row is not None and msg_col in room_row.keys())
+                else None
+            )
+            if msg_id_val is not None:
+                tmo_row = conn.execute(
+                    "SELECT text FROM operator_messages WHERE message_id = ?",
+                    (int(msg_id_val),),
+                ).fetchone()
+                if tmo_row is not None:
+                    summary = str(tmo_row["text"] or "")
+            if not summary and isinstance(room_view, Mapping):
+                summary = str(room_view.get("timeout_message") or "")
+        elif notification_type == "project_completed":
+            actor_role = "reviewer" if event_type == "project_approved" else "author"
+            if isinstance(proj_view, Mapping):
+                raw_comp_by = proj_view.get("completed_by")
+                completed_by = str(raw_comp_by) if raw_comp_by else None
+                approved_by_reviewer = bool(proj_view.get("approved_by_reviewer"))
+                summary = str(proj_view.get("completion_summary") or "")
+
+        return {
+            "schema_version": 1,
+            "event_seq": int(event_seq),
+            "notification_type": notification_type,
+            "event_type": event_type,
+            "created_at": float(now),
+            "project_id": project_id,
+            "room_id": room_id,
+            "review_number": (
+                int(room_view["review_number"])
+                if (isinstance(room_view, Mapping) and room_view.get("review_number") is not None)
+                else None
+            ),
+            "target_path": target_path,
+            "project_path": project_path,
+            "room_path": room_path,
+            "target_url": target_url,
+            "project_url": project_url,
+            "room_url": room_url,
+            "title": title,
+            "room_title": room_title,
+            "author_client": author_client,
+            "reviewer_client": reviewer_client,
+            "actor_role": actor_role,
+            "waiting_role": waiting_role,
+            "silent_role": silent_role,
+            "ball": ball,
+            "phase": phase,
+            "project_status": project_status,
+            "completed_by": completed_by,
+            "approved_by_reviewer": approved_by_reviewer,
+            "turn_seq": eff_turn_seq,
+            "summary": summary,
+            "next": next_step,
+        }
+
+    def _prepare_outbound_webhook_body(self, raw_payload_json: str) -> bytes:
+        try:
+            obj = json.loads(raw_payload_json)
+        except Exception:
+            return raw_payload_json.encode("utf-8")
+        if isinstance(obj, dict) and self.public_base_url:
+            base = self.public_base_url
+            for path_key, url_key in (
+                ("target_path", "target_url"),
+                ("project_path", "project_url"),
+                ("room_path", "room_url"),
+            ):
+                pval = obj.get(path_key)
+                if isinstance(pval, str) and pval.startswith("/"):
+                    obj[url_key] = f"{base}{pval}"
+        return json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+    def _webhook_worker_loop(self) -> None:
+        poll_slice = min(0.25, max(0.02, self.notify_webhook_retry_base_sec / 2.0 or 0.05))
+        seen_gen = -1
+        has_future_retries = True
+        while not self._webhook_stop.is_set():
+            try:
+                _, _, has_future_retries = self._drain_due_webhooks_once()
+            except Exception:
+                LOGGER.exception("webhook_worker_unexpected_error")
+                has_future_retries = True
+            if self._webhook_stop.is_set():
+                break
+            with self._webhook_cond:
+                if self._webhook_stop.is_set():
+                    break
+                if self._webhook_wake_gen == seen_gen:
+                    if has_future_retries:
+                        self._webhook_cond.wait(timeout=poll_slice)
+                    else:
+                        self._webhook_cond.wait()
+                seen_gen = self._webhook_wake_gen
+
+    def flush_webhook_notifications(self, max_rounds: int = 10) -> int:
+        """Deliver all currently due outbound webhook notifications synchronously outside SQLite transactions."""
+        if not self._webhook_enabled or self._closed:
+            return 0
+        delivered_total = 0
+        for _ in range(max(1, int(max_rounds))):
+            processed, delivered, _ = self._drain_due_webhooks_once()
+            delivered_total += delivered
+            if processed == 0:
+                break
+        return delivered_total
+
+    def list_webhook_notifications(self) -> list[dict[str, Any]]:
+        with self._read_tx() as conn:
+            rows = conn.execute(
+                """
+                SELECT event_seq, notification_type, event_type, room_id, project_id,
+                       payload_json, status, attempts, next_attempt_at,
+                       last_error, delivered_at, created_at, updated_at
+                FROM webhook_notifications
+                ORDER BY event_seq ASC
+                """
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                parsed_payload = json.loads(r["payload_json"])
+            except Exception:
+                parsed_payload = None
+            out.append(
+                {
+                    "event_seq": int(r["event_seq"]),
+                    "notification_type": str(r["notification_type"]),
+                    "event_type": str(r["event_type"]),
+                    "room_id": r["room_id"],
+                    "project_id": r["project_id"],
+                    "payload": parsed_payload,
+                    "status": str(r["status"]),
+                    "attempts": int(r["attempts"]),
+                    "next_attempt_at": float(r["next_attempt_at"]),
+                    "last_error": str(r["last_error"] or ""),
+                    "delivered_at": float(r["delivered_at"]) if r["delivered_at"] is not None else None,
+                    "created_at": float(r["created_at"]),
+                    "updated_at": float(r["updated_at"]),
+                }
+            )
+        return out
+
+    def _drain_due_webhooks_once(self) -> tuple[int, int, bool]:
+        if not self._webhook_enabled or self._closed or self._webhook_stop.is_set():
+            return 0, 0, False
+        with self._webhook_delivery_lock:
+            if self._closed or self._webhook_stop.is_set() or not self.db_path.parent.exists():
+                return 0, 0, False
+            now_scan = self._clock()
+            with self._read_tx() as rconn:
+                expired_row = rconn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt
+                    FROM webhook_notifications
+                    WHERE status = 'sending'
+                      AND claiming_until IS NOT NULL
+                      AND claiming_until <= ?
+                      AND attempts >= ?
+                    """,
+                    (now_scan, self.notify_webhook_max_attempts),
+                ).fetchone()
+                has_expired = bool(expired_row is not None and int(expired_row["cnt"]) > 0)
+                due_rows = rconn.execute(
+                    """
+                    SELECT event_seq, notification_type, payload_json
+                    FROM webhook_notifications
+                    WHERE (status = 'pending' AND next_attempt_at <= ?)
+                       OR (
+                           status = 'sending'
+                           AND claiming_until IS NOT NULL
+                           AND claiming_until <= ?
+                           AND attempts < ?
+                       )
+                    ORDER BY event_seq ASC
+                    LIMIT 32
+                    """,
+                    (now_scan, now_scan, self.notify_webhook_max_attempts),
+                ).fetchall()
+                future_row = rconn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt
+                    FROM webhook_notifications
+                    WHERE status IN ('pending', 'sending')
+                    """
+                ).fetchone()
+                has_any_open = bool(future_row is not None and int(future_row["cnt"]) > 0)
+
+            if has_expired:
+                conn = self._connect()
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    conn.execute(
+                        """
+                        UPDATE webhook_notifications
+                        SET status = 'failed',
+                            claiming_until = NULL,
+                            last_error = CASE
+                                WHEN last_error != '' THEN last_error
+                                ELSE 'interrupted before delivery confirmation'
+                            END,
+                            updated_at = ?
+                        WHERE status = 'sending'
+                          AND claiming_until IS NOT NULL
+                          AND claiming_until <= ?
+                          AND attempts >= ?
+                        """,
+                        (now_scan, now_scan, self.notify_webhook_max_attempts),
+                    )
+                    conn.execute("COMMIT")
+                except Exception:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                    raise
+                finally:
+                    conn.close()
+
+            if not due_rows:
+                if not has_expired:
+                    return 0, 0, has_any_open
+                with self._read_tx() as rconn2:
+                    rem_row = rconn2.execute(
+                        "SELECT COUNT(*) AS cnt FROM webhook_notifications WHERE status IN ('pending', 'sending')"
+                    ).fetchone()
+                return 0, 0, bool(rem_row is not None and int(rem_row["cnt"]) > 0)
+
+            processed = 0
+            delivered = 0
+            lease_duration = max(5.0, self.notify_webhook_timeout_sec + 5.0)
+
+            for cand in due_rows:
+                if self._closed or self._webhook_stop.is_set() or not self.db_path.parent.exists():
+                    break
+                ev_seq = int(cand["event_seq"])
+                notif_type = str(cand["notification_type"])
+                raw_payload_json = str(cand["payload_json"])
+                claim_now = self._clock()
+                claim_until = claim_now + lease_duration
+                attempt_num = 0
+
+                conn_claim = self._connect()
+                try:
+                    conn_claim.execute("BEGIN IMMEDIATE")
+                    cur_claim = conn_claim.execute(
+                        """
+                        UPDATE webhook_notifications
+                        SET status = 'sending',
+                            attempts = attempts + 1,
+                            claiming_until = ?,
+                            updated_at = ?
+                        WHERE event_seq = ?
+                          AND (
+                              (status = 'pending' AND next_attempt_at <= ?)
+                              OR (
+                                  status = 'sending'
+                                  AND claiming_until IS NOT NULL
+                                  AND claiming_until <= ?
+                                  AND attempts < ?
+                              )
+                          )
+                        """,
+                        (
+                            claim_until,
+                            claim_now,
+                            ev_seq,
+                            claim_now,
+                            claim_now,
+                            self.notify_webhook_max_attempts,
+                        ),
+                    )
+                    if cur_claim.rowcount != 1:
+                        conn_claim.execute("COMMIT")
+                        continue
+                    att_row = conn_claim.execute(
+                        "SELECT attempts FROM webhook_notifications WHERE event_seq = ?",
+                        (ev_seq,),
+                    ).fetchone()
+                    attempt_num = int(att_row["attempts"]) if att_row is not None else 1
+                    conn_claim.execute("COMMIT")
+                except Exception:
+                    if conn_claim.in_transaction:
+                        conn_claim.execute("ROLLBACK")
+                    raise
+                finally:
+                    conn_claim.close()
+
+                processed += 1
+                body_bytes = self._prepare_outbound_webhook_body(raw_payload_json)
+                headers = {
+                    "Content-Type": "application/json; charset=utf-8",
+                    "User-Agent": "xreview-webhook/1.0",
+                    "Connection": "close",
+                    "X-XReview-Event": notif_type,
+                    "X-XReview-Delivery-Seq": str(ev_seq),
+                }
+                ok = False
+                http_status = 0
+                err_msg = ""
+                try:
+                    http_status, resp_snippet = self._webhook_sender(
+                        self.notify_webhook_url,
+                        headers,
+                        body_bytes,
+                        self.notify_webhook_timeout_sec,
+                    )
+                    if 200 <= http_status < 300:
+                        ok = True
+                    else:
+                        detail = f": {resp_snippet[:160]}" if resp_snippet else ""
+                        err_msg = f"HTTP {http_status}{detail}"
+                except Exception as exc:
+                    err_msg = f"{type(exc).__name__}: {exc}"[:240]
+
+                if not self.db_path.parent.exists():
+                    break
+                finish_now = self._clock()
+                conn_fin = self._connect()
+                try:
+                    conn_fin.execute("BEGIN IMMEDIATE")
+                    if ok:
+                        conn_fin.execute(
+                            """
+                            UPDATE webhook_notifications
+                            SET status = 'delivered',
+                                claiming_until = NULL,
+                                last_error = '',
+                                delivered_at = ?,
+                                updated_at = ?
+                            WHERE event_seq = ?
+                            """,
+                            (finish_now, finish_now, ev_seq),
+                        )
+                    elif attempt_num < self.notify_webhook_max_attempts:
+                        backoff = min(
+                            60.0,
+                            self.notify_webhook_retry_base_sec * (2 ** max(0, attempt_num - 1)),
+                        )
+                        next_at = finish_now + backoff
+                        conn_fin.execute(
+                            """
+                            UPDATE webhook_notifications
+                            SET status = 'pending',
+                                next_attempt_at = ?,
+                                claiming_until = NULL,
+                                last_error = ?,
+                                updated_at = ?
+                            WHERE event_seq = ?
+                            """,
+                            (next_at, err_msg, finish_now, ev_seq),
+                        )
+                    else:
+                        conn_fin.execute(
+                            """
+                            UPDATE webhook_notifications
+                            SET status = 'failed',
+                                claiming_until = NULL,
+                                last_error = ?,
+                                updated_at = ?
+                            WHERE event_seq = ?
+                            """,
+                            (err_msg, finish_now, ev_seq),
+                        )
+                    conn_fin.execute("COMMIT")
+                except Exception:
+                    if conn_fin.in_transaction:
+                        conn_fin.execute("ROLLBACK")
+                    raise
+                finally:
+                    conn_fin.close()
+
+                if ok:
+                    delivered += 1
+                    LOGGER.info(
+                        "webhook_delivered event_seq=%d type=%s attempt=%d status=%d",
+                        ev_seq,
+                        notif_type,
+                        attempt_num,
+                        http_status,
+                    )
+                elif attempt_num < self.notify_webhook_max_attempts:
+                    LOGGER.warning(
+                        "webhook_delivery_retry_scheduled event_seq=%d type=%s attempt=%d/%d error=%s",
+                        ev_seq,
+                        notif_type,
+                        attempt_num,
+                        self.notify_webhook_max_attempts,
+                        err_msg,
+                    )
+                else:
+                    LOGGER.error(
+                        "webhook_delivery_failed event_seq=%d type=%s attempts=%d error=%s",
+                        ev_seq,
+                        notif_type,
+                        attempt_num,
+                        err_msg,
+                    )
+
+            has_remaining = False
+            if not self._closed and not self._webhook_stop.is_set() and self.db_path.parent.exists():
+                with self._read_tx() as rconn_end:
+                    rem_end = rconn_end.execute(
+                        "SELECT COUNT(*) AS cnt FROM webhook_notifications WHERE status IN ('pending', 'sending')"
+                    ).fetchone()
+                has_remaining = bool(rem_end is not None and int(rem_end["cnt"]) > 0)
+            return processed, delivered, has_remaining
 
     def _generate_unique_room_id(self, conn: sqlite3.Connection) -> str:
         for _ in range(32):

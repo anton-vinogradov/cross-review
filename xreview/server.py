@@ -30,7 +30,9 @@ PROJECT_API_RE = re.compile(r"^/api/projects/([A-Za-z0-9._-]{2,64})(?:/([a-z-]+)
 PROJECT_PAGE_RE = re.compile(r"^/p/([A-Za-z0-9._-]{2,64})/?$")
 MAX_BODY_BYTES = 2 * 1024 * 1024
 AUTH_COOKIE_NAME = "xreview_auth"
-SERVER_CAPABILITIES = "goal_spec,artifacts,project_pause,site_skill,room_findings,version_binding"
+SERVER_CAPABILITIES = (
+    "goal_spec,artifacts,project_pause,site_skill,room_findings,version_binding,operator_webhooks"
+)
 SKILL_BUNDLE_REL_PATHS = (
     "SKILL.md",
     "SKILL.ru.md",
@@ -1048,8 +1050,25 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
+def _env_nonempty(name: str, default: str) -> str:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    trimmed = raw.strip()
+    return trimmed if trimmed else default
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Start cross-review HTTP and SSE server")
+    try:
+        def_port = int(_env_nonempty("XREVIEW_PORT", "8765"))
+        def_opp_tmo = float(_env_nonempty("XREVIEW_OPPONENT_TIMEOUT_SEC", "14400"))
+        def_pick_tmo = float(_env_nonempty("XREVIEW_PICKUP_TIMEOUT_SEC", "900"))
+        def_wh_tmo = float(_env_nonempty("XREVIEW_NOTIFY_WEBHOOK_TIMEOUT", "5.0"))
+        def_wh_att = int(_env_nonempty("XREVIEW_NOTIFY_WEBHOOK_MAX_ATTEMPTS", "3"))
+    except ValueError as exc:
+        parser.error(f"invalid numeric environment variable: {exc}")
+
     parser.add_argument(
         "--db",
         default=os.environ.get("XREVIEW_DB"),
@@ -1057,13 +1076,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--host",
-        default=os.environ.get("XREVIEW_HOST", "127.0.0.1"),
+        default=_env_nonempty("XREVIEW_HOST", "127.0.0.1"),
         help="Bind address (default 127.0.0.1 or XREVIEW_HOST)",
     )
     parser.add_argument(
         "--port",
         type=int,
-        default=int(os.environ.get("XREVIEW_PORT", "8765")),
+        default=def_port,
         help="Bind port (default 8765 or XREVIEW_PORT)",
     )
     parser.add_argument(
@@ -1092,14 +1111,36 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--opponent-timeout-sec",
         type=float,
-        default=float(os.environ.get("XREVIEW_OPPONENT_TIMEOUT_SEC", "14400")),
+        default=def_opp_tmo,
         help="Seconds of opponent silence before emitting an automatic timeout alert (default 14400 = 4h)",
     )
     parser.add_argument(
         "--pickup-timeout-sec",
         type=float,
-        default=float(os.environ.get("XREVIEW_PICKUP_TIMEOUT_SEC", "900")),
+        default=def_pick_tmo,
         help="Seconds before emitting an unclaimed review pickup alert in projects (default 900 = 15m)",
+    )
+    parser.add_argument(
+        "--notify-webhook-url",
+        default=os.environ.get("XREVIEW_NOTIFY_WEBHOOK_URL"),
+        help="Optional HTTP/HTTPS URL receiving post-commit JSON operator alerts (or XREVIEW_NOTIFY_WEBHOOK_URL)",
+    )
+    parser.add_argument(
+        "--notify-webhook-timeout",
+        type=float,
+        default=def_wh_tmo,
+        help="HTTP timeout in seconds per outbound webhook attempt (default 5.0 or XREVIEW_NOTIFY_WEBHOOK_TIMEOUT)",
+    )
+    parser.add_argument(
+        "--notify-webhook-max-attempts",
+        type=int,
+        default=def_wh_att,
+        help="Maximum delivery attempts per notification event before marking failed (default 3 or XREVIEW_NOTIFY_WEBHOOK_MAX_ATTEMPTS)",
+    )
+    parser.add_argument(
+        "--public-base-url",
+        default=os.environ.get("XREVIEW_PUBLIC_BASE_URL"),
+        help="Optional external base URL (e.g. http://host:8765) included in outbound webhook payloads (or XREVIEW_PUBLIC_BASE_URL)",
     )
     args = parser.parse_args(argv)
     if not args.db:
@@ -1119,12 +1160,19 @@ def main(argv: list[str] | None = None) -> int:
         else:
             token_path.parent.mkdir(parents=True, exist_ok=True)
 
-    store = ReviewStore(
-        args.db,
-        admin_token=admin_token,
-        opponent_timeout_sec=args.opponent_timeout_sec,
-        pickup_timeout_sec=args.pickup_timeout_sec,
-    )
+    try:
+        store = ReviewStore(
+            args.db,
+            admin_token=admin_token,
+            opponent_timeout_sec=args.opponent_timeout_sec,
+            pickup_timeout_sec=args.pickup_timeout_sec,
+            notify_webhook_url=args.notify_webhook_url,
+            notify_webhook_timeout_sec=args.notify_webhook_timeout,
+            notify_webhook_max_attempts=args.notify_webhook_max_attempts,
+            public_base_url=args.public_base_url,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.admin_token_file:
         token_path = Path(args.admin_token_file)
         if not token_path.exists():

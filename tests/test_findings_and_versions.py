@@ -2432,6 +2432,89 @@ vm.runInContext(uiCode, ctx);
                     ]
                 )
 
+            # 2b. Repeating `--findings-file` twice on `start`, `progress`, or `send` MUST fail instead of dropping file #1:
+            second_file = tmp_path / "notes.json"
+            second_file.write_text(
+                json.dumps([{"key": "n-second", "severity": "non_blocking", "title": "Note only"}]),
+                encoding="utf-8",
+            )
+            with (
+                env_patch,
+                patch("xreview.cli.ReviewClient", side_effect=lambda *a, **kw: harness.client(harness.admin_token)),
+                self.assertRaises(ValueError) as ctx_dup_start,
+            ):
+                cli.main(
+                    [
+                        "start",
+                        "--title",
+                        "Duplicate findings-file start",
+                        "--room-id",
+                        "r-dup-ff-never",
+                        "--action",
+                        "done",
+                        "--summary",
+                        "Done",
+                        "--next",
+                        "None",
+                        "--findings-file",
+                        str(file_findings),
+                        "--findings-file",
+                        str(second_file),
+                    ]
+                )
+            self.assertIn("more than once", str(ctx_dup_start.exception))
+            with self.assertRaises(RemoteAPIError) as ctx_no_dup_room:
+                harness.client().get_room("r-dup-ff-never")
+            self.assertEqual(ctx_no_dup_room.exception.status, 404)
+
+            with (
+                env_patch,
+                patch("xreview.cli.ReviewClient", side_effect=lambda *a, **kw: harness.client(harness.admin_token)),
+                self.assertRaises(ValueError),
+            ):
+                cli.main(
+                    [
+                        "progress",
+                        "--room",
+                        "http://127.0.0.1:8765/r/r-cli-ok",
+                        "--role",
+                        "reviewer",
+                        "--expected-seq",
+                        "1",
+                        "--findings-file",
+                        str(file_findings),
+                        "--findings-file",
+                        str(second_file),
+                    ]
+                )
+
+            with (
+                env_patch,
+                patch("xreview.cli.ReviewClient", side_effect=lambda *a, **kw: harness.client(harness.admin_token)),
+                self.assertRaises(ValueError),
+            ):
+                cli.main(
+                    [
+                        "send",
+                        "--room",
+                        "http://127.0.0.1:8765/r/r-cli-ok",
+                        "--role",
+                        "reviewer",
+                        "--expected-seq",
+                        "1",
+                        "--action",
+                        "done",
+                        "--summary",
+                        "S",
+                        "--next",
+                        "N",
+                        "--findings-file",
+                        str(file_findings),
+                        "--findings-file",
+                        str(second_file),
+                    ]
+                )
+
             # 3. `start --help` and `send --help` advertise hex SHA format without stale 'SHA or ref':
             for subcmd in ("start", "send"):
                 help_buf = io.StringIO()

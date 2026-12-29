@@ -16,6 +16,8 @@ GITHUB_BRANCH="${XREVIEW_GITHUB_BRANCH:-main}"
 REQUIRE_AUTH="${XREVIEW_REQUIRE_AUTH:-false}"
 REQUIRE_READ_AUTH="${XREVIEW_REQUIRE_READ_AUTH:-false}"
 SKIP_CI_BOOTSTRAP="${XREVIEW_SKIP_CI_BOOTSTRAP:-false}"
+NOTIFY_WEBHOOK_URL="${XREVIEW_NOTIFY_WEBHOOK_URL:-}"
+PUBLIC_BASE_URL="${XREVIEW_PUBLIC_BASE_URL:-}"
 
 if ! id -u xreview >/dev/null 2>&1; then
     useradd --system --home-dir "$DATA_DIR" --no-create-home --shell /usr/sbin/nologin xreview
@@ -44,6 +46,12 @@ XREVIEW_GITHUB_REPO=$GITHUB_REPO
 XREVIEW_GITHUB_BRANCH=$GITHUB_BRANCH
 XREVIEW_HEALTH_URL=http://127.0.0.1:$BIND_PORT/api/health
 EOF
+    if [ -n "$NOTIFY_WEBHOOK_URL" ]; then
+        printf 'XREVIEW_NOTIFY_WEBHOOK_URL=%s\n' "$NOTIFY_WEBHOOK_URL" >> "$ETC_DIR/env"
+    fi
+    if [ -n "$PUBLIC_BASE_URL" ]; then
+        printf 'XREVIEW_PUBLIC_BASE_URL=%s\n' "$PUBLIC_BASE_URL" >> "$ETC_DIR/env"
+    fi
 elif grep -q '^XREVIEW_APP_ROOT=' "$ETC_DIR/env"; then
     sed -i "s|^XREVIEW_APP_ROOT=.*|XREVIEW_APP_ROOT=$APP_ROOT|" "$ETC_DIR/env"
 else

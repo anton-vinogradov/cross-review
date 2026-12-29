@@ -11,6 +11,9 @@ from xreview.server import ReviewHTTPApp
 from xreview.store import (
     DEFAULT_OPPONENT_TIMEOUT_SEC,
     DEFAULT_PICKUP_TIMEOUT_SEC,
+    DEFAULT_WEBHOOK_MAX_ATTEMPTS,
+    DEFAULT_WEBHOOK_RETRY_BASE_SEC,
+    DEFAULT_WEBHOOK_TIMEOUT_SEC,
     ReviewStore,
 )
 
@@ -48,6 +51,13 @@ class SwappableServerHarness:
         pickup_timeout_sec: float = DEFAULT_PICKUP_TIMEOUT_SEC,
         clock: Callable[[], float] | None = None,
         version: str = "dev",
+        *,
+        notify_webhook_url: str | None = None,
+        notify_webhook_timeout_sec: float = DEFAULT_WEBHOOK_TIMEOUT_SEC,
+        notify_webhook_max_attempts: int = DEFAULT_WEBHOOK_MAX_ATTEMPTS,
+        notify_webhook_retry_base_sec: float = DEFAULT_WEBHOOK_RETRY_BASE_SEC,
+        public_base_url: str | None = None,
+        webhook_sender: Callable[[str, dict[str, str], bytes, float], tuple[int, str]] | None = None,
     ) -> None:
         self.db_path = db_path
         self.admin_token = admin_token
@@ -56,22 +66,15 @@ class SwappableServerHarness:
         self.sse_keepalive_sec = sse_keepalive_sec
         self.opponent_timeout_sec = opponent_timeout_sec
         self.pickup_timeout_sec = pickup_timeout_sec
+        self._clock = clock
         self.version = version
-        if clock is not None:
-            self.store = ReviewStore(
-                db_path,
-                clock=clock,
-                admin_token=admin_token,
-                opponent_timeout_sec=opponent_timeout_sec,
-                pickup_timeout_sec=pickup_timeout_sec,
-            )
-        else:
-            self.store = ReviewStore(
-                db_path,
-                admin_token=admin_token,
-                opponent_timeout_sec=opponent_timeout_sec,
-                pickup_timeout_sec=pickup_timeout_sec,
-            )
+        self.notify_webhook_url = notify_webhook_url
+        self.notify_webhook_timeout_sec = notify_webhook_timeout_sec
+        self.notify_webhook_max_attempts = notify_webhook_max_attempts
+        self.notify_webhook_retry_base_sec = notify_webhook_retry_base_sec
+        self.public_base_url = public_base_url
+        self.webhook_sender = webhook_sender
+        self.store = self._build_store(clock)
         self.app = ReviewHTTPApp(
             self.store,
             require_write_auth=require_write_auth,
@@ -81,6 +84,22 @@ class SwappableServerHarness:
         )
         self.transport = socketpair_http_transport(self._get_app)
         self.sse_opener = socketpair_sse_opener(self._get_app)
+
+    def _build_store(self, clock: Callable[[], float] | None) -> ReviewStore:
+        kwargs = {
+            "admin_token": self.admin_token,
+            "opponent_timeout_sec": self.opponent_timeout_sec,
+            "pickup_timeout_sec": self.pickup_timeout_sec,
+            "notify_webhook_url": self.notify_webhook_url,
+            "notify_webhook_timeout_sec": self.notify_webhook_timeout_sec,
+            "notify_webhook_max_attempts": self.notify_webhook_max_attempts,
+            "notify_webhook_retry_base_sec": self.notify_webhook_retry_base_sec,
+            "public_base_url": self.public_base_url,
+            "webhook_sender": self.webhook_sender,
+        }
+        if clock is not None:
+            return ReviewStore(self.db_path, clock=clock, **kwargs)
+        return ReviewStore(self.db_path, **kwargs)
 
     def _get_app(self) -> ReviewHTTPApp:
         return self.app
@@ -93,25 +112,23 @@ class SwappableServerHarness:
         self,
         clock: Callable[[], float] | None = None,
         version: str | None = None,
+        *,
+        notify_webhook_url: str | None = None,
+        public_base_url: str | None = None,
+        webhook_sender: Callable[[str, dict[str, str], bytes, float], tuple[int, str]] | None = None,
     ) -> None:
         self.close()
+        if clock is not None:
+            self._clock = clock
         if version is not None:
             self.version = version
-        if clock is not None:
-            self.store = ReviewStore(
-                self.db_path,
-                clock=clock,
-                admin_token=self.admin_token,
-                opponent_timeout_sec=self.opponent_timeout_sec,
-                pickup_timeout_sec=self.pickup_timeout_sec,
-            )
-        else:
-            self.store = ReviewStore(
-                self.db_path,
-                admin_token=self.admin_token,
-                opponent_timeout_sec=self.opponent_timeout_sec,
-                pickup_timeout_sec=self.pickup_timeout_sec,
-            )
+        if notify_webhook_url is not None:
+            self.notify_webhook_url = notify_webhook_url
+        if public_base_url is not None:
+            self.public_base_url = public_base_url
+        if webhook_sender is not None:
+            self.webhook_sender = webhook_sender
+        self.store = self._build_store(self._clock)
         self.app = ReviewHTTPApp(
             self.store,
             require_write_auth=self.require_write_auth,

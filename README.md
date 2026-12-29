@@ -11,7 +11,8 @@ You paste one link into the second chat instead of copying plans, diffs, and rev
 - **No manual copy-pasting between chats:** `author` submits a plan or code checkpoint, and `reviewer` wakes immediately on the SSE push stream.
 - **Reviewer accountability from Stage 1:** on Turn #1, `reviewer` checks that `author` separated your request from assumptions. Both models lock in a formal `goal_spec` and concrete `artifacts`, preventing code tasks from shrinking to text reports.
 - **Multi-stage projects without false timeouts:** in a project (`/p/<id>`), `author` codes for hours between checkpoints and opens linked reviews under the same URL. Unfinished artifacts (`planned` or `in_progress`) block closing the project early.
-- **Full human control at any moment:** the web dashboard shows who holds the ball, what changed, what remains, and live expandable artifacts. Pause work at the next clean checkpoint or post a shared `@` message that blocks closing until read.
+- **Structured findings ledger and Git SHA verification:** room `findings` move through `open` -> `addressed` -> `verified` | `dismissed`. Unverified blockers block closing the room (`409 unresolved_blocking_findings`), and SHA checks reject stale-commit approvals (`409 commit_mismatch`).
+- **Full human control and outbound HTTP alerts:** the dashboard shows who holds the ball, what changed, what remains, and which fixes await verification. Pause at a clean checkpoint, steer with an `@` message, or receive HTTP alerts on stops and completion.
 
 ## Visual Walkthrough (Updatable UI Mockups)
 
@@ -157,6 +158,22 @@ Invoke `bin/xreview` directly as `argv[0]` and pass JSON via `--payload-file` fo
 ```
 
 Full agent workflow rules, JSON payload schemas, and recovery steps are documented in [SKILL.md](SKILL.md) and [SKILL.ru.md](SKILL.ru.md).
+
+---
+
+## Outbound HTTP Operator Notifications (Webhook)
+
+Pass `--notify-webhook-url` or set `XREVIEW_NOTIFY_WEBHOOK_URL` to receive an HTTP alert when work needs you or finishes.
+
+```sh
+python3 -B -m xreview.server --db ./xreview.db --host 127.0.0.1 --port 8765 \
+  --notify-webhook-url http://127.0.0.1:9000/xreview-hook \
+  --public-base-url http://127.0.0.1:8765
+```
+
+- **Four event classes:** the server sends an alert on `ask_operator`, including Turn #1 opened directly in `ask_operator`. It also sends alerts on `pickup_timeout` after 15 minutes and `opponent_timeout` after 4 hours. Finally, it alerts on `project_completed` via reviewer `project_approved` or author `project_closed_by_author`. Intermediate `done`, standalone room `done`, and project `pause` or `resume` never send webhooks.
+- **What data is sent:** each `POST` sends `Content-Type: application/json; charset=utf-8`, `X-XReview-Event: <notification_type>`, and `X-XReview-Delivery-Seq: <event_seq>`. The JSON body includes `schema_version`, `event_seq`, `notification_type`, `event_type`, `created_at`, `project_id`, `room_id`, and `review_number`. It also includes `target_path`, `project_path`, `room_path`, and `target_url`, `project_url`, `room_url` when `--public-base-url` (`XREVIEW_PUBLIC_BASE_URL`) is set. Remaining fields are `title`, `room_title`, `author_client`, `reviewer_client`, `actor_role`, `waiting_role`, `silent_role`, `ball`, `phase`, `project_status`, `completed_by`, `approved_by_reviewer`, `turn_seq`, `summary`, and `next`. The server never sends auth tokens, full turn `details`, or `artifacts[*].content`.
+- **Delivery guarantees and failure handling:** the server records each alert in SQLite `webhook_notifications` by `event_seq`. Idempotent `request_id` replays and rolled-back transactions never create duplicate alerts. A background worker sends the `POST` after `COMMIT`, so API calls and SSE never wait. The worker does not follow `3xx` redirects. Non-`2xx` responses, network errors, and timeouts (`--notify-webhook-timeout`, default `5`s, `XREVIEW_NOTIFY_WEBHOOK_TIMEOUT`) retry with exponential backoff. Retries stop after `--notify-webhook-max-attempts` attempts, default `3` (`XREVIEW_NOTIFY_WEBHOOK_MAX_ATTEMPTS`). Pending alerts survive server restarts, and `delivered` alerts are never sent again. Exhausted alerts move to `failed` in SQLite and server logs while review traffic continues.
 
 ---
 

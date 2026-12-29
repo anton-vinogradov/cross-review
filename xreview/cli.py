@@ -1179,7 +1179,18 @@ def _pick_opt_findings_patch(
     items: list[dict[str, Any]] = []
     has_any = False
 
-    cli_file = getattr(args, "findings_file", None)
+    raw_cli_file = getattr(args, "findings_file", None)
+    cli_file: str | None = None
+    if isinstance(raw_cli_file, list):
+        if len(raw_cli_file) > 1:
+            raise ValueError(
+                "--findings-file cannot be specified more than once; "
+                "combine findings in one JSON file or add individual items with --finding"
+            )
+        cli_file = raw_cli_file[0] if raw_cli_file else None
+    elif raw_cli_file is not None:
+        cli_file = raw_cli_file
+
     has_cli_file = cli_file is not None
     has_payload_list = "findings" in payload and payload["findings"] is not None
     has_payload_file = "findings_file" in payload and payload["findings_file"] is not None
@@ -3795,7 +3806,7 @@ def main(argv: list[str] | None = None) -> int:
     p_start.add_argument("--goal-spec-file", default=None, help="Read formal goal specification from file")
     p_start.add_argument("--artifacts-file", default=None, help="Read JSON list of project artifacts from file")
     p_start.add_argument("--empty-artifacts", action="store_true", default=False)
-    p_start.add_argument("--findings-file", default=None, help="Read JSON list of initial room findings from file")
+    p_start.add_argument("--findings-file", action="append", default=None, help="Read JSON list of initial room findings from file")
     p_start.add_argument("--finding", dest="open_findings", action="append", default=None, help="Open room finding as 'key::title' or 'key::(blocking|non_blocking)::title' (repeatable)")
     p_start.add_argument("--base-commit", default=None, help="Base Git commit hex SHA (7..64 hex chars) for this review")
     p_start.add_argument("--head-commit", default=None, help="Head Git commit hex SHA (7..64 hex chars) submitted by author")
@@ -3857,7 +3868,7 @@ def main(argv: list[str] | None = None) -> int:
     p_prog.add_argument("--goal-spec-file", default=None, help="Read formal goal specification from file")
     p_prog.add_argument("--artifacts-file", default=None, help="Read JSON list of project artifacts from file")
     p_prog.add_argument("--empty-artifacts", action="store_true", default=False)
-    p_prog.add_argument("--findings-file", default=None, help="Read JSON list of room finding updates from file")
+    p_prog.add_argument("--findings-file", action="append", default=None, help="Read JSON list of room finding updates from file")
     p_prog.add_argument("--finding", dest="open_findings", action="append", default=None, help="Open room finding as 'key::title' or 'key::(blocking|non_blocking)::title'")
     p_prog.add_argument("--address-finding", dest="addressed_findings", action="append", default=None, help="Mark finding addressed by author as 'key::resolution'")
     p_prog.add_argument("--verify-finding", dest="verified_findings", action="append", default=None, help="Mark finding verified by reviewer as 'key' or 'key::note'")
@@ -3897,7 +3908,7 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Artifact key verified by reviewer (repeatable)",
     )
-    p_send.add_argument("--findings-file", default=None, help="Read JSON list of room finding updates from file")
+    p_send.add_argument("--findings-file", action="append", default=None, help="Read JSON list of room finding updates from file")
     p_send.add_argument("--finding", dest="open_findings", action="append", default=None, help="Open room finding as 'key::title' or 'key::(blocking|non_blocking)::title'")
     p_send.add_argument("--address-finding", dest="addressed_findings", action="append", default=None, help="Mark finding addressed by author as 'key::resolution'")
     p_send.add_argument("--verify-finding", dest="verified_findings", action="append", default=None, help="Mark finding verified by reviewer as 'key' or 'key::note'")
