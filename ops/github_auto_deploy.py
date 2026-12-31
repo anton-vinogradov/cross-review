@@ -22,6 +22,7 @@ from urllib.request import Request, urlopen
 LOGGER = logging.getLogger("xreview.deploy")
 DEFAULT_TELEGRAM_CLI_REPO_URL = "https://github.com/anton-vinogradov/telegram.sh.git"
 DEFAULT_TELEGRAM_CLI_BRANCH = "master"
+DEFAULT_TELEGRAM_CLI_SHA = "aa548a58860353a358b05821d30ba5d58ecf6fa6"
 DEFAULT_TELEGRAM_CLI_BIN = Path("/usr/local/bin/telegram")
 DEFAULT_TELEGRAM_CONF_PATH = Path("/etc/cross-review/telegram.conf")
 
@@ -370,23 +371,33 @@ def ensure_telegram_cli_installed(
     *,
     clone_url: str = DEFAULT_TELEGRAM_CLI_REPO_URL,
     branch: str = DEFAULT_TELEGRAM_CLI_BRANCH,
+    expected_sha: str | None = DEFAULT_TELEGRAM_CLI_SHA,
     target_bin: Path = DEFAULT_TELEGRAM_CLI_BIN,
     ref_resolver: Callable[[str, str], str] = default_resolve_remote_sha,
 ) -> str:
-    """Install or update /usr/local/bin/telegram from telegram.sh Git repository atomically."""
-    remote_sha = ref_resolver(clone_url, branch)
+    """Install or update /usr/local/bin/telegram from a pinned telegram.sh commit atomically."""
     sha_marker = app_root / ".telegram-cli-sha"
     installed_sha = (
-        sha_marker.read_text(encoding="utf-8").strip()
+        sha_marker.read_text(encoding="utf-8").strip().lower()
         if sha_marker.is_file()
         else ""
     )
+    if expected_sha is not None and expected_sha.strip():
+        pin_sha = expected_sha.strip().lower()
+        if len(pin_sha) != 40 or any(c not in "0123456789abcdef" for c in pin_sha):
+            raise DeployError(f"invalid expected_sha for telegram.sh: {expected_sha!r}")
+        target_sha = pin_sha
+    else:
+        target_sha = ref_resolver(clone_url, branch).strip().lower()
+        if len(target_sha) != 40 or any(c not in "0123456789abcdef" for c in target_sha):
+            raise DeployError(f"unexpected SHA for telegram.sh ({branch}): {target_sha!r}")
+
     if (
-        installed_sha == remote_sha
+        installed_sha == target_sha
         and target_bin.is_file()
         and os.access(target_bin, os.X_OK)
     ):
-        return remote_sha
+        return target_sha
 
     git_cache_dir = app_root / "telegram.sh.git"
     if not (git_cache_dir / "HEAD").exists() and not (git_cache_dir / ".git").exists():
@@ -417,14 +428,33 @@ def ensure_telegram_cli_installed(
             err = proc.stderr.decode("utf-8", errors="replace").strip()
             raise DeployError(f"telegram.sh git fetch failed: {err}")
 
+    verify_proc = subprocess.run(
+        ["git", "--git-dir", str(git_cache_dir), "cat-file", "-e", f"{target_sha}^{{commit}}"],
+        capture_output=True,
+        check=False,
+    )
+    if verify_proc.returncode != 0:
+        subprocess.run(
+            ["git", "--git-dir", str(git_cache_dir), "fetch", clone_url, target_sha],
+            capture_output=True,
+            check=False,
+        )
+        verify_proc = subprocess.run(
+            ["git", "--git-dir", str(git_cache_dir), "cat-file", "-e", f"{target_sha}^{{commit}}"],
+            capture_output=True,
+            check=False,
+        )
+        if verify_proc.returncode != 0:
+            raise DeployError(f"pinned telegram.sh commit {target_sha} not found in {clone_url}")
+
     show_proc = subprocess.run(
-        ["git", "--git-dir", str(git_cache_dir), "show", f"{remote_sha}:telegram"],
+        ["git", "--git-dir", str(git_cache_dir), "show", f"{target_sha}:telegram"],
         capture_output=True,
         check=False,
     )
     if show_proc.returncode != 0 or not show_proc.stdout:
         err = show_proc.stderr.decode("utf-8", errors="replace").strip()
-        raise DeployError(f"telegram.sh script missing at {remote_sha}: {err}")
+        raise DeployError(f"telegram.sh script missing at {target_sha}: {err}")
 
     target_bin.parent.mkdir(parents=True, exist_ok=True)
     tmp_bin = target_bin.parent / f".{target_bin.name}.tmp.{os.getpid()}"
@@ -440,9 +470,9 @@ def ensure_telegram_cli_installed(
             raise DeployError(f"telegram.sh bash -n validation failed: {err}")
         os.chmod(tmp_bin, 0o755)
         os.replace(tmp_bin, target_bin)
-        sha_marker.write_text(remote_sha + "\n", encoding="utf-8")
-        LOGGER.info("telegram_cli_synced bin=%s sha=%s", target_bin, remote_sha[:12])
-        return remote_sha
+        sha_marker.write_text(target_sha + "\n", encoding="utf-8")
+        LOGGER.info("telegram_cli_synced bin=%s sha=%s", target_bin, target_sha[:12])
+        return target_sha
     finally:
         if tmp_bin.exists():
             tmp_bin.unlink(missing_ok=True)
@@ -468,6 +498,7 @@ def run_deploy_cycle(
     sync_telegram_cli: bool = False,
     telegram_cli_clone_url: str = DEFAULT_TELEGRAM_CLI_REPO_URL,
     telegram_cli_branch: str = DEFAULT_TELEGRAM_CLI_BRANCH,
+    telegram_cli_expected_sha: str | None = DEFAULT_TELEGRAM_CLI_SHA,
     telegram_cli_bin: Path = DEFAULT_TELEGRAM_CLI_BIN,
     telegram_conf_path: Path = DEFAULT_TELEGRAM_CONF_PATH,
 ) -> DeployResult:
@@ -489,6 +520,7 @@ def run_deploy_cycle(
                     app_root,
                     clone_url=telegram_cli_clone_url,
                     branch=telegram_cli_branch,
+                    expected_sha=telegram_cli_expected_sha,
                     target_bin=telegram_cli_bin,
                     ref_resolver=ref_resolver,
                 )
@@ -717,6 +749,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     tg_bin_env = os.environ.get("XREVIEW_TELEGRAM_BIN", "").strip()
     tg_bin = Path(tg_bin_env) if tg_bin_env else DEFAULT_TELEGRAM_CLI_BIN
+    if "XREVIEW_TELEGRAM_CLI_SHA" in os.environ:
+        tg_cli_sha: str | None = os.environ["XREVIEW_TELEGRAM_CLI_SHA"].strip() or None
+    else:
+        tg_cli_sha = DEFAULT_TELEGRAM_CLI_SHA
     result = run_deploy_cycle(
         app_root=Path(args.app_root),
         github_repo=args.github_repo,
@@ -733,6 +769,7 @@ def main(argv: list[str] | None = None) -> int:
         telegram_cli_branch=os.environ.get(
             "XREVIEW_TELEGRAM_CLI_BRANCH", DEFAULT_TELEGRAM_CLI_BRANCH
         ),
+        telegram_cli_expected_sha=tg_cli_sha,
         telegram_cli_bin=tg_bin,
         telegram_conf_path=tg_conf,
     )

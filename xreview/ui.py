@@ -2962,6 +2962,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     const creatingByMode = { project: false, room: false };
     const createErrorByMode = { project: "", room: "" };
     const createLinkTargetByMode = { project: "", room: "" };
+    let telegramAdminState = null;
+    let bindingTelegramKey = "";
+    let telegramBindError = "";
+    let lastTelegramPollMs = 0;
     const PRESERVED_FOCUS_IDS = new Set([
       "authTokenInput",
       "operatorMsgInput",
@@ -3410,19 +3414,56 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       return "handed_off";
     }
 
+    function setObjectClientReceivedSec(obj, clientSec) {
+      if (!obj || typeof obj !== "object") return obj;
+      Object.defineProperty(obj, "_clientReceivedSec", {
+        value: typeof clientSec === "number" ? clientSec : (Date.now() / 1000),
+        enumerable: false,
+        configurable: true,
+        writable: true
+      });
+      return obj;
+    }
+
+    function copyOrStampServerTime(target, freshSource, prevSource) {
+      if (!target || typeof target !== "object") return target;
+      const nowSec = Date.now() / 1000;
+      if (freshSource && typeof freshSource.server_now === "number" && freshSource.server_now > 0) {
+        target.server_now = freshSource.server_now;
+        setObjectClientReceivedSec(
+          target,
+          typeof freshSource._clientReceivedSec === "number" ? freshSource._clientReceivedSec : nowSec
+        );
+      } else if (prevSource && typeof prevSource.server_now === "number" && prevSource.server_now > 0) {
+        target.server_now = prevSource.server_now;
+        setObjectClientReceivedSec(
+          target,
+          typeof prevSource._clientReceivedSec === "number" ? prevSource._clientReceivedSec : nowSec
+        );
+      } else if (typeof target.server_now === "number" && target.server_now > 0) {
+        setObjectClientReceivedSec(
+          target,
+          typeof target._clientReceivedSec === "number" ? target._clientReceivedSec : nowSec
+        );
+      }
+      return target;
+    }
+
     function effectiveServerNowForObj(obj) {
       if (!obj || typeof obj.server_now !== "number" || !(obj.server_now > 0)) {
         return null;
       }
       if (typeof obj._clientReceivedSec !== "number") {
-        Object.defineProperty(obj, "_clientReceivedSec", {
-          value: Date.now() / 1000,
-          enumerable: false,
-          configurable: true,
-          writable: true
-        });
+        setObjectClientReceivedSec(obj, Date.now() / 1000);
       }
       return obj.server_now + Math.max(0, Date.now() / 1000 - obj._clientReceivedSec);
+    }
+
+    const VALID_PROJECT_DEV_STATES = new Set(["working", "waiting_pickup", "waiting_external"]);
+    function resolveEffectiveProjectDevState(proj) {
+      if (!proj || !proj.developer_client) return "waiting_pickup";
+      if (VALID_PROJECT_DEV_STATES.has(proj.dev_work_state)) return proj.dev_work_state;
+      return (projectHasPlan(proj) && Number(proj.review_count || 0) > 0) ? "working" : "waiting_pickup";
     }
 
     function resolveRoomActivityState(room) {
@@ -3478,16 +3519,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const stallSec = typeof proj.stall_threshold_sec === "number" ? proj.stall_threshold_sec : 0;
       const pickupSec = typeof proj.pickup_timeout_sec === "number" ? proj.pickup_timeout_sec : 0;
       const effPickupLimit = pickupSec > 0 ? pickupSec : stallSec;
-      const hasPlan = projectHasPlan(proj);
-      const explicitDevWs = proj.dev_work_state;
-      const devWs = (!proj.developer_client || !hasPlan || Number(proj.review_count || 0) === 0)
-        ? "waiting_pickup"
-        : (explicitDevWs || "working");
+      const devWs = resolveEffectiveProjectDevState(proj);
 
       if (devWs === "waiting_external") {
         if (proj.external_wait_answered) {
           if (srvNow !== null && effPickupLimit > 0) {
-            const extAnchor = Number(proj.external_wait_answer_at || proj.last_activity_at || proj.updated_at || srvNow);
+            const extAnchor = Number(
+              proj.external_wait_answer_at || proj.dev_state_updated_at || proj.last_activity_at || proj.updated_at || srvNow
+            );
             if (Math.max(0, srvNow - extAnchor) >= effPickupLimit) return "stalled";
           } else if (proj.activity_state === "stalled") {
             return "stalled";
@@ -3499,7 +3538,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
       if (devWs === "waiting_pickup") {
         if (srvNow !== null && effPickupLimit > 0) {
-          const pickAnchor = Number(proj.last_activity_at || proj.updated_at || srvNow);
+          const pickAnchor = Number(proj.dev_state_updated_at || proj.last_activity_at || proj.updated_at || srvNow);
           if (Math.max(0, srvNow - pickAnchor) >= effPickupLimit) return "stalled";
         } else if (proj.activity_state === "stalled") {
           return "stalled";
@@ -3508,7 +3547,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
 
       if (srvNow !== null && stallSec > 0) {
-        const devAnchor = Number(proj.last_activity_at || proj.updated_at || srvNow);
+        const devAnchor = Number(
+          proj.last_model_activity_at || proj.dev_state_updated_at || proj.last_activity_at || proj.updated_at || srvNow
+        );
         if (Math.max(0, srvNow - devAnchor) >= stallSec) return "stalled";
       } else if (proj.activity_state === "stalled") {
         return "stalled";
@@ -4121,45 +4162,25 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
 
       const hasEmptyPlan = !projectHasPlan(proj);
+      const projActSt = resolveProjectActivityState(proj);
+      const devWs = resolveEffectiveProjectDevState(proj);
+      const sinceDev = proj.last_activity_at || proj.dev_state_updated_at || proj.updated_at;
+      const afterLabel = revCount > 0 ? (" · после ревью № " + revCount) : "";
+
       if (!proj.developer_client) {
         return {
-          tone: "tone-wait",
-          hollowDot: true,
-          since: proj.updated_at,
-          badge: "Ждёт подключения автора",
-          bannerTitle: "Проект создан · ждёт подключения автора",
+          tone: projActSt === "stalled" ? "tone-op" : "tone-wait",
+          hollowDot: projActSt !== "stalled",
+          since: sinceDev,
+          badge: projActSt === "stalled" ? "Не подхвачено · ждёт подключения автора" : "Ждёт подключения автора",
+          bannerTitle: projActSt === "stalled"
+            ? "Проект замер · автор ещё не подключился"
+            : "Проект создан · ждёт подключения автора",
           hint: "Скопируй запросы ниже в чаты автора и ревьюера — автор подключится по ссылке /p/" + proj.project_id + " и сразу откроет Сессию № 1 для согласования цели, артефактов и этапов."
         };
       }
-      if (hasEmptyPlan) {
-        return {
-          tone: "tone-wait",
-          hollowDot: true,
-          since: proj.updated_at,
-          badge: "План ещё не составлен · " + dev,
-          bannerTitle: "План ещё не составлен · " + dev,
-          hint: rev
-            ? ("Автор (" + dev + ") подключился и готовит Сессию № 1 для согласования цели, артефактов и этапов.")
-            : ("Передай постоянную ссылку /p/" + proj.project_id + " ревьюеру — автор (" + dev + ") готовит Сессию № 1 с планом этапов.")
-        };
-      }
-      if (revCount === 0) {
-        return {
-          tone: "tone-wait",
-          hollowDot: true,
-          since: proj.updated_at,
-          badge: "Подготовка Сессии № 1 · " + dev,
-          bannerTitle: "Подготовка Сессии № 1 · " + dev,
-          hint: rev
-            ? ("Автор (" + dev + ") подключился и открывает Сессию № 1 для согласования формальной цели, артефактов и точек ревью с " + rev + ".")
-            : ("Передай постоянную ссылку /p/" + proj.project_id + " во второй чат — автор (" + dev + ") сразу откроет Сессию № 1 для согласования цели, артефактов и этапов.")
-        };
-      }
 
-      const afterLabel = revCount > 0 ? (" · после ревью № " + revCount) : "";
-      const projActSt = resolveProjectActivityState(proj);
-      const sinceDev = proj.last_activity_at || proj.updated_at;
-      if (proj.dev_work_state === "waiting_external") {
+      if (devWs === "waiting_external") {
         if (proj.external_wait_answered) {
           return {
             tone: projActSt === "stalled" ? "tone-op" : "tone-wait",
@@ -4181,7 +4202,46 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             : ("Автор (" + dev + ") перевёл проект в ожидание внешнего события между ревью.")
         };
       }
-      if (proj.dev_work_state === "waiting_pickup") {
+
+      if (hasEmptyPlan || revCount === 0) {
+        const initHint = rev
+          ? ("Автор (" + dev + ") подключился и открывает Сессию № 1 для согласования формальной цели, артефактов и точек ревью с " + rev + ".")
+          : ("Передай постоянную ссылку /p/" + proj.project_id + " во второй чат — автор (" + dev + ") сразу откроет Сессию № 1 для согласования цели, артефактов и этапов.");
+        if (devWs === "waiting_pickup") {
+          return {
+            tone: projActSt === "stalled" ? "tone-op" : "tone-wait",
+            hollowDot: projActSt !== "stalled",
+            since: sinceDev,
+            badge: (projActSt === "stalled"
+              ? "Не подхвачено автором · "
+              : (hasEmptyPlan ? "Ждём плана от автора · " : "Ждём подхвата автором · ")) + dev,
+            bannerTitle: (projActSt === "stalled"
+              ? "Сессия № 1 не начата · нет progress от "
+              : (hasEmptyPlan ? "План ещё не составлен · ждём " : "Подготовка Сессии № 1 · ждём ")) + dev,
+            hint: initHint
+          };
+        }
+        if (projActSt === "stalled") {
+          return {
+            tone: "tone-op",
+            hollowDot: false,
+            since: sinceDev,
+            badge: "Замерло при подготовке Сессии № 1 · " + dev,
+            bannerTitle: "Замерло до открытия Сессии № 1 · давно нет progress от " + dev,
+            hint: "Проверь чат " + dev + ": давно не было обновлений progress или старта Сессии № 1."
+          };
+        }
+        return {
+          tone: "tone-dev",
+          hollowDot: false,
+          since: sinceDev,
+          badge: (hasEmptyPlan ? "Автор составляет план · " : "Подготовка Сессии № 1 · ") + dev,
+          bannerTitle: (hasEmptyPlan ? "Автор составляет план проекта · " : "Подготовка Сессии № 1 · ") + dev,
+          hint: initHint
+        };
+      }
+
+      if (devWs === "waiting_pickup") {
         return {
           tone: projActSt === "stalled" ? "tone-op" : "tone-wait",
           hollowDot: projActSt !== "stalled",
@@ -4262,16 +4322,24 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     function combineRoomViews(roomA, roomB) {
       if (!roomA && !roomB) return null;
       if (!roomA) {
-        return Object.assign({}, roomB, {
-          turns: mergeTurnLists(roomB.turns, null, roomB.latest_turn, null),
-          operator_messages: mergeOpMsgLists(roomB.operator_messages, null, roomB.latest_operator_message, null)
-        });
+        return copyOrStampServerTime(
+          Object.assign({}, roomB, {
+            turns: mergeTurnLists(roomB.turns, null, roomB.latest_turn, null),
+            operator_messages: mergeOpMsgLists(roomB.operator_messages, null, roomB.latest_operator_message, null)
+          }),
+          roomB,
+          null
+        );
       }
       if (!roomB) {
-        return Object.assign({}, roomA, {
-          turns: mergeTurnLists(roomA.turns, null, roomA.latest_turn, null),
-          operator_messages: mergeOpMsgLists(roomA.operator_messages, null, roomA.latest_operator_message, null)
-        });
+        return copyOrStampServerTime(
+          Object.assign({}, roomA, {
+            turns: mergeTurnLists(roomA.turns, null, roomA.latest_turn, null),
+            operator_messages: mergeOpMsgLists(roomA.operator_messages, null, roomA.latest_operator_message, null)
+          }),
+          roomA,
+          null
+        );
       }
       const seqA = Number(roomA.event_seq || 0);
       const seqB = Number(roomB.event_seq || 0);
@@ -4283,6 +4351,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           merged[k] = fresher[k];
         }
       });
+      copyOrStampServerTime(merged, fresher, older);
       merged.turns = mergeTurnLists(older.turns, fresher.turns, older.latest_turn, fresher.latest_turn);
       merged.operator_messages = mergeOpMsgLists(
         older.operator_messages,
@@ -4528,10 +4597,18 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             merged.operator_messages = accOps;
           }
         }
-        projects[idx] = applyIrreversibleProjectCompletion(merged, prev);
+        projects[idx] = copyOrStampServerTime(
+          applyIrreversibleProjectCompletion(merged, prev),
+          updated,
+          prev
+        );
         reconcilePendingPauseWithProject(updated.project_id, projects[idx]);
       } else {
-        const addedProj = applyIrreversibleProjectCompletion(updated, null);
+        const addedProj = copyOrStampServerTime(
+          applyIrreversibleProjectCompletion(updated, null),
+          updated,
+          null
+        );
         projects.push(addedProj);
         reconcilePendingPauseWithProject(updated.project_id, addedProj);
       }
@@ -4548,12 +4625,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         const hydratedOnlyDet = (detProj.reviews || []).map(
           (r) => combineRoomViews(mergeRoomForDetailView(r.room_id), r)
         );
-        return applyIrreversibleProjectCompletion(
-          Object.assign({}, detProj, {
-            reviews: hydratedOnlyDet,
-            artifacts: mergeArtifactLists(detProj.artifacts || [], null)
-          }),
-          detProj
+        return copyOrStampServerTime(
+          applyIrreversibleProjectCompletion(
+            Object.assign({}, detProj, {
+              reviews: hydratedOnlyDet,
+              artifacts: mergeArtifactLists(detProj.artifacts || [], null)
+            }),
+            detProj
+          ),
+          detProj,
+          null
         );
       }
       if (!detProj) {
@@ -4573,14 +4654,18 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         const fbActiveRoom = sumProj.active_room_id
           ? (fbMap.get(sumProj.active_room_id) || combineRoomViews(null, sumProj.active_room))
           : null;
-        return applyIrreversibleProjectCompletion(
-          Object.assign({}, sumProj, {
-            active_room: fbActiveRoom,
-            reviews: fbRevs,
-            operator_messages: fbOps,
-            artifacts: mergeArtifactLists(sumProj.artifacts || [], null)
-          }),
-          sumProj
+        return copyOrStampServerTime(
+          applyIrreversibleProjectCompletion(
+            Object.assign({}, sumProj, {
+              active_room: fbActiveRoom,
+              reviews: fbRevs,
+              operator_messages: fbOps,
+              artifacts: mergeArtifactLists(sumProj.artifacts || [], null)
+            }),
+            sumProj
+          ),
+          sumProj,
+          null
         );
       }
       const sumSeq = Number(sumProj.event_seq || 0);
@@ -4640,7 +4725,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       mergedProj.active_room = mergedActiveRoom;
       mergedProj.reviews = mergedReviews;
       mergedProj.operator_messages = baseOps;
-      return applyIrreversibleProjectCompletion(mergedProj, detProj);
+      return copyOrStampServerTime(
+        applyIrreversibleProjectCompletion(mergedProj, detProj),
+        fresher,
+        older
+      );
     }
 
     async function toggleProjectPause(projectId, wantPaused, opts) {
@@ -4899,6 +4988,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     function upsertRoomSummary(updated) {
       if (!updated || !updated.room_id) return;
+      copyOrStampServerTime(updated, updated, null);
       const idx = rooms.findIndex((r) => r.room_id === updated.room_id);
       if (idx >= 0) {
         const prev = rooms[idx];
@@ -6016,6 +6106,165 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       return card;
     }
 
+    async function loadTelegramStatus() {
+      lastTelegramPollMs = Date.now();
+      try {
+        const resp = await fetch("/api/telegram");
+        if (!resp.ok) return;
+        const data = await resp.json();
+        if (data && typeof data.telegram === "object") {
+          const prevJson = JSON.stringify(telegramAdminState);
+          telegramAdminState = data.telegram;
+          if (JSON.stringify(telegramAdminState) !== prevJson && !currentRouteProjectId() && !currentRouteRoomId()) {
+            render();
+          }
+        }
+      } catch (e) {}
+    }
+
+    async function submitTelegramBind(chatId, ownerUserId, bindKey) {
+      if (!chatId || !ownerUserId || bindingTelegramKey) return;
+      bindingTelegramKey = bindKey;
+      telegramBindError = "";
+      render();
+      try {
+        const resp = await fetch("/api/telegram/bind", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ chat_id: String(chatId), owner_user_id: String(ownerUserId) })
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          telegramBindError = (data && data.error) ? String(data.error) : ("HTTP " + resp.status);
+        } else if (data && data.telegram) {
+          telegramAdminState = data.telegram;
+        }
+      } catch (e) {
+        telegramBindError = "ошибка сети при подтверждении привязки";
+      } finally {
+        bindingTelegramKey = "";
+        render();
+      }
+    }
+
+    function buildTelegramPairingBanner() {
+      const tg = telegramAdminState;
+      if (!tg || !tg.enabled) return null;
+      if (tg.configured === false) {
+        const errCard = document.createElement("div");
+        errCard.id = "telegramPairingBanner";
+        errCard.className = "onboarding-card";
+        errCard.style.marginBottom = "14px";
+        const h = document.createElement("h3");
+        h.className = "onboarding-title";
+        h.textContent = "Telegram-бот: проверь /etc/cross-review/telegram.conf";
+        const sub = document.createElement("div");
+        sub.className = "onboarding-sub";
+        sub.textContent = tg.error || "Конфигурация бота содержит ошибку.";
+        errCard.append(h, sub);
+        return errCard;
+      }
+      if (tg.chat_locked && tg.owner_user_id) return null;
+
+      const card = document.createElement("div");
+      card.id = "telegramPairingBanner";
+      card.className = "onboarding-card";
+      card.style.marginBottom = "14px";
+
+      const head = document.createElement("div");
+      head.className = "onboarding-head";
+      const title = document.createElement("h3");
+      title.className = "onboarding-title";
+      title.textContent = tg.chat_locked
+        ? "Подтверди свой аккаунт в Telegram для ответов с телефона"
+        : "Подключи Telegram-чат для живого табло и ответов с телефона";
+      const refreshBtn = document.createElement("button");
+      refreshBtn.type = "button";
+      refreshBtn.className = "copy-btn";
+      refreshBtn.textContent = "Проверить сообщения боту";
+      refreshBtn.addEventListener("click", () => loadTelegramStatus());
+      head.append(title, refreshBtn);
+      card.appendChild(head);
+
+      const sub = document.createElement("div");
+      sub.className = "onboarding-sub";
+      sub.style.marginBottom = "10px";
+      const bindCmd = "/bind " + String(tg.pair_code || "");
+      sub.textContent = tg.chat_locked
+        ? ("Канал/чат для табло уже задан (" + tg.chat_id + "). Напиши боту в личку команду " + bindCmd + " или подтверди свой аккаунт кнопкой ниже.")
+        : ("Отправь боту в личку, группу или канал одноразовую команду " + bindCmd + " — либо напиши боту любое сообщение и подтверди чат кнопкой ниже.");
+      card.appendChild(sub);
+
+      const cmdSlot = document.createElement("div");
+      cmdSlot.className = "onboarding-slot";
+      const cmdLeft = document.createElement("div");
+      const cmdLbl = document.createElement("div");
+      cmdLbl.className = "onboarding-role-label";
+      cmdLbl.textContent = "Одноразовая команда привязки: " + bindCmd;
+      const cmdHint = document.createElement("div");
+      cmdHint.className = "onboarding-role-state";
+      cmdHint.textContent = "Никакие данные проектов не отправляются в Telegram до подтверждения владельца.";
+      cmdLeft.append(cmdLbl, cmdHint);
+      const copyCmdBtn = document.createElement("button");
+      copyCmdBtn.type = "button";
+      copyCmdBtn.id = "copyTelegramBindCmdBtn";
+      copyCmdBtn.className = "copy-btn";
+      copyCmdBtn.textContent = "Копировать " + bindCmd;
+      copyCmdBtn.addEventListener("click", () => {
+        copyTextToClipboard(bindCmd, () => {
+          copyCmdBtn.textContent = "Скопировано";
+          setTimeout(() => { copyCmdBtn.textContent = "Копировать " + bindCmd; }, 1600);
+        });
+      });
+      cmdSlot.append(cmdLeft, copyCmdBtn);
+      card.appendChild(cmdSlot);
+
+      const cands = Array.isArray(tg.pending_candidates) ? tg.pending_candidates : [];
+      cands.forEach((cand, idx) => {
+        if (!cand || !cand.chat_id) return;
+        const slot = document.createElement("div");
+        slot.className = "onboarding-slot";
+        slot.style.marginTop = "8px";
+        const info = document.createElement("div");
+        const cTitle = document.createElement("div");
+        cTitle.className = "onboarding-role-label";
+        const typeLbl = cand.chat_type ? (" [" + cand.chat_type + "]") : "";
+        cTitle.textContent = (cand.chat_title || cand.chat_id) + typeLbl + " · chat_id " + cand.chat_id;
+        const cSub = document.createElement("div");
+        cSub.className = "onboarding-role-state";
+        const targetChatId = tg.chat_locked && tg.chat_id ? tg.chat_id : cand.chat_id;
+        const targetOwnerId = cand.from_user_id || tg.owner_user_id || "";
+        cSub.textContent = targetOwnerId
+          ? ("Отправитель (владелец ответов): " + (cand.from_label || targetOwnerId))
+          : "Анонимный пост канала без user_id — отправь /bind боту от личного аккаунта, чтобы зафиксировать владельца.";
+        info.append(cTitle, cSub);
+        slot.appendChild(info);
+        if (targetOwnerId) {
+          const bKey = targetChatId + ":" + targetOwnerId + ":" + idx;
+          const bindBtn = document.createElement("button");
+          bindBtn.type = "button";
+          bindBtn.className = "create-btn-primary";
+          bindBtn.disabled = Boolean(bindingTelegramKey);
+          bindBtn.textContent = bindingTelegramKey === bKey
+            ? "Привязываем..."
+            : (tg.chat_locked ? "Подтвердить владельца" : "Подтвердить привязку");
+          bindBtn.addEventListener("click", () => submitTelegramBind(targetChatId, targetOwnerId, bKey));
+          slot.appendChild(bindBtn);
+        }
+        card.appendChild(slot);
+      });
+
+      if (telegramBindError) {
+        const errEl = document.createElement("div");
+        errEl.className = "onboarding-sub";
+        errEl.style.color = "#ff7b72";
+        errEl.style.marginTop = "8px";
+        errEl.textContent = telegramBindError;
+        card.appendChild(errEl);
+      }
+      return card;
+    }
+
     function renderOverview(root) {
       const screen = currentOverviewScreen();
       const curFilter = overviewFilterByScreen[screen] || "active";
@@ -6061,10 +6310,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }).length;
       const waitingPickupProjs = activeProjects.filter((p) => {
         const st = resolveProjectActivityState(p);
-        return st === "waiting_pickup" || st === "waiting_operator_pickup" || st === "listening_idle";
+        return st === "waiting_pickup" || st === "waiting_operator_pickup";
       }).length;
+      const listeningIdleProjs = activeProjects.filter((p) => resolveProjectActivityState(p) === "listening_idle").length;
       const stalledRoomsCount = activeRooms.filter((r) => resolveRoomActivityState(r) === "stalled").length;
       const stalledProjsCount = activeProjects.filter((p) => resolveProjectActivityState(p) === "stalled").length;
+
+      const tgBanner = buildTelegramPairingBanner();
+      if (tgBanner) {
+        root.appendChild(tgBanner);
+      }
 
       const screenBar = document.createElement("div");
       screenBar.id = "overviewScreenSwitcher";
@@ -6146,7 +6401,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         }
         const pWork = document.createElement("span");
         pWork.className = "stat-pill";
-        pWork.textContent = "В работе: " + screenInProgressCount + " · ожидает подхвата: " + screenWaitingCount;
+        let workStatLabel = "В работе: " + screenInProgressCount + " · ожидает подхвата: " + screenWaitingCount;
+        if (isProjectsScreen && listeningIdleProjs > 0) {
+          workStatLabel += " · ждёт события: " + listeningIdleProjs;
+        }
+        pWork.textContent = workStatLabel;
         stats.appendChild(pWork);
         headRight.appendChild(stats);
       }
@@ -10520,6 +10779,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           return;
         }
         if (data && data.room) {
+          copyOrStampServerTime(data.room, data.room, null);
           upsertRoomSummary(data.room);
           const curSeq = activeRoomDetail && activeRoomDetail.room_id === roomId
             ? Number(activeRoomDetail.event_seq || 0)
@@ -10581,7 +10841,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           if (incomingCompleted) {
             knownCompletedProjectIds.add(projectId);
           }
-          const sanitizedProj = applyIrreversibleProjectCompletion(data.project, activeProjectDetail);
+          const sanitizedProj = copyOrStampServerTime(
+            applyIrreversibleProjectCompletion(data.project, activeProjectDetail),
+            data.project,
+            activeProjectDetail
+          );
           upsertProjectSummary(sanitizedProj);
           const curSeq = activeProjectDetail && activeProjectDetail.project_id === projectId
             ? Number(activeProjectDetail.event_seq || 0)
@@ -10703,6 +10967,27 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         try {
           const payload = JSON.parse(ev.data);
           let changed = false;
+          const syncNow = (typeof payload.server_now === "number" && payload.server_now > 0)
+            ? payload.server_now
+            : null;
+          const recvSec = Date.now() / 1000;
+          function refreshObjClock(obj) {
+            if (!obj || typeof obj !== "object" || syncNow === null) return;
+            obj.server_now = syncNow;
+            setObjectClientReceivedSec(obj, recvSec);
+          }
+          if (syncNow !== null) {
+            rooms.forEach((r) => refreshObjClock(r));
+            if (activeRoomDetail) refreshObjClock(activeRoomDetail);
+            projects.forEach((p) => {
+              refreshObjClock(p);
+              if (p && p.active_room) refreshObjClock(p.active_room);
+            });
+            if (activeProjectDetail) {
+              refreshObjClock(activeProjectDetail);
+              if (activeProjectDetail.active_room) refreshObjClock(activeProjectDetail.active_room);
+            }
+          }
           (payload.projects || []).forEach((item) => {
             if (!item || !item.project_id) return;
             const aConn = Boolean(item.cli_author_connected);
@@ -10711,10 +10996,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             if (idx >= 0) {
               const cur = projects[idx];
               if (Boolean(cur.cli_author_connected) !== aConn || Boolean(cur.cli_reviewer_connected) !== rConn) {
-                projects[idx] = Object.assign({}, cur, {
-                  cli_author_connected: aConn,
-                  cli_reviewer_connected: rConn
-                });
+                projects[idx] = copyOrStampServerTime(
+                  Object.assign({}, cur, {
+                    cli_author_connected: aConn,
+                    cli_reviewer_connected: rConn
+                  }),
+                  null,
+                  cur
+                );
                 changed = true;
               }
             }
@@ -10723,15 +11012,95 @@ DASHBOARD_HTML = """<!DOCTYPE html>
                 Boolean(activeProjectDetail.cli_author_connected) !== aConn
                 || Boolean(activeProjectDetail.cli_reviewer_connected) !== rConn
               ) {
-                activeProjectDetail = Object.assign({}, activeProjectDetail, {
-                  cli_author_connected: aConn,
-                  cli_reviewer_connected: rConn
-                });
+                activeProjectDetail = copyOrStampServerTime(
+                  Object.assign({}, activeProjectDetail, {
+                    cli_author_connected: aConn,
+                    cli_reviewer_connected: rConn
+                  }),
+                  null,
+                  activeProjectDetail
+                );
                 changed = true;
               }
             }
           });
-          if (changed) {
+          (payload.rooms || []).forEach((item) => {
+            if (!item || !item.room_id) return;
+            const aConn = Boolean(item.cli_author_connected);
+            const rConn = Boolean(item.cli_reviewer_connected);
+            const rIdx = rooms.findIndex((r) => r.room_id === item.room_id);
+            if (rIdx >= 0) {
+              const curR = rooms[rIdx];
+              if (Boolean(curR.cli_author_connected) !== aConn || Boolean(curR.cli_reviewer_connected) !== rConn) {
+                rooms[rIdx] = copyOrStampServerTime(
+                  Object.assign({}, curR, {
+                    cli_author_connected: aConn,
+                    cli_reviewer_connected: rConn
+                  }),
+                  null,
+                  curR
+                );
+                changed = true;
+              }
+            }
+            if (activeRoomDetail && activeRoomDetail.room_id === item.room_id) {
+              if (
+                Boolean(activeRoomDetail.cli_author_connected) !== aConn
+                || Boolean(activeRoomDetail.cli_reviewer_connected) !== rConn
+              ) {
+                activeRoomDetail = copyOrStampServerTime(
+                  Object.assign({}, activeRoomDetail, {
+                    cli_author_connected: aConn,
+                    cli_reviewer_connected: rConn
+                  }),
+                  null,
+                  activeRoomDetail
+                );
+                changed = true;
+              }
+            }
+            projects.forEach((p, pIdx) => {
+              if (p && p.active_room && p.active_room.room_id === item.room_id) {
+                const ar = p.active_room;
+                if (Boolean(ar.cli_author_connected) !== aConn || Boolean(ar.cli_reviewer_connected) !== rConn) {
+                  const nextAr = copyOrStampServerTime(
+                    Object.assign({}, ar, {
+                      cli_author_connected: aConn,
+                      cli_reviewer_connected: rConn
+                    }),
+                    null,
+                    ar
+                  );
+                  projects[pIdx] = copyOrStampServerTime(
+                    Object.assign({}, p, { active_room: nextAr }),
+                    null,
+                    p
+                  );
+                  changed = true;
+                }
+              }
+            });
+            if (activeProjectDetail && activeProjectDetail.active_room && activeProjectDetail.active_room.room_id === item.room_id) {
+              const dar = activeProjectDetail.active_room;
+              if (Boolean(dar.cli_author_connected) !== aConn || Boolean(dar.cli_reviewer_connected) !== rConn) {
+                const nextDar = copyOrStampServerTime(
+                  Object.assign({}, dar, {
+                    cli_author_connected: aConn,
+                    cli_reviewer_connected: rConn
+                  }),
+                  null,
+                  dar
+                );
+                activeProjectDetail = copyOrStampServerTime(
+                  Object.assign({}, activeProjectDetail, { active_room: nextDar }),
+                  null,
+                  activeProjectDetail
+                );
+                changed = true;
+              }
+            }
+          });
+          if (changed || computeVisibleActivitySignature() !== lastRenderedActivitySignature) {
             render();
           }
         } catch (e) {}
@@ -10754,6 +11123,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       } catch (e) {}
 
       needsLogin = false;
+      loadTelegramStatus();
       connectEventStream();
       const pid = currentRouteProjectId();
       const rid = currentRouteRoomId();
@@ -10779,6 +11149,17 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           }
         } else if (!lastRenderedActivitySignature) {
           lastRenderedActivitySignature = nextActSig;
+        }
+        if (
+          telegramAdminState
+          && telegramAdminState.enabled
+          && telegramAdminState.configured
+          && (!telegramAdminState.chat_locked || !telegramAdminState.owner_user_id)
+          && !currentRouteProjectId()
+          && !currentRouteRoomId()
+          && Date.now() - lastTelegramPollMs >= 10000
+        ) {
+          loadTelegramStatus();
         }
       }
     }, 1000);

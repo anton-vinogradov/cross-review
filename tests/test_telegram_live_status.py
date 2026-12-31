@@ -5,9 +5,12 @@ from __future__ import annotations
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
+import logging
 import os
 from pathlib import Path
+import re
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -28,11 +31,16 @@ from ops.github_auto_deploy import (
 from tests.helpers import SwappableServerHarness, commit_files, run_git
 from xreview import cli
 from xreview.client import ListenTimeoutError, ReviewClient
+from xreview.store import ReviewStore
 from xreview.telegram_notify import (
     MAX_TELEGRAM_HTML_CHARS,
     TelegramStatusWorker,
+    compose_finalized_old_message_html,
     compose_full_telegram_html,
+    parse_telegram_config_file,
     render_alert_header_html,
+    render_live_board_section_html,
+    resolve_trusted_base_url,
 )
 from xreview.ui import DASHBOARD_HTML
 
@@ -60,6 +68,7 @@ class _MockTelegramBotBackend:
             "next_message_id": 100,
             "fail_edit_message_ids": {},
             "fail_next_send": None,
+            "fail_get_updates": None,
             "fail_chat_photo": False,
         }
         self.state_file.write_text(json.dumps(init), encoding="utf-8")
@@ -84,9 +93,34 @@ class _MockTelegramBotBackend:
 
         self._mutate(_add)
 
-    def set_fail_edit(self, message_id: int, status_code: int, description: str) -> None:
+    def set_fail_edit(
+        self,
+        message_id: int,
+        status_code: int,
+        description: str,
+        retry_after: int | None = None,
+    ) -> None:
         def _set(d: dict[str, Any]) -> None:
-            d["fail_edit_message_ids"][str(int(message_id))] = [int(status_code), str(description)]
+            d["fail_edit_message_ids"][str(int(message_id))] = [
+                int(status_code),
+                str(description),
+                int(retry_after) if retry_after is not None else None,
+            ]
+
+        self._mutate(_set)
+
+    def set_fail_get_updates(
+        self,
+        status_code: int,
+        description: str,
+        retry_after: int | None = None,
+    ) -> None:
+        def _set(d: dict[str, Any]) -> None:
+            d["fail_get_updates"] = [
+                int(status_code),
+                str(description),
+                int(retry_after) if retry_after is not None else None,
+            ]
 
         self._mutate(_set)
 
@@ -111,6 +145,19 @@ class _MockTelegramBotBackend:
                 }
             )
             if api_method == "getUpdates":
+                if d.get("fail_get_updates"):
+                    entry_u = d["fail_get_updates"]
+                    d["fail_get_updates"] = None
+                    code_u, desc_u = int(entry_u[0]), str(entry_u[1])
+                    ra_u = entry_u[2] if len(entry_u) > 2 else None
+                    err_u: dict[str, Any] = {
+                        "ok": False,
+                        "error_code": code_u,
+                        "description": desc_u,
+                    }
+                    if ra_u is not None:
+                        err_u["parameters"] = {"retry_after": int(ra_u)}
+                    return code_u, err_u
                 offset_raw = (fields.get("offset") or "0").strip()
                 offset = int(offset_raw) if offset_raw.lstrip("-").isdigit() else 0
                 visible = [u for u in d["updates"] if int(u["update_id"]) >= offset]
@@ -118,9 +165,14 @@ class _MockTelegramBotBackend:
                 return 200, {"ok": True, "result": list(visible)}
             if api_method == "sendMessage":
                 if d.get("fail_next_send"):
-                    code, desc = d["fail_next_send"]
+                    entry_s = d["fail_next_send"]
                     d["fail_next_send"] = None
-                    return int(code), {"ok": False, "error_code": int(code), "description": desc}
+                    code, desc = int(entry_s[0]), str(entry_s[1])
+                    ra_s = entry_s[2] if len(entry_s) > 2 else None
+                    err_s: dict[str, Any] = {"ok": False, "error_code": code, "description": desc}
+                    if ra_s is not None:
+                        err_s["parameters"] = {"retry_after": int(ra_s)}
+                    return code, err_s
                 d["next_message_id"] = int(d["next_message_id"]) + 1
                 mid = int(d["next_message_id"])
                 return (
@@ -137,8 +189,13 @@ class _MockTelegramBotBackend:
             if api_method == "editMessageText":
                 mid_str = str(int(fields.get("message_id") or "0"))
                 if mid_str in d["fail_edit_message_ids"]:
-                    code, desc = d["fail_edit_message_ids"][mid_str]
-                    return int(code), {"ok": False, "error_code": int(code), "description": desc}
+                    entry_e = d["fail_edit_message_ids"][mid_str]
+                    code, desc = int(entry_e[0]), str(entry_e[1])
+                    ra_e = entry_e[2] if len(entry_e) > 2 else None
+                    err_e: dict[str, Any] = {"ok": False, "error_code": code, "description": desc}
+                    if ra_e is not None:
+                        err_e["parameters"] = {"retry_after": int(ra_e)}
+                    return code, err_e
                 return (
                     200,
                     {
@@ -342,16 +399,29 @@ def _write_file_ipc_telegram_cli(tmp_dir: Path, state_file: Path, lock_file: Pat
                 code = 200
                 resp = {{"ok": True, "result": True}}
                 if api_method == "getUpdates":
-                    off_s = (fields.get("offset") or "0").strip()
-                    off = int(off_s) if off_s.lstrip("-").isdigit() else 0
-                    vis = [u for u in d["updates"] if int(u["update_id"]) >= off]
-                    d["updates"] = vis
-                    resp = {{"ok": True, "result": list(vis)}}
+                    if d.get("fail_get_updates"):
+                        eu = d["fail_get_updates"]
+                        d["fail_get_updates"] = None
+                        c0, desc0 = int(eu[0]), str(eu[1])
+                        ra0 = eu[2] if len(eu) > 2 else None
+                        code, resp = c0, {{"ok": False, "error_code": c0, "description": desc0}}
+                        if ra0 is not None:
+                            resp["parameters"] = {{"retry_after": int(ra0)}}
+                    else:
+                        off_s = (fields.get("offset") or "0").strip()
+                        off = int(off_s) if off_s.lstrip("-").isdigit() else 0
+                        vis = [u for u in d["updates"] if int(u["update_id"]) >= off]
+                        d["updates"] = vis
+                        resp = {{"ok": True, "result": list(vis)}}
                 elif api_method == "sendMessage":
                     if d.get("fail_next_send"):
-                        c0, desc0 = d["fail_next_send"]
+                        es = d["fail_next_send"]
                         d["fail_next_send"] = None
-                        code, resp = int(c0), {{"ok": False, "error_code": int(c0), "description": desc0}}
+                        c0, desc0 = int(es[0]), str(es[1])
+                        ra0 = es[2] if len(es) > 2 else None
+                        code, resp = c0, {{"ok": False, "error_code": c0, "description": desc0}}
+                        if ra0 is not None:
+                            resp["parameters"] = {{"retry_after": int(ra0)}}
                     else:
                         d["next_message_id"] = int(d["next_message_id"]) + 1
                         mid = int(d["next_message_id"])
@@ -359,14 +429,23 @@ def _write_file_ipc_telegram_cli(tmp_dir: Path, state_file: Path, lock_file: Pat
                 elif api_method == "editMessageText":
                     ms = str(int(fields.get("message_id") or "0"))
                     if ms in d["fail_edit_message_ids"]:
-                        c0, desc0 = d["fail_edit_message_ids"][ms]
-                        code, resp = int(c0), {{"ok": False, "error_code": int(c0), "description": desc0}}
+                        ee = d["fail_edit_message_ids"][ms]
+                        c0, desc0 = int(ee[0]), str(ee[1])
+                        ra0 = ee[2] if len(ee) > 2 else None
+                        code, resp = c0, {{"ok": False, "error_code": c0, "description": desc0}}
+                        if ra0 is not None:
+                            resp["parameters"] = {{"retry_after": int(ra0)}}
                     else:
                         resp = {{"ok": True, "result": {{"message_id": int(ms), "chat": {{"id": fields.get("chat_id", "")}}, "text": fields.get("text", "")}}}}
                 elif api_method == "setChatPhoto" and d.get("fail_chat_photo"):
                     code, resp = 400, {{"ok": False, "error_code": 400, "description": "Bad Request: not enough rights"}}
                 STATE_FILE.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
                 return code, resp
+
+        def fmt_err(prefix, code, data):
+            ra = (data.get("parameters") or {{}}).get("retry_after")
+            suffix = f" (retry_after={{ra}})" if ra is not None else ""
+            return f"{{prefix}} ({{code}}): {{data.get('description')}}{{suffix}}\\n"
 
         if updates_mode:
             f = {{}}
@@ -376,7 +455,7 @@ def _write_file_ipc_telegram_cli(tmp_dir: Path, state_file: Path, lock_file: Pat
                 f["timeout"] = updates_timeout
             code, data = call_api("getUpdates", f)
             if not data.get("ok"):
-                sys.stderr.write(f"getUpdates failed: {{data.get('description')}}\\n")
+                sys.stderr.write(fmt_err("getUpdates failed", code, data))
                 sys.exit(1)
             print(json.dumps(data))
             sys.exit(0)
@@ -407,7 +486,7 @@ def _write_file_ipc_telegram_cli(tmp_dir: Path, state_file: Path, lock_file: Pat
                     if print_id:
                         print(f"msgid {{cid}} {{mid}}")
                     sys.exit(0)
-                sys.stderr.write(f"edit failed ({{code}}): {{desc}}\\n")
+                sys.stderr.write(fmt_err("edit failed", code, data))
                 sys.exit(1)
             if print_id:
                 print(f"msgid {{cid}} {{data['result']['message_id']}}")
@@ -424,7 +503,7 @@ def _write_file_ipc_telegram_cli(tmp_dir: Path, state_file: Path, lock_file: Pat
             f["disable_notification"] = "true"
         code, data = call_api("sendMessage", f)
         if not data.get("ok"):
-            sys.stderr.write(f"send failed ({{code}}): {{data.get('description')}}\\n")
+            sys.stderr.write(fmt_err("send failed", code, data))
             sys.exit(1)
         if print_id:
             print(f"msgid {{cid}} {{data['result']['message_id']}}")
@@ -1037,16 +1116,26 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                     f'TELEGRAM_TOKEN="777001:SYNTHETIC_BOT_TOKEN_ABC"\n{mock_api.extra_conf_lines()}',
                     encoding="utf-8",
                 )
+                harness.app.telegram_config_path = conf_file
+                c = harness.client()
+                secret_proj = c.create_project(
+                    title="Confidential Project Title",
+                    goal="Never leak before explicit owner confirmation.",
+                    developer_client="Antigravity",
+                    remaining_items=["Step 1"],
+                )
+                pid = secret_proj["project_id"]
 
-                # Queue initial private /start from owner user_id=555111.
+                # 1) Unconfirmed stranger sends /start -> recorded ONLY as pending candidate;
+                # zero project data sent, zero setChatPhoto!
                 mock_api.push_updates(
                     [
                         {
                             "update_id": 10,
                             "message": {
                                 "message_id": 1,
-                                "from": {"id": 555111, "is_bot": False, "first_name": "Owner"},
-                                "chat": {"id": 555111, "type": "private"},
+                                "from": {"id": 999000, "is_bot": False, "first_name": "Stranger"},
+                                "chat": {"id": 999000, "type": "private", "first_name": "Stranger"},
                                 "text": "/start",
                             },
                         }
@@ -1062,22 +1151,63 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                     min_edit_interval_sec=0.0,
                     poll_timeout_sec=0,
                 )
-                self.assertTrue(worker.run_outbound_step(ignore_debounce=True))
+                self.assertFalse(worker.run_outbound_step(ignore_debounce=True))
+                self.assertEqual(worker.run_inbound_step(poll_timeout_override=0), 1)
+                self.assertFalse(worker.run_outbound_step(ignore_debounce=True))
 
-                state1 = harness.store.get_or_init_telegram_bot_state("777001")
-                self.assertEqual(state1["chat_id"], "555111")
-                self.assertTrue(state1["chat_locked"])
-                self.assertEqual(state1["next_update_id"], 11)
-                methods_phase1 = [c["method"] for c in mock_api.calls]
-                self.assertIn("setMyProfilePhoto", methods_phase1)
-                self.assertNotIn("setChatPhoto", methods_phase1)
-                self.assertIn("sendMessage", methods_phase1)
+                state_unbound = harness.store.get_or_init_telegram_bot_state("777001")
+                self.assertFalse(state_unbound["chat_locked"])
+                self.assertEqual(state_unbound["chat_id"], "")
+                self.assertEqual(state_unbound["owner_user_id"], "")
+                self.assertEqual(
+                    [x for x in mock_api.calls if x["method"] in ("sendMessage", "setChatPhoto")],
+                    [],
+                )
 
-                # Stranger trying to add bot to another channel is ignored; locked owner adding bot to channel migrates!
+                # Admin endpoint exposes pair_code and pending candidate.
+                resp_tg = harness.app.dispatch("GET", "/api/telegram", {"Host": "127.0.0.1:8765"})
+                self.assertEqual(resp_tg.status, 200)
+                tg_admin = json.loads(resp_tg.body.decode("utf-8"))["telegram"]
+                self.assertFalse(tg_admin["chat_locked"])
+                pair_code = tg_admin["pair_code"]
+                self.assertTrue(pair_code)
+                self.assertEqual(len(tg_admin["pending_candidates"]), 1)
+                self.assertEqual(tg_admin["pending_candidates"][0]["chat_id"], "999000")
+
+                # 2) Owner (user_id=555111) pairs via one-time `/bind <pair_code>` -> locks owner + chat,
+                # rotates pair_code, clears candidates, sets bot avatar, and delivers initial board!
                 mock_api.push_updates(
                     [
                         {
                             "update_id": 11,
+                            "message": {
+                                "message_id": 2,
+                                "from": {"id": 555111, "is_bot": False, "first_name": "Owner"},
+                                "chat": {"id": 555111, "type": "private", "first_name": "Owner"},
+                                "text": f"/bind {pair_code}",
+                            },
+                        }
+                    ]
+                )
+                self.assertEqual(worker.run_inbound_step(poll_timeout_override=0), 1)
+                self.assertTrue(worker.run_outbound_step(ignore_debounce=True))
+
+                state1 = harness.store.get_or_init_telegram_bot_state("777001")
+                self.assertEqual(state1["chat_id"], "555111")
+                self.assertEqual(state1["owner_user_id"], "555111")
+                self.assertTrue(state1["chat_locked"])
+                self.assertNotEqual(state1["pair_code"], pair_code)
+                self.assertEqual(harness.store.list_telegram_pending_candidates("777001"), [])
+                methods_phase1 = [call["method"] for call in mock_api.calls]
+                self.assertIn("setMyProfilePhoto", methods_phase1)
+                self.assertNotIn("setChatPhoto", methods_phase1)
+                self.assertIn("sendMessage", methods_phase1)
+
+                # 3) Stranger trying to add bot to another channel is ignored; confirmed owner adding bot to channel migrates!
+                mock_api.push_updates(
+                    [
+                        {
+                            "update_id": 12,
                             "my_chat_member": {
                                 "from": {"id": 999999, "is_bot": False},
                                 "chat": {"id": -100888999, "type": "channel"},
@@ -1085,7 +1215,7 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                             },
                         },
                         {
-                            "update_id": 12,
+                            "update_id": 13,
                             "my_chat_member": {
                                 "from": {"id": 555111, "is_bot": False},
                                 "chat": {"id": -100555777, "type": "channel"},
@@ -1097,18 +1227,102 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                 self.assertEqual(worker.run_inbound_step(poll_timeout_override=0), 2)
                 state2 = harness.store.get_or_init_telegram_bot_state("777001")
                 self.assertEqual(state2["chat_id"], "-100555777")
+                self.assertEqual(state2["owner_user_id"], "555111")
                 self.assertIsNone(state2["active_message_id"])
 
                 self.assertTrue(worker.run_outbound_step(ignore_debounce=True))
-                chat_photo_calls = [c for c in mock_api.calls if c["method"] == "setChatPhoto"]
+                chat_photo_calls = [call for call in mock_api.calls if call["method"] == "setChatPhoto"]
                 self.assertEqual(len(chat_photo_calls), 1)
                 self.assertEqual(chat_photo_calls[0]["fields"]["chat_id"], "-100555777")
                 chan_sends = [
-                    c
-                    for c in mock_api.calls
-                    if c["method"] == "sendMessage" and c["fields"].get("chat_id") == "-100555777"
+                    call
+                    for call in mock_api.calls
+                    if call["method"] == "sendMessage" and call["fields"].get("chat_id") == "-100555777"
                 ]
                 self.assertEqual(len(chan_sends), 1)
+
+                # 4) When publish destination is a channel (-100555777), ask_operator ALSO delivers a
+                # direct replyable question card to owner DM (555111); anonymous channel_post without `from`
+                # is rejected, while owner's DM swipe-reply is accepted!
+                opened_q = c.start_project_review(
+                    pid,
+                    expected_state_version=secret_proj["state_version"],
+                    done_items=["Step 1"],
+                    remaining_items=["Step 2"],
+                    action="ask_operator",
+                    summary_primary="Подтвердить схему каналов?",
+                    summary_next="Ответьте 1 или 2.",
+                    options=["Оставить канал + ЛС", "Только ЛС"],
+                )
+                q_rid = opened_q["room"]["room_id"]
+                self.assertTrue(worker.run_outbound_step(ignore_debounce=True))
+                chan_q_sends = [
+                    call
+                    for call in mock_api.calls
+                    if call["method"] == "sendMessage"
+                    and call["fields"].get("chat_id") == "-100555777"
+                    and "Подтвердить схему каналов?" in call["fields"].get("text", "")
+                ]
+                dm_q_sends = [
+                    call
+                    for call in mock_api.calls
+                    if call["method"] == "sendMessage"
+                    and call["fields"].get("chat_id") == "555111"
+                    and "Подтвердить схему каналов?" in call["fields"].get("text", "")
+                ]
+                self.assertEqual(len(chan_q_sends), 1)
+                self.assertEqual(len(dm_q_sends), 1)
+
+                chan_active_mid = int(
+                    harness.store.get_or_init_telegram_bot_state("777001")["active_message_id"]
+                )
+                dm_q_mid = chan_active_mid + 1  # sent immediately after channel board
+                mock_api.push_updates(
+                    [
+                        {
+                            "update_id": 14,
+                            "channel_post": {
+                                "message_id": 88,
+                                "chat": {"id": -100555777, "type": "channel"},
+                                "reply_to_message": {"message_id": chan_active_mid},
+                                "text": "1",
+                            },
+                        },
+                        {
+                            "update_id": 15,
+                            "message": {
+                                "message_id": 89,
+                                "from": {"id": 555111, "is_bot": False, "first_name": "Owner"},
+                                "chat": {"id": 555111, "type": "private"},
+                                "reply_to_message": {"message_id": dm_q_mid},
+                                "text": "1",
+                            },
+                        },
+                    ]
+                )
+                self.assertEqual(worker.run_inbound_step(poll_timeout_override=0), 2)
+                q_msgs = c.get_room(q_rid)["operator_messages"]
+                self.assertEqual(len(q_msgs), 1)
+                self.assertIn("Оставить канал + ЛС", q_msgs[0]["text"])
+
+                # 5) Web UI POST /api/telegram/bind can switch destination chat and persists across store reopen.
+                bind_body = json.dumps({"chat_id": "-100777888", "owner_user_id": "555111"}).encode("utf-8")
+                resp_bind = harness.app.dispatch(
+                    "POST",
+                    "/api/telegram/bind",
+                    {
+                        "Host": "127.0.0.1:8765",
+                        "Origin": "http://127.0.0.1:8765",
+                        "Content-Type": "application/json",
+                    },
+                    bind_body,
+                )
+                self.assertEqual(resp_bind.status, 200)
+                reopened = harness.store.__class__(tmp / "tg_disc.db")
+                st_persisted = reopened.get_or_init_telegram_bot_state("777001")
+                self.assertEqual(st_persisted["chat_id"], "-100777888")
+                self.assertEqual(st_persisted["owner_user_id"], "555111")
+                self.assertTrue(st_persisted["chat_locked"])
             finally:
                 mock_api.close()
                 harness.close()
@@ -1354,6 +1568,7 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                             "update_id": 500,
                             "message": {
                                 "message_id": 10,
+                                "from": {"id": 999000, "is_bot": False},
                                 "chat": {"id": 999000, "type": "private"},
                                 "reply_to_message": {"message_id": author_q_mid},
                                 "text": "2",
@@ -1363,6 +1578,7 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                             "update_id": 501,
                             "message": {
                                 "message_id": 11,
+                                "from": {"id": 555222, "is_bot": False},
                                 "chat": {"id": 555222, "type": "private"},
                                 "text": "2",
                             },
@@ -1371,6 +1587,7 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                             "update_id": 502,
                             "message": {
                                 "message_id": 12,
+                                "from": {"id": 555222, "is_bot": False},
                                 "chat": {"id": 555222, "type": "private"},
                                 "reply_to_message": {"message_id": author_q_mid},
                                 "text": "9",
@@ -1389,6 +1606,7 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                             "update_id": 503,
                             "message": {
                                 "message_id": 13,
+                                "from": {"id": 555222, "is_bot": False},
                                 "chat": {"id": 555222, "type": "private"},
                                 "reply_to_message": {"message_id": author_q_mid},
                                 "text": "2",
@@ -1398,6 +1616,7 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                             "update_id": 504,
                             "message": {
                                 "message_id": 14,
+                                "from": {"id": 555222, "is_bot": False},
                                 "chat": {"id": 555222, "type": "private"},
                                 "text": "/status",
                             },
@@ -1457,6 +1676,7 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                             "update_id": 505,
                             "message": {
                                 "message_id": 15,
+                                "from": {"id": 555222, "is_bot": False},
                                 "chat": {"id": 555222, "type": "private"},
                                 "reply_to_message": {"message_id": author_q_mid},
                                 "text": "1",
@@ -1503,6 +1723,7 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                             "update_id": 506,
                             "message": {
                                 "message_id": 16,
+                                "from": {"id": 555222, "is_bot": False},
                                 "chat": {"id": 555222, "type": "private"},
                                 "reply_to_message": {"message_id": rev_q_mid},
                                 "text": "Нет, слушаем только на 127.0.0.1.",
@@ -1518,6 +1739,57 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                 self.assertEqual(len(msgs_final), 2)
                 self.assertEqual(msgs_final[-1]["target_role"], "reviewer")
                 self.assertEqual(msgs_final[-1]["text"], "Нет, слушаем только на 127.0.0.1.")
+
+                # Also verify group chat decision authority: non-owner member in the bound group is rejected!
+                conf_file.write_text(
+                    f'TELEGRAM_TOKEN="777003:SYNTHETIC_BOT_TOKEN_GHI"\n'
+                    f'TELEGRAM_CHAT="-100444555"\n'
+                    f'TELEGRAM_OWNER_ID="555222"\n'
+                    f'{mock_api.extra_conf_lines()}',
+                    encoding="utf-8",
+                )
+                grp_room = c.create_room(
+                    title="Group Owner Check",
+                    developer_client="Antigravity",
+                    initial_turn={
+                        "action": "ask_operator",
+                        "summary_primary": "Включить строгий режим?",
+                        "summary_next": "1 или 2",
+                        "options": ["Да", "Нет"],
+                    },
+                )
+                self.assertTrue(worker.run_outbound_step(ignore_debounce=True))
+                grp_q_mid = int(
+                    harness.store.get_or_init_telegram_bot_state("777003")["active_message_id"]
+                )
+                mock_api.push_updates(
+                    [
+                        {
+                            "update_id": 507,
+                            "message": {
+                                "message_id": 17,
+                                "from": {"id": 888111, "is_bot": False, "first_name": "Coworker"},
+                                "chat": {"id": -100444555, "type": "supergroup"},
+                                "reply_to_message": {"message_id": grp_q_mid},
+                                "text": "2",
+                            },
+                        },
+                        {
+                            "update_id": 508,
+                            "message": {
+                                "message_id": 18,
+                                "from": {"id": 555222, "is_bot": False, "first_name": "Owner"},
+                                "chat": {"id": -100444555, "type": "supergroup"},
+                                "reply_to_message": {"message_id": grp_q_mid},
+                                "text": "1",
+                            },
+                        },
+                    ]
+                )
+                self.assertEqual(worker.run_inbound_step(poll_timeout_override=0), 2)
+                grp_msgs = c.get_room(grp_room["room_id"])["operator_messages"]
+                self.assertEqual(len(grp_msgs), 1)
+                self.assertIn("Выбран вариант 1: Да", grp_msgs[0]["text"])
             finally:
                 mock_api.close()
                 harness.close()
@@ -1594,6 +1866,7 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                 app_root,
                 clone_url=str(tg_bare),
                 branch="master",
+                expected_sha=tg_sha1,
                 target_bin=target_bin,
             )
             self.assertEqual(installed_sha, tg_sha1)
@@ -1601,12 +1874,19 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
             out_v1 = subprocess.check_output([str(target_bin)], text=True).strip()
             self.assertEqual(out_v1, "telegram-cli-v1")
 
-            # Advance telegram.sh upstream to v2 and verify `run_deploy_cycle(..., sync_telegram_cli=True)`
-            # updates `target_bin` EVEN when cross-review itself is already `up_to_date`!
+            # Advance telegram.sh upstream to v2 (plus a broken-syntax commit v3):
+            # - while pinned to `tg_sha1`, `target_bin` stays on v1 without even pulling v2/v3!
+            # - attempting to install broken-syntax `tg_sha_bad` raises DeployError and leaves v1 intact!
+            # - updating pin to `tg_sha2` atomically updates `target_bin` to v2 even when cross-review is up_to_date!
             tg_sha2 = commit_files(
                 tg_src,
                 {"telegram": '#!/usr/bin/env bash\necho "telegram-cli-v2"\n'},
                 "Update telegram.sh v2",
+            )
+            tg_sha_bad = commit_files(
+                tg_src,
+                {"telegram": '#!/usr/bin/env bash\nif [[ broken syntax\n'},
+                "Broken syntax v3",
             )
             run_git(tg_src, "push", str(tg_bare), "master:master")
 
@@ -1617,6 +1897,45 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
             )
             (app_root / "current").symlink_to(app_root / "releases" / fake_xr_sha)
 
+            res_still_v1 = run_deploy_cycle(
+                app_root=app_root,
+                github_repo="example/cross-review",
+                clone_url="https://example.test/cross-review.git",
+                ref_resolver=lambda url, br: tg_sha_bad if url == str(tg_bare) else fake_xr_sha,
+                health_fetcher=lambda _u: fake_xr_sha,
+                sync_telegram_cli=True,
+                telegram_cli_clone_url=str(tg_bare),
+                telegram_cli_branch="master",
+                telegram_cli_expected_sha=tg_sha1,
+                telegram_cli_bin=target_bin,
+                telegram_conf_path=conf_path,
+            )
+            self.assertEqual(res_still_v1.outcome, "up_to_date")
+            self.assertEqual(
+                subprocess.check_output([str(target_bin)], text=True).strip(),
+                "telegram-cli-v1",
+            )
+
+            # Broken syntax commit fails validation and preserves working v1 binary!
+            res_bad_pin = run_deploy_cycle(
+                app_root=app_root,
+                github_repo="example/cross-review",
+                clone_url="https://example.test/cross-review.git",
+                ref_resolver=lambda _url, _br: fake_xr_sha,
+                health_fetcher=lambda _u: fake_xr_sha,
+                sync_telegram_cli=True,
+                telegram_cli_clone_url=str(tg_bare),
+                telegram_cli_branch="master",
+                telegram_cli_expected_sha=tg_sha_bad,
+                telegram_cli_bin=target_bin,
+                telegram_conf_path=conf_path,
+            )
+            self.assertEqual(res_bad_pin.outcome, "up_to_date")
+            self.assertEqual(
+                subprocess.check_output([str(target_bin)], text=True).strip(),
+                "telegram-cli-v1",
+            )
+
             res = run_deploy_cycle(
                 app_root=app_root,
                 github_repo="example/cross-review",
@@ -1626,12 +1945,1203 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                 sync_telegram_cli=True,
                 telegram_cli_clone_url=str(tg_bare),
                 telegram_cli_branch="master",
+                telegram_cli_expected_sha=tg_sha2,
                 telegram_cli_bin=target_bin,
                 telegram_conf_path=conf_path,
             )
             self.assertEqual(res.outcome, "up_to_date")
             out_v2 = subprocess.check_output([str(target_bin)], text=True).strip()
             self.assertEqual(out_v2, "telegram-cli-v2")
+
+    def test_trusted_base_url_ignores_forged_host_headers_and_repo_has_no_private_ips(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            mock_api = _MockTelegramBotBackend(tmp)
+            harness = SwappableServerHarness(tmp / "trusted_links.db")
+            try:
+                conf_file = tmp / "telegram.conf"
+                conf_file.write_text(
+                    f'TELEGRAM_TOKEN="777010:SYNTHETIC_TOK_TRUST"\n'
+                    f'TELEGRAM_CHAT="555333"\n'
+                    f'{mock_api.extra_conf_lines()}',
+                    encoding="utf-8",
+                )
+                c = harness.client()
+                c.create_project(
+                    title="Trusted Link Check",
+                    goal="Never render forged Host header in Telegram board.",
+                    developer_client="Antigravity",
+                    remaining_items=["Step 1"],
+                )
+                # Send unauthenticated HTTP requests with forged Host headers.
+                harness.app.dispatch("GET", "/api/health", {"Host": "phishing.attacker.example:8765"})
+                harness.app.dispatch("GET", "/api/rooms", {"Host": "second.attacker.example"})
+                self.assertFalse(hasattr(harness.app, "observed_base_url"))
+
+                self.assertEqual(resolve_trusted_base_url("", "0.0.0.0", 8765), "")
+                self.assertEqual(resolve_trusted_base_url("", "127.0.0.1", 8765), "")
+                self.assertEqual(
+                    resolve_trusted_base_url("https://reviews.example.test/", "0.0.0.0", 8765),
+                    "https://reviews.example.test",
+                )
+                self.assertEqual(
+                    resolve_trusted_base_url("", "review-box.example.test", 8765),
+                    "http://review-box.example.test:8765",
+                )
+
+                worker = TelegramStatusWorker(
+                    harness.store,
+                    config_path=conf_file,
+                    telegram_bin=mock_api.cli_bin,
+                    base_url_provider=lambda: resolve_trusted_base_url(
+                        harness.store.public_base_url, "0.0.0.0", 8765
+                    ),
+                    min_edit_interval_sec=0.0,
+                    poll_timeout_sec=0,
+                )
+                self.assertTrue(worker.run_outbound_step(ignore_debounce=True))
+                sent_texts = [
+                    call["fields"].get("text", "")
+                    for call in mock_api.calls
+                    if call["method"] == "sendMessage"
+                ]
+                self.assertEqual(len(sent_texts), 1)
+                self.assertNotIn("phishing.attacker.example", sent_texts[0])
+                self.assertNotIn("second.attacker.example", sent_texts[0])
+            finally:
+                mock_api.close()
+                harness.close()
+
+            # Verify zero private RFC1918 literals exist anywhere in tracked repo files.
+            repo_root = Path(__file__).resolve().parent.parent
+            grep_proc = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(repo_root),
+                    "grep",
+                    "-E",
+                    r"\b(10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|192\.168\.[0-9]{1,3}\.[0-9]{1,3})\b",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(grep_proc.stdout.strip(), "")
+
+    def test_reply_choice_strict_option_grammar_and_full_280_char_options_without_truncation(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            mock_api = _MockTelegramBotBackend(tmp)
+            harness = SwappableServerHarness(tmp / "reply_choice.db")
+            try:
+                conf_file = tmp / "telegram.conf"
+                conf_file.write_text(
+                    f'TELEGRAM_TOKEN="777011:SYNTHETIC_TOK_CHOICE"\n'
+                    f'TELEGRAM_CHAT="555444"\n'
+                    f'{mock_api.extra_conf_lines()}',
+                    encoding="utf-8",
+                )
+                c = harness.client()
+                prefix_235 = "Конфигурация кластера репликации с проверкой контрольных сумм и журналированием: " + ("А" * 154)
+                self.assertEqual(len(prefix_235), 235)
+                opt_a = prefix_235 + " — РЕЖИМ_SYNC_QUORUM_A_240"
+                opt_b = prefix_235 + " — РЕЖИМ_ASYNC_STREAM_B_240"
+                self.assertGreater(len(opt_a), 255)
+                self.assertLessEqual(len(opt_a), 280)
+
+                worker = TelegramStatusWorker(
+                    harness.store,
+                    config_path=conf_file,
+                    telegram_bin=mock_api.cli_bin,
+                    base_url_provider=lambda: "http://review.example.test:8765",
+                    min_edit_interval_sec=0.0,
+                    poll_timeout_sec=0,
+                )
+
+                def _ask_and_reply(reply_text: str, upd_id: int) -> tuple[str, str]:
+                    rm = c.create_room(
+                        title=f"Choice Case {upd_id}",
+                        developer_client="Antigravity",
+                        initial_turn={
+                            "action": "ask_operator",
+                            "summary_primary": "Какой режим репликации включаем?",
+                            "summary_next": "Ответьте номером или текстом.",
+                            "options": [opt_a, opt_b],
+                        },
+                    )
+                    self.assertTrue(worker.run_outbound_step(ignore_debounce=True))
+                    mid = int(
+                        harness.store.get_or_init_telegram_bot_state("777011")["active_message_id"]
+                    )
+                    html_sent = [
+                        call["fields"]["text"]
+                        for call in mock_api.calls
+                        if call["method"] == "sendMessage"
+                    ][-1]
+                    mock_api.push_updates(
+                        [
+                            {
+                                "update_id": upd_id,
+                                "message": {
+                                    "message_id": upd_id,
+                                    "from": {"id": 555444, "is_bot": False},
+                                    "chat": {"id": 555444, "type": "private"},
+                                    "reply_to_message": {"message_id": mid},
+                                    "text": reply_text,
+                                },
+                            }
+                        ]
+                    )
+                    self.assertEqual(worker.run_inbound_step(poll_timeout_override=0), 1)
+                    recorded = c.get_room(rm["room_id"])["operator_messages"][-1]["text"]
+                    return html_sent, recorded
+
+                # Free-text replies starting with a digit MUST stay verbatim free text!
+                html1, rec_decimal = _ask_and_reply("2.5 дня на проверку, выпускать рано", 701)
+                self.assertIn("РЕЖИМ_SYNC_QUORUM_A_240", html1)
+                self.assertIn("РЕЖИМ_ASYNC_STREAM_B_240", html1)
+                self.assertEqual(rec_decimal, "2.5 дня на проверку, выпускать рано")
+
+                _, rec_date = _ask_and_reply("2-го января обсудим", 702)
+                self.assertEqual(rec_date, "2-го января обсудим")
+
+                _, rec_phrase = _ask_and_reply("2 варианта не подходят, нужен третий", 703)
+                self.assertEqual(rec_phrase, "2 варианта не подходят, нужен третий")
+
+                # Explicit option syntax `2) comment\nline 2` expands full 260+ char option B + multiline tail!
+                _, rec_opt2 = _ask_and_reply("2) плюс алерт на отставание\nвторая строка", 704)
+                self.assertIn(f"Выбран вариант 2: {opt_b}", rec_opt2)
+                self.assertIn("плюс алерт на отставание\nвторая строка", rec_opt2)
+            finally:
+                mock_api.close()
+                harness.close()
+
+    def test_outbound_event_pagination_never_skips_completions_and_skips_stale_questions_and_timeouts(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            mock_api = _MockTelegramBotBackend(tmp)
+            harness = SwappableServerHarness(tmp / "cursor_pages.db")
+            try:
+                conf_file = tmp / "telegram.conf"
+                conf_file.write_text(
+                    f'TELEGRAM_TOKEN="777012:SYNTHETIC_TOK_CURSOR"\n'
+                    f'TELEGRAM_CHAT="555555"\n'
+                    f'{mock_api.extra_conf_lines()}',
+                    encoding="utf-8",
+                )
+                c = harness.client()
+                worker = TelegramStatusWorker(
+                    harness.store,
+                    config_path=conf_file,
+                    telegram_bin=mock_api.cli_bin,
+                    base_url_provider=lambda: "http://review.example.test:8765",
+                    min_edit_interval_sec=0.0,
+                    poll_timeout_sec=0,
+                )
+
+                # Create initial project and flush initial status board so cursor starts cleanly.
+                proj = c.create_project(
+                    title="Burst Completion Project",
+                    goal="Deliver completion across >64 events.",
+                    developer_client="Antigravity",
+                    remaining_items=["Step 1"],
+                )
+                pid = proj["project_id"]
+                self.assertTrue(worker.run_outbound_step(ignore_debounce=True))
+
+                # 1) Stale ask_operator + stale pickup_timeout before worker runs MUST be skipped!
+                stale_rm = c.create_room(
+                    title="Already Resolved Question",
+                    developer_client="Antigravity",
+                    initial_turn={
+                        "action": "ask_operator",
+                        "summary_primary": "Устаревший вопрос?",
+                        "summary_next": "Уже решён.",
+                    },
+                )
+                c.send_operator_message(stale_rm["room_id"], text="Решено в веб-панели.")
+                c.send_turn(
+                    stale_rm["room_id"],
+                    actor="author",
+                    expected_turn_seq=1,
+                    seen_operator_msg_id=1,
+                    action="review",
+                    summary_primary="Двинулись дальше.",
+                    summary_next="Ревьюер смотрит код.",
+                )
+
+                # 2) Generate >70 project progress events followed by final review approval (`project_completed`)
+                # so completion sits on page 2 (>64 events) in a single outbound burst!
+                cur_ver = c.get_project(pid)["state_version"]
+                for i in range(72):
+                    upd = c.update_project_progress(
+                        pid,
+                        actor="author",
+                        expected_state_version=cur_ver,
+                        current_stage=f"Шаг пакетной обработки №{i + 1}",
+                    )
+                    cur_ver = upd["project"]["state_version"]
+
+                opened_final = c.start_project_review(
+                    pid,
+                    expected_state_version=cur_ver,
+                    done_items=["Step 1"],
+                    remaining_items=[],
+                    final_review=True,
+                    summary_primary="Все 72 шага готовы.",
+                    summary_next="Финальное одобрение.",
+                )
+                c.join_project(pid, client_name="Codex", role="reviewer", claim=True)
+                c.send_turn(
+                    opened_final["room"]["room_id"],
+                    actor="reviewer",
+                    expected_turn_seq=1,
+                    action="done",
+                    summary_primary="Проект полностью проверен и закрыт.",
+                    summary_next="Готово.",
+                )
+
+                sends_before = len([x for x in mock_api.calls if x["method"] == "sendMessage"])
+                self.assertTrue(worker.run_outbound_step(ignore_debounce=True))
+                new_sends = [x for x in mock_api.calls if x["method"] == "sendMessage"][sends_before:]
+                sent_bodies = [x["fields"]["text"] for x in new_sends]
+                # Stale ask_operator was NOT posted, while page-2 project_completed WAS posted!
+                self.assertFalse(any("Устаревший вопрос?" in body for body in sent_bodies))
+                self.assertTrue(any("Burst Completion Project" in body and "заверш" in body.lower() for body in sent_bodies))
+            finally:
+                mock_api.close()
+                harness.close()
+
+    def test_deleted_active_question_restores_replyable_card_multiple_old_boards_finalize_and_html_never_slices_tags(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            now = [90_000.0]
+            mock_api = _MockTelegramBotBackend(tmp)
+            harness = SwappableServerHarness(tmp / "lost_q_old_boards.db", clock=lambda: now[0])
+            try:
+                conf_file = tmp / "telegram.conf"
+                conf_file.write_text(
+                    f'TELEGRAM_TOKEN="777013:SYNTHETIC_TOK_LOSTQ"\n'
+                    f'TELEGRAM_CHAT="555666"\n'
+                    f'{mock_api.extra_conf_lines()}',
+                    encoding="utf-8",
+                )
+                c = harness.client()
+                worker = TelegramStatusWorker(
+                    harness.store,
+                    config_path=conf_file,
+                    telegram_bin=mock_api.cli_bin,
+                    base_url_provider=lambda: "http://review.example.test:8765",
+                    min_edit_interval_sec=0.0,
+                    poll_timeout_sec=0,
+                )
+
+                # Ask #1 -> mid 101; simulate 500 on editing 101 when Ask #2 arrives -> mid 102;
+                # simulate 500 on editing 102 when Ask #3 arrives -> mid 103!
+                r1 = c.create_room(
+                    title="Question Room 1",
+                    developer_client="Antigravity",
+                    initial_turn={"action": "ask_operator", "summary_primary": "Q1?", "summary_next": "Reply"},
+                )
+                self.assertTrue(worker.run_outbound_step(ignore_debounce=True))
+                mid1 = int(harness.store.get_or_init_telegram_bot_state("777013")["active_message_id"])
+                mock_api.set_fail_edit(mid1, 500, "Internal Server Error")
+
+                r2 = c.create_room(
+                    title="Question Room 2",
+                    developer_client="Antigravity",
+                    initial_turn={"action": "ask_operator", "summary_primary": "Q2?", "summary_next": "Reply"},
+                )
+                self.assertTrue(worker.run_outbound_step(ignore_debounce=True))
+                mid2 = int(harness.store.get_or_init_telegram_bot_state("777013")["active_message_id"])
+                self.assertNotEqual(mid2, mid1)
+                mock_api.set_fail_edit(mid2, 500, "Internal Server Error")
+
+                r3 = c.create_room(
+                    title="Question Room 3",
+                    developer_client="Antigravity",
+                    initial_turn={
+                        "action": "ask_operator",
+                        "summary_primary": "Q3 active?",
+                        "summary_next": "Reply 1 or 2",
+                        "options": ["Option Alpha", "Option Beta"],
+                    },
+                )
+                self.assertTrue(worker.run_outbound_step(ignore_debounce=True))
+                mid3 = int(harness.store.get_or_init_telegram_bot_state("777013")["active_message_id"])
+                self.assertEqual(len(harness.store.list_telegram_unfinalized_targets("777013", "555666")), 2)
+
+                # Clear 500 on mid1 & mid2 -> next step finalizes BOTH old boards!
+                mock_api.clear_fail_edit(mid1)
+                mock_api.clear_fail_edit(mid2)
+                worker.run_outbound_step(ignore_debounce=True)
+                self.assertEqual(harness.store.list_telegram_unfinalized_targets("777013", "555666"), [])
+
+                # Now simulate user deleting active question mid3 (`message to edit not found`),
+                # while r1, r2, and r3 are all still waiting on operator_dev:
+                # worker MUST restore ONLY deleted r3 as a replyable `ask_operator` card (mid4),
+                # without duplicating surviving r1/r2 cards!
+                mock_api.set_fail_edit(mid3, 400, "Bad Request: message to edit not found")
+                now[0] += 15.0
+                c.create_project(
+                    title="Background Progress Trigger",
+                    goal="Trigger edit on mid3.",
+                    developer_client="Antigravity",
+                    remaining_items=["S1"],
+                )
+                sends_before_restore = len([x for x in mock_api.calls if x["method"] == "sendMessage"])
+                self.assertTrue(worker.run_outbound_step(ignore_debounce=True))
+                restored_sends = [x for x in mock_api.calls if x["method"] == "sendMessage"][sends_before_restore:]
+                self.assertEqual(len(restored_sends), 1)
+                self.assertIn("Q3 active?", restored_sends[0]["fields"]["text"])
+                mid4 = int(harness.store.get_or_init_telegram_bot_state("777013")["active_message_id"])
+                self.assertNotEqual(mid4, mid3)
+
+                # Swipe-replying to restored mid4 answers r3!
+                mock_api.push_updates(
+                    [
+                        {
+                            "update_id": 801,
+                            "message": {
+                                "message_id": 801,
+                                "from": {"id": 555666, "is_bot": False},
+                                "chat": {"id": 555666, "type": "private"},
+                                "reply_to_message": {"message_id": mid4},
+                                "text": "2",
+                            },
+                        }
+                    ]
+                )
+                self.assertEqual(worker.run_inbound_step(poll_timeout_override=0), 1)
+                self.assertEqual(len(c.get_room(r1["room_id"])["operator_messages"]), 0)
+                self.assertEqual(len(c.get_room(r2["room_id"])["operator_messages"]), 0)
+                r3_msgs = c.get_room(r3["room_id"])["operator_messages"]
+                self.assertEqual(len(r3_msgs), 1)
+                self.assertIn("Выбран вариант 2: Option Beta", r3_msgs[0]["text"])
+
+                # Verify HTML safety with 8 x 280-char `&`/`<`/`>`-heavy options on BOTH live and finalized HTML!
+                heavy_opts = [
+                    f"Вариант {k}: " + ("A&B<C> " * 38)[:265]
+                    for k in range(1, 9)
+                ]
+                heavy_hdr, _, _ = render_alert_header_html(
+                    alert_kind="ask_operator",
+                    base_url="http://review.example.test:8765",
+                    now_ts=now[0],
+                    project=None,
+                    room={
+                        "room_id": "rm-heavy",
+                        "title": "Heavy & <Tag> Stress " * 6,
+                        "ball": "operator_dev",
+                        "turn_count": 9,
+                        "developer_client": "Antigravity",
+                    },
+                    turn={
+                        "seq": 9,
+                        "client_name": "Antigravity",
+                        "summary_primary": ("Длинная суть вопроса с & и <тегами> " * 20)[:600],
+                        "options": heavy_opts,
+                        "recommendation": ("Рекомендация с & и <скобками> " * 18)[:500],
+                        "details": ("Технический контекст с & < > " * 60),
+                    },
+                )
+                live_heavy, _ = compose_full_telegram_html(
+                    header_html=heavy_hdr,
+                    projects=[],
+                    rooms=[],
+                    base_url="http://review.example.test:8765",
+                    now_ts=now[0],
+                )
+                final_heavy = compose_finalized_old_message_html(heavy_hdr)
+                for sample_html in (live_heavy, final_heavy):
+                    self.assertLessEqual(len(sample_html), MAX_TELEGRAM_HTML_CHARS)
+                    self.assertEqual(
+                        sample_html.count("<blockquote expandable>"),
+                        sample_html.count("</blockquote>"),
+                    )
+                    self.assertEqual(sample_html.count("<b>"), sample_html.count("</b>"))
+                    self.assertEqual(sample_html.count("<i>"), sample_html.count("</i>"))
+                    self.assertIsNone(re.search(r"&(?!(?:amp|lt|gt|quot|#x27);)", sample_html))
+            finally:
+                mock_api.close()
+                harness.close()
+
+    def test_config_isolation_rate_limit_429_backoff_without_leaking_updates_and_avatar_timeout_killpg(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            # 1) Conflicting TOKEN vs TELEGRAM_TOKEN and CHATS vs TELEGRAM_CHAT are rejected in either order.
+            bad_tok = tmp / "bad_tok.conf"
+            bad_tok.write_text(
+                'TOKEN="111111:AAA_TOKEN_ONE"\nTELEGRAM_TOKEN="222222:BBB_TOKEN_TWO"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                parse_telegram_config_file(bad_tok)
+
+            bad_chat = tmp / "bad_chat.conf"
+            bad_chat.write_text(
+                'TELEGRAM_TOKEN="111111:AAA_TOKEN_ONE"\nTELEGRAM_CHAT="100"\nCHATS=("200")\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                parse_telegram_config_file(bad_chat)
+
+            # 2) `_default_cli_runner` strips inherited TOKEN / TELEGRAM_* env vars AND kills hanging child process groups!
+            env_probe = tmp / "env_probe.sh"
+            child_pid_file = tmp / "hanging_child.pid"
+            env_probe.write_text(
+                textwrap.dedent(
+                    f"""\
+                    #!/usr/bin/env bash
+                    if [[ "${{1:-}}" == "check-env" ]]; then
+                      echo "TOK=${{TOKEN:-}}|TG_TOK=${{TELEGRAM_TOKEN:-}}|TG_CHAT=${{TELEGRAM_CHAT:-}}"
+                      exit 0
+                    fi
+                    sleep 60 &
+                    echo $! > {str(child_pid_file)!r}
+                    wait
+                    """
+                ),
+                encoding="utf-8",
+            )
+            env_probe.chmod(0o755)
+            with patch.dict(
+                os.environ,
+                {
+                    "TOKEN": "LEAKED_ENV_TOKEN",
+                    "TELEGRAM_TOKEN": "LEAKED_TG_TOKEN",
+                    "TELEGRAM_CHAT": "999999",
+                },
+                clear=False,
+            ):
+                env_res = TelegramStatusWorker._default_cli_runner(
+                    [str(env_probe), "check-env"], None, 8.0
+                )
+            self.assertEqual(env_res.returncode, 0)
+            self.assertEqual(env_res.stdout.strip(), "TOK=|TG_TOK=|TG_CHAT=")
+
+            t0 = time.monotonic()
+            hang_res = TelegramStatusWorker._default_cli_runner([str(env_probe), "hang"], None, 0.35)
+            elapsed = time.monotonic() - t0
+            self.assertEqual(hang_res.returncode, 124)
+            self.assertLess(elapsed, 2.5)
+            self.assertTrue(child_pid_file.is_file())
+            spawned_child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+            time.sleep(0.05)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(spawned_child_pid, 0)
+
+            # 3) Avatar `-A` timeout does NOT block outbound status board delivery and sets 300s avatar retry cooldown;
+            #    HTTP 429 `retry_after` backs off both inbound and outbound without leaking private message text in logs!
+            mock_api = _MockTelegramBotBackend(tmp)
+            harness = SwappableServerHarness(tmp / "rate_429.db")
+            try:
+                conf_file = tmp / "telegram.conf"
+                conf_file.write_text(
+                    f'TELEGRAM_TOKEN="777014:SYNTHETIC_TOK_429"\n'
+                    f'TELEGRAM_CHAT="555777"\n'
+                    f'{mock_api.extra_conf_lines()}',
+                    encoding="utf-8",
+                )
+                avatar_file = tmp / "avatar.jpg"
+                avatar_file.write_bytes(b"\xff\xd8\xff\xe0avatar")
+                c = harness.client()
+                p = c.create_project(
+                    title="Rate Limit & Avatar Guard",
+                    goal="Honor retry_after and survive avatar timeout.",
+                    developer_client="Antigravity",
+                    remaining_items=["Step 1"],
+                )
+
+                # Wrap real stub so `-A` simulates a timeout (rc=124) while normal board sends succeed!
+                wrapper_bin = tmp / "wrapped-tg"
+                wrapper_bin.write_text(
+                    textwrap.dedent(
+                        f"""\
+                        #!/usr/bin/env bash
+                        for arg in "$@"; do
+                          if [[ "$arg" == "-A" ]]; then
+                            echo "Error: command timed out" >&2
+                            exit 124
+                          fi
+                        done
+                        exec {str(mock_api.cli_bin)!r} "$@"
+                        """
+                    ),
+                    encoding="utf-8",
+                )
+                wrapper_bin.chmod(0o755)
+
+                worker = TelegramStatusWorker(
+                    harness.store,
+                    config_path=conf_file,
+                    telegram_bin=wrapper_bin,
+                    avatar_path=avatar_file,
+                    base_url_provider=lambda: "http://review.example.test:8765",
+                    min_edit_interval_sec=0.0,
+                    poll_timeout_sec=0,
+                )
+                self.assertTrue(worker.run_outbound_step(ignore_debounce=True))
+                self.assertGreater(worker._avatar_retry_after, time.monotonic() + 200.0)
+                mid = int(harness.store.get_or_init_telegram_bot_state("777014")["active_message_id"])
+
+                # Trigger 429 with retry_after=9 on getUpdates and editMessageText; capture logs!
+                log_stream = io.StringIO()
+                handler = logging.StreamHandler(log_stream)
+                tg_logger = logging.getLogger("xreview.telegram")
+                tg_logger.addHandler(handler)
+                try:
+                    mock_api.push_updates(
+                        [
+                            {
+                                "update_id": 900,
+                                "message": {
+                                    "message_id": 900,
+                                    "from": {"id": 555777, "is_bot": False},
+                                    "chat": {"id": 555777, "type": "private"},
+                                    "text": "SUPER_SECRET_USER_DM_PAYLOAD_DO_NOT_LOG",
+                                },
+                            }
+                        ]
+                    )
+                    mock_api.set_fail_get_updates(
+                        429,
+                        "Too Many Requests: retry after 9",
+                        retry_after=9,
+                    )
+                    self.assertEqual(worker.run_inbound_step(poll_timeout_override=0), 0)
+                    self.assertGreaterEqual(worker._inbound_backoff_until, time.monotonic() + 8.0)
+                    # Second immediate inbound call respects backoff without hitting Bot API!
+                    calls_after_429 = len(mock_api.calls)
+                    self.assertEqual(worker.run_inbound_step(poll_timeout_override=0), 0)
+                    self.assertEqual(len(mock_api.calls), calls_after_429)
+
+                    mock_api.set_fail_edit(
+                        mid,
+                        429,
+                        "Too Many Requests: retry after 11",
+                        retry_after=11,
+                    )
+                    c.update_project_progress(
+                        p["project_id"],
+                        actor="author",
+                        expected_state_version=p["state_version"],
+                        current_stage="Trigger 429 edit",
+                    )
+                    self.assertFalse(worker.run_outbound_step(ignore_debounce=True))
+                    self.assertGreaterEqual(worker._outbound_backoff_until, time.monotonic() + 10.0)
+                finally:
+                    tg_logger.removeHandler(handler)
+                self.assertNotIn("SUPER_SECRET_USER_DM_PAYLOAD_DO_NOT_LOG", log_stream.getvalue())
+            finally:
+                mock_api.close()
+                harness.close()
+
+    def test_live_status_ui_api_parity_progress_heartbeat_sse_resume_sqlite_migration_progress_contract_and_stall_episode_dedup(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+
+            # 1) Pre-Telegram SQLite migration (`migration-status`):
+            #    Project A finished Review #1 (`done` at t=1000) + got an operator_message at t=1050 (no author progress);
+            #    Project B finished Review #1 (`done` at t=1000) + author `project_progress` at t=1080.
+            mig_db = tmp / "legacy_pre_tg.db"
+            boot_store = ReviewStore(mig_db, clock=lambda: 1000.0)
+            p_wait = boot_store.create_project(
+                {
+                    "title": "Legacy Waiting Pickup",
+                    "goal": "Reconstruct waiting_pickup after done + operator msg.",
+                    "developer_client": "Antigravity",
+                    "remaining_items": ["S1", "S2"],
+                    "initial_turn": {"summary_primary": "S1", "summary_next": "Review"},
+                }
+            )
+            pid_wait = p_wait["project_id"]
+            rid_wait = p_wait["active_room"]["room_id"]
+            boot_store.join_project(pid_wait, {"client_name": "Codex", "role": "reviewer", "claim": True})
+            boot_store.add_turn(
+                rid_wait,
+                {
+                    "actor": "reviewer",
+                    "expected_turn_seq": 1,
+                    "action": "done",
+                    "summary_primary": "Approved S1.",
+                    "summary_next": "Develop S2.",
+                },
+            )
+            boot_store._clock = lambda: 1050.0
+            boot_store.add_project_operator_message(pid_wait, {"text": "Operator note between reviews"})
+
+            boot_store._clock = lambda: 1000.0
+            p_work = boot_store.create_project(
+                {
+                    "title": "Legacy Working Author",
+                    "goal": "Reconstruct working from project_progress.",
+                    "developer_client": "Antigravity",
+                    "remaining_items": ["S1", "S2"],
+                    "initial_turn": {"summary_primary": "S1", "summary_next": "Review"},
+                }
+            )
+            pid_work = p_work["project_id"]
+            rid_work = p_work["active_room"]["room_id"]
+            boot_store.join_project(pid_work, {"client_name": "Codex", "role": "reviewer", "claim": True})
+            boot_store.add_turn(
+                rid_work,
+                {
+                    "actor": "reviewer",
+                    "expected_turn_seq": 1,
+                    "action": "done",
+                    "summary_primary": "Approved S1.",
+                    "summary_next": "Develop S2.",
+                },
+            )
+            boot_store._clock = lambda: 1080.0
+            boot_store.update_project_progress(
+                pid_work,
+                {
+                    "actor": "author",
+                    "expected_state_version": 2,
+                    "current_stage": "Author working on S2",
+                },
+            )
+
+            # Strip new dev_work_state / dev_state_updated_at / last_model_activity_at columns to simulate pre-Telegram DB!
+            raw_conn = sqlite3.connect(str(mig_db))
+            try:
+                cols = [r[1] for r in raw_conn.execute("PRAGMA table_info(projects)").fetchall()]
+                keep_cols = [
+                    c_name
+                    for c_name in cols
+                    if c_name
+                    not in (
+                        "dev_work_state",
+                        "dev_state_updated_at",
+                        "last_model_activity_at",
+                        "external_wait_answered",
+                        "external_wait_answer_at",
+                    )
+                ]
+                col_csv = ", ".join(keep_cols)
+                raw_conn.executescript(
+                    f"""
+                    CREATE TABLE projects_legacy AS SELECT {col_csv} FROM projects;
+                    DROP TABLE projects;
+                    ALTER TABLE projects_legacy RENAME TO projects;
+                    """
+                )
+            finally:
+                raw_conn.close()
+
+            mig_now = [1100.0]
+            migrated_store = ReviewStore(mig_db, clock=lambda: mig_now[0])
+            got_wait = migrated_store.get_project(pid_wait)
+            self.assertEqual(got_wait["dev_work_state"], "waiting_pickup")
+            self.assertEqual(got_wait["activity_state"], "waiting_pickup")
+            self.assertEqual(got_wait["last_activity_at"], 1000.0)
+
+            got_work = migrated_store.get_project(pid_work)
+            self.assertEqual(got_work["dev_work_state"], "working")
+            self.assertEqual(got_work["activity_state"], "working")
+            self.assertEqual(got_work["last_activity_at"], 1080.0)
+
+            # After 15m (900s) from Review #1 done (t=1000 -> t=1950), operator message at 1050 did NOT mask pickup stall!
+            mig_now[0] = 1950.0
+            self.assertEqual(migrated_store.get_project(pid_wait)["activity_state"], "stalled")
+            self.assertEqual(migrated_store.get_project(pid_work)["activity_state"], "working")
+
+            # 2) Same-text `progress` heartbeat pushes SSE recovery from `stalled` -> `working`,
+            #    while true idempotent `request_id` replay does NOT bump timestamp;
+            #    `wait_external` on room progress returns HTTP 400 and CLI ValueError;
+            #    V1 `project_progress` journal digest without `wait_external` key replays cleanly!
+            hb_now = [10_000.0]
+            harness = SwappableServerHarness(tmp / "hb_contract.db", clock=lambda: hb_now[0])
+            try:
+                c = harness.client()
+                hp = c.create_project(
+                    title="Heartbeat & Contract",
+                    goal="Test heartbeat SSE and progress contract.",
+                    developer_client="Antigravity",
+                    remaining_items=["Step 1"],
+                )
+                hpid = hp["project_id"]
+                p_w1 = c.update_project_progress(
+                    hpid,
+                    actor="author",
+                    expected_state_version=hp["state_version"],
+                    current_stage="Long compile",
+                    request_id="req-hb-1",
+                )["project"]
+                self.assertEqual(p_w1["activity_state"], "working")
+                seq1 = p_w1["event_seq"]
+                ver1 = p_w1["state_version"]
+
+                # Advance 2000s -> stalled.
+                hb_now[0] = 12_000.0
+                self.assertEqual(c.get_project(hpid)["activity_state"], "stalled")
+
+                # True replay with SAME request_id="req-hb-1" does NOT bump last_activity_at!
+                rep = c.update_project_progress(
+                    hpid,
+                    actor="author",
+                    expected_state_version=hp["state_version"],
+                    current_stage="Long compile",
+                    request_id="req-hb-1",
+                )
+                self.assertTrue(rep["replayed"])
+                self.assertEqual(c.get_project(hpid)["activity_state"], "stalled")
+
+                # Genuine heartbeat with SAME stage text and fresh request_id refreshes activity AND emits SSE event!
+                hb_res = c.update_project_progress(
+                    hpid,
+                    actor="author",
+                    expected_state_version=ver1,
+                    current_stage="Long compile",
+                    request_id="req-hb-2",
+                )
+                self.assertFalse(hb_res["replayed"])
+                self.assertFalse(hb_res["changed"])
+                self.assertEqual(hb_res["project"]["state_version"], ver1)
+                self.assertGreater(hb_res["project"]["event_seq"], seq1)
+                self.assertEqual(hb_res["project"]["activity_state"], "working")
+                self.assertEqual(hb_res["project"]["last_activity_at"], 12_000.0)
+
+                # Room progress rejects `wait_external` at both HTTP API (400) and CLI (ValueError)
+                # for BOTH standalone rooms and active project review rooms, leaving state untouched!
+                solo_r = c.create_room(
+                    title="Room Contract",
+                    developer_client="Antigravity",
+                    initial_turn={"summary_primary": "Open solo", "summary_next": "Review"},
+                )
+                resp_bad_we = harness.app.dispatch(
+                    "POST",
+                    f"/api/rooms/{solo_r['room_id']}/progress",
+                    {"Host": "127.0.0.1:8765", "Content-Type": "application/json"},
+                    json.dumps(
+                        {"actor": "reviewer", "expected_turn_seq": 1, "wait_external": True}
+                    ).encode("utf-8"),
+                )
+                self.assertEqual(resp_bad_we.status, 400)
+                with self.assertRaises(ValueError):
+                    self._run_cli_with_harness(
+                        harness,
+                        tmp / "cfg-we",
+                        [
+                            "progress",
+                            "--room",
+                            f"http://127.0.0.1:8765/r/{solo_r['room_id']}",
+                            "--role",
+                            "reviewer",
+                            "--expected-seq",
+                            "1",
+                            "--wait-external",
+                        ],
+                    )
+                self.assertEqual(c.get_room(solo_r["room_id"])["work_state"], "handed_off")
+
+                proj_room_contract = c.create_project(
+                    title="Project Room Contract",
+                    goal="Reject wait_external in active project review room.",
+                    developer_client="Antigravity",
+                    remaining_items=["S1"],
+                    initial_turn={"summary_primary": "Open R1", "summary_next": "Review"},
+                )
+                pr_pid = proj_room_contract["project_id"]
+                pr_rid = proj_room_contract["active_room"]["room_id"]
+                c.join_project(pr_pid, client_name="Codex", role="reviewer", claim=False)
+                resp_bad_pwe = harness.app.dispatch(
+                    "POST",
+                    f"/api/projects/{pr_pid}/progress",
+                    {"Host": "127.0.0.1:8765", "Content-Type": "application/json"},
+                    json.dumps(
+                        {
+                            "actor": "reviewer",
+                            "room_id": pr_rid,
+                            "expected_turn_seq": 1,
+                            "wait_external": True,
+                        }
+                    ).encode("utf-8"),
+                )
+                self.assertEqual(resp_bad_pwe.status, 400)
+                with self.assertRaises(ValueError):
+                    self._run_cli_with_harness(
+                        harness,
+                        tmp / "cfg-pwe",
+                        [
+                            "progress",
+                            "--project",
+                            f"http://127.0.0.1:8765/p/{pr_pid}",
+                            "--room-id",
+                            pr_rid,
+                            "--role",
+                            "reviewer",
+                            "--expected-seq",
+                            "1",
+                            "--wait-external",
+                        ],
+                    )
+                self.assertEqual(c.get_room(pr_rid)["work_state"], "handed_off")
+                self.assertEqual(c.get_project(pr_pid)["activity_state"], "waiting_pickup")
+
+                # V1 durable journal entry (written without `"wait_external"` key in intent) reuses same request_id!
+                v1_cfg = tmp / "cfg-v1-journal"
+                v1_intent = {
+                    "op": "project_progress",
+                    "server": "http://127.0.0.1:8765",
+                    "project_id": hpid,
+                    "room_id": None,
+                    "role": "developer",
+                    "expected_turn_seq": None,
+                    "expected_state_version": ver1,
+                    "subtask": None,
+                    "current_stage": "V1 journal stage",
+                    "goal": None,
+                    "goal_spec": None,
+                    "artifacts": None,
+                    "outcomes": None,
+                    "steps": None,
+                    "step_updates": None,
+                    "empty_roadmap": False,
+                    "findings": None,
+                    "done_items": None,
+                    "remaining_items": None,
+                    "deferred_items": None,
+                    "final_review": None,
+                    "claim": True,
+                    "client": None,
+                    "session": "v1sess",
+                }
+                rid_v1, _, _ = cli.acquire_durable_request_id(
+                    intent=v1_intent,
+                    explicit_request_id=None,
+                    prefix="prog",
+                    config_dir=v1_cfg,
+                    session_id="v1sess",
+                    server_url="http://127.0.0.1:8765",
+                    room_id=hpid,
+                    canonical_role="developer",
+                    fresh_request=False,
+                )
+                rc_v2, docs_v2 = self._run_cli_with_harness(
+                    harness,
+                    v1_cfg,
+                    [
+                        "progress",
+                        "--project",
+                        f"http://127.0.0.1:8765/p/{hpid}",
+                        "--role",
+                        "author",
+                        "--expected-state-version",
+                        str(ver1),
+                        "--current-stage",
+                        "V1 journal stage",
+                        "--session",
+                        "v1sess",
+                    ],
+                )
+                self.assertEqual(rc_v2, 0)
+                self.assertEqual(docs_v2[-1]["request_id"], rid_v1)
+
+                # `render_live_board_section_html` separates `listening_idle` from `waiting_pickup`!
+                board_idle_html, _ = render_live_board_section_html(
+                    projects=[
+                        {
+                            "project_id": "p-idle",
+                            "title": "Idle External Wait",
+                            "status": "active",
+                            "phase": "developing",
+                            "activity_state": "listening_idle",
+                            "ball_holder": "operator",
+                            "developer_client": "Antigravity",
+                            "last_activity_at": hb_now[0],
+                        }
+                    ],
+                    rooms=[],
+                    base_url="http://review.example.test:8765",
+                    now_ts=hb_now[0],
+                    max_budget_chars=2000,
+                )
+                self.assertIn("на ожидании: 1", board_idle_html)
+                self.assertIn("ждёт события на listen", board_idle_html)
+                self.assertNotIn("ждёт реакции: 1", board_idle_html)
+                self.assertNotIn("ожидает подхвата: 1", board_idle_html)
+            finally:
+                harness.close()
+
+            # 3) Stall episode dedup (`stall-count`): BOTH orderings at +905s (`pickup_timeout` event before vs after
+            #    dynamic `stalled` scan) send strictly ONE audible alert for the silence episode!
+            for order_mode in ("timeout_event_first", "dynamic_scan_first"):
+                st_now = [30_000.0]
+                (tmp / f"dedup_{order_mode}").mkdir(parents=True, exist_ok=True)
+                mock_api = _MockTelegramBotBackend(tmp / f"dedup_{order_mode}")
+                h_dedup = SwappableServerHarness(
+                    tmp / f"dedup_{order_mode}.db",
+                    clock=lambda: st_now[0],
+                )
+                try:
+                    conf_d = tmp / f"dedup_{order_mode}.conf"
+                    conf_d.write_text(
+                        f'TELEGRAM_TOKEN="777020:SYNTHETIC_DEDUP"\n'
+                        f'TELEGRAM_CHAT="555888"\n'
+                        f'{mock_api.extra_conf_lines()}',
+                        encoding="utf-8",
+                    )
+                    cd = h_dedup.client()
+                    pd = cd.create_project(
+                        title=f"Dedup {order_mode}",
+                        goal="Single audible alert at 905s.",
+                        developer_client="Antigravity",
+                        remaining_items=["S1"],
+                        initial_turn={"summary_primary": "Open R1", "summary_next": "Pickup"},
+                    )
+                    rid_d = pd["active_room"]["room_id"]
+                    w_dedup = TelegramStatusWorker(
+                        h_dedup.store,
+                        config_path=conf_d,
+                        telegram_bin=mock_api.cli_bin,
+                        base_url_provider=lambda: "http://review.example.test:8765",
+                        min_edit_interval_sec=0.0,
+                        poll_timeout_sec=0,
+                    )
+                    # Initial board send -> 1 sendMessage.
+                    self.assertTrue(w_dedup.run_outbound_step(ignore_debounce=True))
+                    st_now[0] = 30_905.0
+                    if order_mode == "timeout_event_first":
+                        self.assertEqual(len(h_dedup.store.check_expired_opponent_timeouts()), 1)
+                        w_dedup.run_outbound_step(ignore_debounce=True)
+                        w_dedup.run_outbound_step(ignore_debounce=True)
+                    else:
+                        with patch.object(
+                            h_dedup.store,
+                            "check_expired_opponent_timeouts",
+                            return_value=[],
+                        ):
+                            w_dedup.run_outbound_step(ignore_debounce=True)
+                        self.assertEqual(len(h_dedup.store.check_expired_opponent_timeouts()), 1)
+                        w_dedup.run_outbound_step(ignore_debounce=True)
+                    total_sends = len([x for x in mock_api.calls if x["method"] == "sendMessage"])
+                    # 1 initial board + strictly 1 audible timeout/stall alert = 2 total!
+                    self.assertEqual(total_sends, 2, msg=f"Failed dedup for {order_mode}")
+                finally:
+                    mock_api.close()
+                    h_dedup.close()
+
+            # 4) UI vs API parity at review_count=0 & waiting_external + SSE presence_sync server_now/rooms + pairing banner!
+            node_bin = shutil.which("node")
+            if node_bin is not None:
+                script_start = DASHBOARD_HTML.index("<script>") + len("<script>")
+                script_end = DASHBOARD_HTML.rindex("</script>")
+                ui_js_path = tmp / "ui_parity.js"
+                ui_js_path.write_text(DASHBOARD_HTML[script_start:script_end], encoding="utf-8")
+
+                probe_js = tmp / "probe_parity_and_sync.js"
+                probe_js.write_text(
+                    textwrap.dedent(
+                        """\
+                        const fs = require("fs");
+                        const vm = require("vm");
+                        const assert = require("assert");
+
+                        const uiCode = fs.readFileSync(process.argv[2], "utf8");
+                        let fakeNowMs = 2_000_000_000;
+                        class FakeDate extends Date {
+                          static now() { return fakeNowMs; }
+                        }
+                        class Element {
+                          constructor(tag) {
+                            this.tagName = tag.toUpperCase();
+                            this.id = "";
+                            this.className = "";
+                            this._text = "";
+                            this.children = [];
+                            this.dataset = {};
+                            this.style = {};
+                            this.listeners = {};
+                            const self = this;
+                            this.classList = {
+                              add(c) { self.className = (self.className + " " + c).trim(); },
+                              remove(c) { self.className = self.className.split(/\\s+/).filter(x => x && x !== c).join(" "); }
+                            };
+                          }
+                          set textContent(v) { this._text = String(v ?? ""); this.children = []; }
+                          get textContent() {
+                            return this._text + this.children.map(c => c.textContent).join(" ");
+                          }
+                          append(...ns) { for (const n of ns) this.children.push(n); }
+                          appendChild(n) { this.children.push(n); return n; }
+                          replaceChildren(...ns) { this.children = [...ns]; this._text = ""; }
+                          addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); }
+                        }
+                        const byId = {
+                          homeBtn: new Element("button"),
+                          topCountTag: new Element("span"),
+                          topRoomRoles: new Element("span"),
+                          ssePill: new Element("span"),
+                          sseText: new Element("span"),
+                          appRoot: new Element("main"),
+                        };
+                        let activeES = null;
+                        let tgResp = {
+                          enabled: true,
+                          configured: true,
+                          chat_id: "",
+                          chat_locked: false,
+                          owner_user_id: "",
+                          pair_code: "ab12cd34ef",
+                          pending_candidates: [{ chat_id: "555111", chat_type: "private", chat_title: "Owner", from_user_id: "555111", from_label: "Owner" }]
+                        };
+                        class FakeEventSource {
+                          constructor(url) { this.url = url; this.handlers = {}; activeES = this; }
+                          addEventListener(t, fn) { (this.handlers[t] = this.handlers[t] || []).push(fn); }
+                          emit(t, obj) { for (const fn of (this.handlers[t] || [])) fn({ data: JSON.stringify(obj) }); }
+                          close() {}
+                        }
+                        const sandbox = {
+                          window: { location: { pathname: "/", origin: "http://example.test:8765" }, history: { pushState() {} }, addEventListener() {} },
+                          document: {
+                            title: "",
+                            body: new Element("body"),
+                            activeElement: null,
+                            createElement(t) { return new Element(t); },
+                            getElementById(id) { return byId[id] || null; },
+                            querySelectorAll() { return []; },
+                          },
+                          navigator: { clipboard: { async writeText() {} } },
+                          EventSource: FakeEventSource,
+                          fetch: async (url) => {
+                            if (url === "/api/telegram") {
+                              return { ok: true, status: 200, async json() { return { telegram: tgResp }; } };
+                            }
+                            return { ok: true, status: 200, async json() { return { require_read_auth: false, authenticated: true }; } };
+                          },
+                          setInterval: () => 1,
+                          setTimeout: () => 1,
+                          Date: FakeDate,
+                          Number, String, Boolean, Object, Array, Set, Map, Math, JSON, encodeURIComponent,
+                        };
+                        vm.createContext(sandbox);
+                        vm.runInContext(uiCode, sandbox);
+
+                        // Check direct function parity at review_count === 0 & waiting_external!
+                        const stWork0 = sandbox.resolveProjectActivityState({
+                          project_id: "p0",
+                          status: "active",
+                          phase: "developing",
+                          developer_client: "Antigravity",
+                          dev_work_state: "working",
+                          review_count: 0,
+                          updated_at: 1000,
+                          last_model_activity_at: 1000,
+                          server_now: 1010,
+                          stall_threshold_sec: 1800,
+                          pickup_timeout_sec: 900,
+                          remaining_items: []
+                        });
+                        assert.strictEqual(stWork0, "working");
+                        const descWork0 = sandbox.describeProjectStatus({
+                          project_id: "p0",
+                          status: "active",
+                          phase: "developing",
+                          developer_client: "Antigravity",
+                          dev_work_state: "working",
+                          review_count: 0,
+                          updated_at: 1000,
+                          last_model_activity_at: 1000,
+                          server_now: 1010,
+                          stall_threshold_sec: 1800,
+                          pickup_timeout_sec: 900,
+                          remaining_items: []
+                        });
+                        assert.strictEqual(descWork0.tone, "tone-dev");
+
+                        const stExtStall = sandbox.resolveProjectActivityState({
+                          project_id: "p1",
+                          status: "active",
+                          phase: "developing",
+                          developer_client: "Antigravity",
+                          dev_work_state: "waiting_external",
+                          external_wait_answered: true,
+                          external_wait_answer_at: 1000,
+                          review_count: 0,
+                          updated_at: 1000,
+                          server_now: 1905,
+                          stall_threshold_sec: 1800,
+                          pickup_timeout_sec: 900,
+                          remaining_items: ["S1"]
+                        });
+                        assert.strictEqual(stExtStall, "stalled");
+
+                        (async () => {
+                          await new Promise(r => setTimeout(r, 15));
+                          activeES.emit("snapshot", {
+                            event_seq: 1,
+                            rooms: [{
+                              room_id: "solo1",
+                              title: "Solo Room",
+                              ball: "reviewer",
+                              work_state: "in_progress",
+                              turn_count: 1,
+                              developer_client: "Antigravity",
+                              reviewer_client: "Codex",
+                              cli_author_connected: false,
+                              cli_reviewer_connected: false,
+                              ball_activity_at: 1000,
+                              updated_at: 1000,
+                              server_now: 1010,
+                              stall_threshold_sec: 1800,
+                              pickup_timeout_sec: 900,
+                              event_seq: 1
+                            }],
+                            projects: [{
+                              project_id: "psync",
+                              title: "SSE Sync Project",
+                              goal: "Check presence_sync server_now",
+                              status: "active",
+                              phase: "developing",
+                              developer_client: "Antigravity",
+                              dev_work_state: "working",
+                              review_count: 1,
+                              updated_at: 1000,
+                              last_model_activity_at: 1000,
+                              last_activity_at: 1000,
+                              server_now: 1010,
+                              stall_threshold_sec: 1800,
+                              pickup_timeout_sec: 900,
+                              remaining_items: ["S1"],
+                              event_seq: 1
+                            }]
+                          });
+                          assert(byId.appRoot.textContent.includes("/bind ab12cd34ef"), "Pairing banner must display /bind code");
+                          assert(byId.appRoot.textContent.includes("В работе: 1"), "Initial state must be working");
+
+                          // Simulate SSE reconnect after +1805s silence delivering `presence_sync` with new `server_now` and room presence!
+                          activeES.emit("presence_sync", {
+                            server_now: 2850,
+                            projects: [{ project_id: "psync", cli_author_connected: false, cli_reviewer_connected: true }],
+                            rooms: [{ room_id: "solo1", cli_author_connected: true, cli_reviewer_connected: true }]
+                          });
+                          assert(byId.appRoot.textContent.includes("Замерло: 1"), "presence_sync server_now must update stalled status immediately");
+                        })().catch(err => { console.error(err); process.exit(1); });
+                        """
+                    ),
+                    encoding="utf-8",
+                )
+                proc = subprocess.run(
+                    [node_bin, str(probe_js), str(ui_js_path)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
 
 
 if __name__ == "__main__":

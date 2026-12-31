@@ -33,7 +33,6 @@ ROOM_API_RE = re.compile(r"^/api/rooms/([A-Za-z0-9._-]{2,64})(?:/([a-z-]+))?$")
 ROOM_PAGE_RE = re.compile(r"^/r/([A-Za-z0-9._-]{2,64})/?$")
 PROJECT_API_RE = re.compile(r"^/api/projects/([A-Za-z0-9._-]{2,64})(?:/([a-z-]+))?$")
 PROJECT_PAGE_RE = re.compile(r"^/p/([A-Za-z0-9._-]{2,64})/?$")
-SAFE_HOST_HEADER_RE = re.compile(r"^[A-Za-z0-9.-]+(?::\d{1,5})?$")
 MAX_BODY_BYTES = 2 * 1024 * 1024
 AUTH_COOKIE_NAME = "xreview_auth"
 SERVER_CAPABILITIES = (
@@ -231,15 +230,38 @@ class ReviewHTTPApp:
         self.skill_root = skill_root or Path(__file__).resolve().parent.parent
         self._skill_bundle = build_skill_bundle(self.skill_root)
         self.skill_hash: str = str(self._skill_bundle["skill_hash"])
-        self.observed_base_url: str = ""
+        self.telegram_config_path: Path | None = None
+        self.on_telegram_bound: Callable[[], None] | None = None
 
-    def _observe_request_host(self, headers: Mapping[str, str]) -> None:
-        raw_host = (_get_header(headers, "Host") or "").strip()
-        if not raw_host or not SAFE_HOST_HEADER_RE.match(raw_host):
-            return
-        if _is_loopback_host(raw_host) or raw_host.startswith("0.0.0.0"):
-            return
-        self.observed_base_url = f"http://{raw_host}"
+    def _read_telegram_admin_view(self) -> dict[str, Any]:
+        if _telegram_notify is None or self.telegram_config_path is None or not self.telegram_config_path.is_file():
+            return {"enabled": False}
+        try:
+            meta = _telegram_notify.parse_telegram_config_file(self.telegram_config_path)
+        except ValueError as exc:
+            return {"enabled": True, "configured": False, "error": str(exc)}
+        st = self.store.get_or_init_telegram_bot_state(
+            meta.bot_id,
+            configured_chat_id=meta.configured_chat_id,
+            configured_owner_user_id=meta.configured_owner_user_id,
+        )
+        candidates = (
+            []
+            if (st["chat_locked"] and st["owner_user_id"])
+            else self.store.list_telegram_pending_candidates(meta.bot_id)
+        )
+        return {
+            "enabled": True,
+            "configured": True,
+            "bot_id": meta.bot_id,
+            "chat_id": st["chat_id"],
+            "chat_locked": bool(st["chat_locked"]),
+            "owner_user_id": st["owner_user_id"],
+            "has_config_chat": bool(meta.configured_chat_id),
+            "has_config_owner": bool(meta.configured_owner_user_id),
+            "pair_code": st["pair_code"],
+            "pending_candidates": candidates,
+        }
 
     def dispatch(
         self,
@@ -249,7 +271,6 @@ class ReviewHTTPApp:
         body: bytes = b"",
         abort_check: Callable[[], bool] | None = None,
     ) -> HttpResponse | SseStreamResponse:
-        self._observe_request_host(headers)
         res = self._dispatch_inner(method, raw_path, headers, body, abort_check=abort_check)
         res.headers["X-XReview-Version"] = self.version
         res.headers["X-XReview-Skill-Hash"] = self.skill_hash
@@ -405,6 +426,31 @@ class ReviewHTTPApp:
                         extra_headers={"Set-Cookie": cookie},
                     )
                 return _json_response(405, {"code": "method_not_allowed", "error": "Method not allowed"})
+
+            if path in ("/api/telegram", "/api/telegram/bind"):
+                if self.require_write_auth or self.require_read_auth:
+                    self.store.verify_read_token(read_token)
+                if path == "/api/telegram":
+                    if method != "GET":
+                        return _json_response(405, {"code": "method_not_allowed", "error": "Method not allowed"})
+                    return _json_response(200, {"telegram": self._read_telegram_admin_view()})
+                if method != "POST":
+                    return _json_response(405, {"code": "method_not_allowed", "error": "Method not allowed"})
+                self._verify_browser_origin(headers)
+                if _telegram_notify is None or self.telegram_config_path is None or not self.telegram_config_path.is_file():
+                    raise ValidationError("Telegram bot config is not active on this server")
+                meta_b = _telegram_notify.parse_telegram_config_file(self.telegram_config_path)
+                payload_b = self._parse_json_body(headers, body)
+                self.store.bind_telegram_owner_and_chat(
+                    meta_b.bot_id,
+                    chat_id=str(payload_b.get("chat_id") or ""),
+                    owner_user_id=str(payload_b.get("owner_user_id") or ""),
+                    configured_chat_id=meta_b.configured_chat_id,
+                    configured_owner_user_id=meta_b.configured_owner_user_id,
+                )
+                if self.on_telegram_bound is not None:
+                    self.on_telegram_bound()
+                return _json_response(200, {"telegram": self._read_telegram_admin_view()})
 
             if path == "/api/events":
                 if method != "GET":
@@ -831,15 +877,19 @@ class ReviewHTTPApp:
                             emitted += 1
                             if max_events is not None and emitted >= max_events:
                                 return
-                        if project_id is not None or room_id is None:
-                            live_presence = self.store.list_live_project_presence(
+                        sync_payload: dict[str, Any] = {"server_now": self.store._clock()}
+                        if project_id is not None:
+                            sync_payload["projects"] = self.store.list_live_project_presence(
                                 project_id=project_id
                             )
-                            if live_presence:
-                                yield _format_sse_frame(
-                                    "presence_sync",
-                                    {"projects": live_presence},
-                                )
+                        elif room_id is not None:
+                            sync_payload["rooms"] = self.store.list_live_room_presence(
+                                room_id=room_id
+                            )
+                        else:
+                            sync_payload["projects"] = self.store.list_live_project_presence()
+                            sync_payload["rooms"] = self.store.list_live_room_presence()
+                        yield _format_sse_frame("presence_sync", sync_payload)
 
                 while not self.stop_event.is_set() and not (abort_check and abort_check()):
                     events = self.store.wait_for_events(
@@ -1255,17 +1305,20 @@ def main(argv: list[str] | None = None) -> int:
             repo_root = Path(__file__).resolve().parent.parent
             def_avatar = repo_root / "docs" / "assets" / "telegram-avatar.jpg"
             assert httpd is not None
+            trusted_base = _telegram_notify.resolve_trusted_base_url(
+                store.public_base_url,
+                args.host,
+                actual_port,
+            )
             tg_worker = _telegram_notify.TelegramStatusWorker(
                 store,
                 config_path=eff_tg_cfg,
                 telegram_bin=args.telegram_bin,
                 avatar_path=def_avatar if def_avatar.is_file() else None,
-                base_url_provider=lambda: (
-                    store.public_base_url
-                    or httpd.app.observed_base_url
-                    or _telegram_notify.detect_lan_base_url(actual_port)
-                ),
+                base_url_provider=lambda: trusted_base,
             )
+            httpd.app.telegram_config_path = eff_tg_cfg
+            httpd.app.on_telegram_bound = tg_worker.request_fresh_board
             tg_worker.start()
             LOGGER.info("telegram_worker_started config=%s bin=%s", eff_tg_cfg, args.telegram_bin)
     except Exception:

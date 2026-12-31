@@ -3501,6 +3501,40 @@ class ReviewStore:
                 )
             return out
 
+    def list_live_room_presence(self, room_id: str | None = None) -> list[dict[str, Any]]:
+        """Read current live CLI SSE connection flags for standalone rooms without advancing event_seq."""
+        with self._read_tx() as conn:
+            if room_id is not None:
+                rows = conn.execute(
+                    "SELECT room_id, project_id, ball FROM rooms WHERE room_id = ?",
+                    (room_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT room_id, project_id, ball FROM rooms WHERE project_id IS NULL"
+                ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                rid = str(r["room_id"])
+                pid = str(r["project_id"]) if r["project_id"] else None
+                is_done = str(r["ball"] or "") == "done"
+                out.append(
+                    {
+                        "room_id": rid,
+                        "cli_author_connected": (
+                            False
+                            if is_done
+                            else self._is_cli_role_connected(pid, rid, "developer")
+                        ),
+                        "cli_reviewer_connected": (
+                            False
+                            if is_done
+                            else self._is_cli_role_connected(pid, rid, "reviewer")
+                        ),
+                    }
+                )
+            return out
+
     def close(self) -> None:
         self._webhook_stop.set()
         with self._webhook_cond:
@@ -3763,7 +3797,11 @@ class ReviewStore:
                 CREATE TABLE IF NOT EXISTS telegram_bot_state (
                     bot_id TEXT PRIMARY KEY,
                     chat_id TEXT NOT NULL DEFAULT '',
+                    config_chat_id TEXT NOT NULL DEFAULT '',
                     chat_locked INTEGER NOT NULL DEFAULT 0,
+                    owner_user_id TEXT NOT NULL DEFAULT '',
+                    config_owner_user_id TEXT NOT NULL DEFAULT '',
+                    pair_code TEXT NOT NULL DEFAULT '',
                     active_message_id INTEGER,
                     pending_finalize_message_id INTEGER,
                     last_rendered_hash TEXT NOT NULL DEFAULT '',
@@ -3786,12 +3824,25 @@ class ReviewStore:
                     options_json TEXT NOT NULL DEFAULT '[]',
                     recommendation TEXT NOT NULL DEFAULT '',
                     header_html TEXT NOT NULL DEFAULT '',
+                    is_deleted INTEGER NOT NULL DEFAULT 0,
+                    needs_finalize INTEGER NOT NULL DEFAULT 0,
                     created_at REAL NOT NULL,
                     PRIMARY KEY (bot_id, chat_id, message_id)
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_telegram_targets_room
                     ON telegram_message_targets(room_id, ask_turn_seq);
+
+                CREATE TABLE IF NOT EXISTS telegram_pending_candidates (
+                    bot_id TEXT NOT NULL,
+                    chat_id TEXT NOT NULL,
+                    chat_type TEXT NOT NULL DEFAULT '',
+                    chat_title TEXT NOT NULL DEFAULT '',
+                    from_user_id TEXT NOT NULL DEFAULT '',
+                    from_label TEXT NOT NULL DEFAULT '',
+                    seen_at REAL NOT NULL,
+                    PRIMARY KEY (bot_id, chat_id)
+                );
 
                 CREATE TABLE IF NOT EXISTS telegram_stall_alerts (
                     bot_id TEXT NOT NULL,
@@ -3828,33 +3879,124 @@ class ReviewStore:
                 conn.execute("ALTER TABLE projects ADD COLUMN pause_reason TEXT NOT NULL DEFAULT ''")
             if "paused_at" not in proj_cols:
                 conn.execute("ALTER TABLE projects ADD COLUMN paused_at REAL")
-            if "dev_work_state" not in proj_cols:
+            had_dev_ws = "dev_work_state" in proj_cols
+            if not had_dev_ws:
                 conn.execute(
                     "ALTER TABLE projects ADD COLUMN dev_work_state TEXT NOT NULL DEFAULT 'waiting_pickup'"
                 )
-                conn.execute(
-                    """
-                    UPDATE projects
-                    SET dev_work_state = CASE
-                        WHEN status != 'completed' AND active_room_id IS NULL AND review_count > 0 AND COALESCE(operator_paused, 0) = 0
-                        THEN 'working'
-                        ELSE 'waiting_pickup'
-                    END
-                    """
-                )
             if "dev_state_updated_at" not in proj_cols:
                 conn.execute("ALTER TABLE projects ADD COLUMN dev_state_updated_at REAL")
-                conn.execute(
-                    "UPDATE projects SET dev_state_updated_at = updated_at WHERE dev_state_updated_at IS NULL"
-                )
             if "dev_wait_after_op_msg_id" not in proj_cols:
                 conn.execute(
                     "ALTER TABLE projects ADD COLUMN dev_wait_after_op_msg_id INTEGER NOT NULL DEFAULT 0"
                 )
             if "last_model_activity_at" not in proj_cols:
                 conn.execute("ALTER TABLE projects ADD COLUMN last_model_activity_at REAL")
+
+            if not had_dev_ws or "last_model_activity_at" not in proj_cols:
+                # Reconstruct post-done / post-resume pickup vs real author progress without counting operator_messages.
+                p_mig_rows = conn.execute(
+                    "SELECT project_id, status, active_room_id, review_count, developer_client, operator_paused, created_at FROM projects"
+                ).fetchall()
+                for pm in p_mig_rows:
+                    pm_id = str(pm["project_id"])
+                    pm_created = float(pm["created_at"])
+                    pm_dev = str(pm["developer_client"] or "").strip()
+                    last_done_r = conn.execute(
+                        "SELECT MAX(ball_updated_at) AS m FROM rooms WHERE project_id = ? AND ball = 'done'",
+                        (pm_id,),
+                    ).fetchone()
+                    last_done_ts = (
+                        float(last_done_r["m"])
+                        if last_done_r is not None and last_done_r["m"] is not None
+                        else 0.0
+                    )
+                    last_res_r = conn.execute(
+                        "SELECT MAX(created_at) AS m FROM room_events WHERE project_id = ? AND event_type = 'project_resumed'",
+                        (pm_id,),
+                    ).fetchone()
+                    last_res_ts = (
+                        float(last_res_r["m"])
+                        if last_res_r is not None and last_res_r["m"] is not None
+                        else 0.0
+                    )
+                    boundary_ts = max(last_done_ts, last_res_ts)
+                    post_prog_r = conn.execute(
+                        """
+                        SELECT MAX(created_at) AS m
+                        FROM room_events
+                        WHERE project_id = ?
+                          AND event_type = 'project_progress'
+                          AND created_at > ?
+                        """,
+                        (pm_id, boundary_ts),
+                    ).fetchone()
+                    post_prog_ts = (
+                        float(post_prog_r["m"])
+                        if post_prog_r is not None and post_prog_r["m"] is not None
+                        else None
+                    )
+                    if str(pm["status"] or "") == "completed" or pm["active_room_id"]:
+                        eff_ws = "working" if pm_dev else "waiting_pickup"
+                        eff_st_at = post_prog_ts or (boundary_ts if boundary_ts > 0 else pm_created)
+                        eff_act_at: float | None = eff_st_at if pm_dev else None
+                    elif not pm_dev:
+                        eff_ws = "waiting_pickup"
+                        eff_st_at = pm_created
+                        eff_act_at = None
+                    elif post_prog_ts is not None:
+                        eff_ws = "working"
+                        eff_st_at = post_prog_ts
+                        eff_act_at = post_prog_ts
+                    elif boundary_ts > 0 or int(pm["review_count"] or 0) > 0:
+                        eff_ws = "waiting_pickup"
+                        eff_st_at = boundary_ts if boundary_ts > 0 else pm_created
+                        eff_act_at = eff_st_at
+                    else:
+                        eff_ws = "working"
+                        eff_st_at = pm_created
+                        eff_act_at = pm_created
+                    conn.execute(
+                        """
+                        UPDATE projects
+                        SET dev_work_state = ?, dev_state_updated_at = ?, last_model_activity_at = ?
+                        WHERE project_id = ?
+                        """,
+                        (eff_ws, eff_st_at, eff_act_at, pm_id),
+                    )
+
+            tg_state_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(telegram_bot_state)").fetchall()
+            }
+            if "config_chat_id" not in tg_state_cols:
                 conn.execute(
-                    "UPDATE projects SET last_model_activity_at = updated_at WHERE last_model_activity_at IS NULL"
+                    "ALTER TABLE telegram_bot_state ADD COLUMN config_chat_id TEXT NOT NULL DEFAULT ''"
+                )
+            if "owner_user_id" not in tg_state_cols:
+                conn.execute(
+                    "ALTER TABLE telegram_bot_state ADD COLUMN owner_user_id TEXT NOT NULL DEFAULT ''"
+                )
+            if "config_owner_user_id" not in tg_state_cols:
+                conn.execute(
+                    "ALTER TABLE telegram_bot_state ADD COLUMN config_owner_user_id TEXT NOT NULL DEFAULT ''"
+                )
+            if "pair_code" not in tg_state_cols:
+                conn.execute(
+                    "ALTER TABLE telegram_bot_state ADD COLUMN pair_code TEXT NOT NULL DEFAULT ''"
+                )
+
+            tg_target_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(telegram_message_targets)").fetchall()
+            }
+            if "is_deleted" not in tg_target_cols:
+                conn.execute(
+                    "ALTER TABLE telegram_message_targets ADD COLUMN is_deleted INTEGER NOT NULL DEFAULT 0"
+                )
+            if "needs_finalize" not in tg_target_cols:
+                conn.execute(
+                    "ALTER TABLE telegram_message_targets ADD COLUMN needs_finalize INTEGER NOT NULL DEFAULT 0"
                 )
 
             room_cols = {
@@ -5694,8 +5836,8 @@ class ReviewStore:
                         patched["version_binding"] = _compute_version_binding_from_turns(v_rows)
                     else:
                         patched["version_binding"] = _empty_version_binding()
-                return patched
-            return snapshot
+                return self._refresh_replayed_room_live_meta(patched)
+            return self._refresh_replayed_room_live_meta(dict(snapshot))
         room_id = snapshot["room_id"]
         proj_id = snapshot.get("project_id")
         rev_num = snapshot.get("review_number")
@@ -5786,7 +5928,77 @@ class ReviewStore:
                 None,
             )
         hydrated["last_operator_msg_id"] = historical_op_id
-        return hydrated
+        return self._refresh_replayed_room_live_meta(hydrated)
+
+    def _refresh_replayed_room_live_meta(self, room_snap: dict[str, Any]) -> dict[str, Any]:
+        now_replay = self._clock()
+        rid = str(room_snap.get("room_id") or "")
+        raw_pid = room_snap.get("project_id")
+        pid = str(raw_pid) if isinstance(raw_pid, str) and raw_pid else None
+        is_done = str(room_snap.get("ball") or "") == "done"
+        room_snap["cli_author_connected"] = (
+            False
+            if (is_done or not rid)
+            else self._is_cli_role_connected(pid, rid, "developer")
+        )
+        room_snap["cli_reviewer_connected"] = (
+            False
+            if (is_done or not rid)
+            else self._is_cli_role_connected(pid, rid, "reviewer")
+        )
+        room_snap["server_now"] = now_replay
+        room_snap["stall_threshold_sec"] = self.stall_threshold_sec
+        room_snap["pickup_timeout_sec"] = self.pickup_timeout_sec
+        room_snap.update(
+            _compute_room_activity_meta(
+                room_snap,
+                now=now_replay,
+                pickup_timeout_sec=self.pickup_timeout_sec,
+                stall_threshold_sec=self.stall_threshold_sec,
+            )
+        )
+        return room_snap
+
+    def _refresh_replayed_project_live_meta(self, proj_snap: dict[str, Any]) -> dict[str, Any]:
+        now_replay = self._clock()
+        proj_snap["server_now"] = now_replay
+        proj_snap["stall_threshold_sec"] = self.stall_threshold_sec
+        proj_snap["pickup_timeout_sec"] = self.pickup_timeout_sec
+        ar_view = proj_snap.get("active_room")
+        eff_ar = ar_view if isinstance(ar_view, dict) else None
+        phase = str(proj_snap.get("phase") or "developing")
+        last_act_raw = proj_snap.get("last_activity_at") or proj_snap.get("updated_at") or now_replay
+        proj_snap.update(
+            _compute_project_activity_meta(
+                phase=phase,
+                dev_work_state=str(proj_snap.get("dev_work_state") or "waiting_pickup"),
+                developer_client=str(proj_snap.get("developer_client") or ""),
+                active_room_view=eff_ar,
+                updated_at=float(proj_snap.get("updated_at") or now_replay),
+                completed_at=(
+                    float(proj_snap["completed_at"])
+                    if proj_snap.get("completed_at") is not None
+                    else None
+                ),
+                paused_at=(
+                    float(proj_snap["paused_at"])
+                    if proj_snap.get("paused_at") is not None
+                    else None
+                ),
+                dev_state_updated_at=float(last_act_raw),
+                last_model_activity_at=float(last_act_raw),
+                external_wait_answered=bool(proj_snap.get("external_wait_answered")),
+                external_wait_answer_at=(
+                    float(proj_snap["external_wait_answer_at"])
+                    if proj_snap.get("external_wait_answer_at") is not None
+                    else None
+                ),
+                now=now_replay,
+                pickup_timeout_sec=self.pickup_timeout_sec,
+                stall_threshold_sec=self.stall_threshold_sec,
+            )
+        )
+        return proj_snap
 
     def _hydrate_historical_project_snapshot(
         self,
@@ -5835,7 +6047,7 @@ class ReviewStore:
                     hydrated["latest_room"] = self._hydrate_historical_snapshot(
                         conn, latest_short, include_turns=False
                     )
-            return hydrated
+            return self._refresh_replayed_project_live_meta(hydrated)
         hist_event_seq = int(hydrated.get("event_seq", 0))
         hist_op_id = int(hydrated.get("last_operator_msg_id", 0))
         hist_rev_count = int(hydrated.get("review_count", 0))
@@ -5910,7 +6122,7 @@ class ReviewStore:
                     )
                     reviews_list.append(fallback_r)
         hydrated["reviews"] = reviews_list
-        return hydrated
+        return self._refresh_replayed_project_live_meta(hydrated)
 
     def create_room(
         self,
@@ -7468,6 +7680,8 @@ class ReviewStore:
             raise ValidationError(
                 f"{', '.join(disallowed_prog_ver)} belong on review turns ('send' or 'start'), not 'progress'"
             )
+        if payload.get("wait_external") is not None:
+            raise ValidationError("wait_external is only valid on a project between reviews")
         parsed_findings_edit: list[dict[str, Any]] | None = (
             _parse_findings_patch(payload["findings"])
             if "findings" in payload and payload.get("findings") is not None
@@ -7814,6 +8028,7 @@ class ReviewStore:
                     or findings_changed
                 )
 
+                emitted_event = False
                 if changed:
                     next_act_at = now if did_real_work else room_row["ball_activity_at"]
                     next_opp_notif = None if did_real_work else room_row["timeout_notified_activity_at"]
@@ -7885,7 +8100,9 @@ class ReviewStore:
                         turn_seq=current_turn_count,
                         project_id=room_proj_id,
                     )
+                    emitted_event = True
                 elif did_real_work:
+                    prev_ball_act = room_row["ball_activity_at"]
                     conn.execute(
                         "UPDATE rooms SET ball_activity_at = ? WHERE room_id = ?",
                         (now, room_id),
@@ -7895,6 +8112,16 @@ class ReviewStore:
                             "UPDATE projects SET last_model_activity_at = ? WHERE project_id = ?",
                             (now, room_proj_id),
                         )
+                    if prev_ball_act is None or float(prev_ball_act) != now:
+                        self._record_event(
+                            conn,
+                            room_id,
+                            "progress_updated",
+                            now,
+                            turn_seq=current_turn_count,
+                            project_id=room_proj_id,
+                        )
+                        emitted_event = True
 
                 if req_id is not None:
                     conn.execute(
@@ -7927,7 +8154,7 @@ class ReviewStore:
             finally:
                 conn.close()
             self._refresh_deadline_db_sig()
-            if changed:
+            if emitted_event:
                 self._bump_write_gen_and_notify()
 
         LOGGER.info(
@@ -9799,6 +10026,7 @@ class ReviewStore:
                     or eff_dev != p_row["developer_client"]
                     or ws_changed
                 )
+                emitted_proj_event = False
                 if changed:
                     next_dev_state_ts = (
                         now
@@ -9862,11 +10090,22 @@ class ReviewStore:
                         now,
                         project_id=project_id,
                     )
-                else:
+                    emitted_proj_event = True
+                elif not wait_external_in:
+                    prev_model_act = p_row["last_model_activity_at"]
                     conn.execute(
                         "UPDATE projects SET last_model_activity_at = ? WHERE project_id = ?",
                         (now, project_id),
                     )
+                    if prev_model_act is None or float(prev_model_act) != now:
+                        self._record_event(
+                            conn,
+                            active_rid,
+                            "project_progress",
+                            now,
+                            project_id=project_id,
+                        )
+                        emitted_proj_event = True
 
                 if req_id is not None:
                     conn.execute(
@@ -9891,7 +10130,7 @@ class ReviewStore:
                 raise
             finally:
                 conn.close()
-            if changed:
+            if emitted_proj_event:
                 self._refresh_deadline_db_sig()
                 self._bump_write_gen_and_notify()
 
@@ -11146,10 +11385,17 @@ class ReviewStore:
 
     @staticmethod
     def _telegram_bot_state_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+        keys = row.keys()
         return {
             "bot_id": str(row["bot_id"]),
             "chat_id": str(row["chat_id"] or ""),
+            "config_chat_id": str(row["config_chat_id"] or "") if "config_chat_id" in keys else "",
             "chat_locked": bool(row["chat_locked"]),
+            "owner_user_id": str(row["owner_user_id"] or "") if "owner_user_id" in keys else "",
+            "config_owner_user_id": (
+                str(row["config_owner_user_id"] or "") if "config_owner_user_id" in keys else ""
+            ),
+            "pair_code": str(row["pair_code"] or "") if "pair_code" in keys else "",
             "active_message_id": (
                 int(row["active_message_id"]) if row["active_message_id"] is not None else None
             ),
@@ -11169,10 +11415,16 @@ class ReviewStore:
     def get_or_init_telegram_bot_state(
         self,
         bot_id: str,
-        configured_chat_id: str = "",
+        configured_chat_id: str | None = None,
+        configured_owner_user_id: str | None = None,
     ) -> dict[str, Any]:
         clean_bot = str(bot_id).strip()
-        clean_chat = str(configured_chat_id or "").strip()
+        has_cfg_chat_arg = configured_chat_id is not None
+        has_cfg_owner_arg = configured_owner_user_id is not None
+        clean_chat = str(configured_chat_id or "").strip() if has_cfg_chat_arg else ""
+        clean_owner = str(configured_owner_user_id or "").strip() if has_cfg_owner_arg else ""
+        if has_cfg_chat_arg and not clean_owner and clean_chat and clean_chat.isdigit():
+            clean_owner = clean_chat
         now = self._clock()
         with self._cond:
             conn = self._connect()
@@ -11187,36 +11439,98 @@ class ReviewStore:
                         "SELECT COALESCE(MAX(event_seq), 0) AS m FROM room_events"
                     ).fetchone()
                     init_seq = int(max_ev["m"]) if max_ev is not None else 0
+                    new_pair = secrets.token_hex(5)
                     conn.execute(
                         """
                         INSERT INTO telegram_bot_state (
-                            bot_id, chat_id, chat_locked, active_message_id, pending_finalize_message_id,
+                            bot_id, chat_id, config_chat_id, chat_locked,
+                            owner_user_id, config_owner_user_id, pair_code,
+                            active_message_id, pending_finalize_message_id,
                             last_rendered_hash, last_edit_at, last_event_seq, next_update_id, avatar_hash, updated_at
-                        ) VALUES (?, ?, ?, NULL, NULL, '', 0, ?, 0, '', ?)
-                        """,
-                        (clean_bot, clean_chat, 1 if clean_chat else 0, init_seq, now),
-                    )
-                elif clean_chat and (str(row["chat_id"] or "") != clean_chat or not bool(row["chat_locked"])):
-                    changed_chat = str(row["chat_id"] or "") != clean_chat
-                    conn.execute(
-                        """
-                        UPDATE telegram_bot_state
-                        SET chat_id = ?, chat_locked = 1,
-                            active_message_id = CASE WHEN ? THEN NULL ELSE active_message_id END,
-                            pending_finalize_message_id = CASE WHEN ? THEN NULL ELSE pending_finalize_message_id END,
-                            last_rendered_hash = CASE WHEN ? THEN '' ELSE last_rendered_hash END,
-                            updated_at = ?
-                        WHERE bot_id = ?
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, '', 0, ?, 0, '', ?)
                         """,
                         (
-                            clean_chat,
-                            1 if changed_chat else 0,
-                            1 if changed_chat else 0,
-                            1 if changed_chat else 0,
-                            now,
                             clean_bot,
+                            clean_chat,
+                            clean_chat,
+                            1 if clean_chat else 0,
+                            clean_owner,
+                            clean_owner,
+                            new_pair,
+                            init_seq,
+                            now,
                         ),
                     )
+                else:
+                    cur_chat = str(row["chat_id"] or "")
+                    cur_cfg_chat = str(row["config_chat_id"] or "")
+                    cur_locked = bool(row["chat_locked"])
+                    cur_owner = str(row["owner_user_id"] or "")
+                    cur_cfg_owner = str(row["config_owner_user_id"] or "")
+                    cur_pair = str(row["pair_code"] or "") or secrets.token_hex(5)
+
+                    next_chat = cur_chat
+                    next_cfg_chat = cur_cfg_chat
+                    next_locked = cur_locked
+                    if has_cfg_chat_arg:
+                        if clean_chat:
+                            next_chat = clean_chat
+                            next_cfg_chat = clean_chat
+                            next_locked = True
+                        elif cur_cfg_chat:
+                            # Root removed TELEGRAM_CHAT from telegram.conf: unlock until owner binds a target.
+                            next_chat = ""
+                            next_cfg_chat = ""
+                            next_locked = False
+
+                    next_owner = cur_owner
+                    next_cfg_owner = cur_cfg_owner
+                    if has_cfg_owner_arg or (has_cfg_chat_arg and clean_chat.isdigit()):
+                        if clean_owner:
+                            next_owner = clean_owner
+                            next_cfg_owner = clean_owner
+                        elif has_cfg_owner_arg and cur_cfg_owner:
+                            next_owner = ""
+                            next_cfg_owner = ""
+
+                    changed_chat = next_chat != cur_chat
+                    if (
+                        changed_chat
+                        or next_cfg_chat != cur_cfg_chat
+                        or next_locked != cur_locked
+                        or next_owner != cur_owner
+                        or next_cfg_owner != cur_cfg_owner
+                        or cur_pair != str(row["pair_code"] or "")
+                    ):
+                        conn.execute(
+                            """
+                            UPDATE telegram_bot_state
+                            SET chat_id = ?,
+                                config_chat_id = ?,
+                                chat_locked = ?,
+                                owner_user_id = ?,
+                                config_owner_user_id = ?,
+                                pair_code = ?,
+                                active_message_id = CASE WHEN ? THEN NULL ELSE active_message_id END,
+                                pending_finalize_message_id = CASE WHEN ? THEN NULL ELSE pending_finalize_message_id END,
+                                last_rendered_hash = CASE WHEN ? THEN '' ELSE last_rendered_hash END,
+                                updated_at = ?
+                            WHERE bot_id = ?
+                            """,
+                            (
+                                next_chat,
+                                next_cfg_chat,
+                                1 if next_locked else 0,
+                                next_owner,
+                                next_cfg_owner,
+                                cur_pair,
+                                1 if changed_chat else 0,
+                                1 if changed_chat else 0,
+                                1 if changed_chat else 0,
+                                now,
+                                clean_bot,
+                            ),
+                        )
                 out_row = conn.execute(
                     "SELECT * FROM telegram_bot_state WHERE bot_id = ?",
                     (clean_bot,),
@@ -11232,14 +11546,53 @@ class ReviewStore:
             finally:
                 conn.close()
 
-    def lock_telegram_discovered_chat(
+    def list_telegram_pending_candidates(self, bot_id: str) -> list[dict[str, Any]]:
+        with self._read_tx() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM telegram_pending_candidates
+                WHERE bot_id = ?
+                ORDER BY seen_at DESC
+                """,
+                (str(bot_id).strip(),),
+            ).fetchall()
+            return [
+                {
+                    "chat_id": str(r["chat_id"]),
+                    "chat_type": str(r["chat_type"] or ""),
+                    "chat_title": str(r["chat_title"] or ""),
+                    "from_user_id": str(r["from_user_id"] or ""),
+                    "from_label": str(r["from_label"] or ""),
+                    "seen_at": float(r["seen_at"]),
+                }
+                for r in rows
+            ]
+
+    def bind_telegram_owner_and_chat(
         self,
         bot_id: str,
-        chat_id: str,
-        initial_next_update_id: int = 0,
+        *,
+        chat_id: str = "",
+        owner_user_id: str = "",
+        configured_chat_id: str | None = None,
+        configured_owner_user_id: str | None = None,
     ) -> dict[str, Any]:
+        """Confirm Telegram destination chat and/or owner user ID via trusted Web UI or local CLI."""
         clean_bot = str(bot_id).strip()
-        clean_chat = str(chat_id).strip()
+        req_chat = str(chat_id or "").strip()
+        req_owner = str(owner_user_id or "").strip()
+        if req_chat and not re.match(r"^(?:@[A-Za-z0-9_]{4,}|-?[0-9]{3,25})$", req_chat):
+            raise ValidationError("invalid Telegram chat_id format")
+        if req_owner and not re.match(r"^[0-9]{3,25}$", req_owner):
+            raise ValidationError("owner_user_id must be a positive numeric Telegram user ID")
+        if not req_chat and not req_owner:
+            raise ValidationError("at least one of chat_id or owner_user_id is required")
+
+        self.get_or_init_telegram_bot_state(
+            clean_bot,
+            configured_chat_id=configured_chat_id,
+            configured_owner_user_id=configured_owner_user_id,
+        )
         now = self._clock()
         with self._cond:
             conn = self._connect()
@@ -11249,29 +11602,56 @@ class ReviewStore:
                     "SELECT * FROM telegram_bot_state WHERE bot_id = ?",
                     (clean_bot,),
                 ).fetchone()
-                if row is None:
-                    max_ev = conn.execute(
-                        "SELECT COALESCE(MAX(event_seq), 0) AS m FROM room_events"
-                    ).fetchone()
-                    init_seq = int(max_ev["m"]) if max_ev is not None else 0
-                    conn.execute(
-                        """
-                        INSERT INTO telegram_bot_state (
-                            bot_id, chat_id, chat_locked, active_message_id, pending_finalize_message_id,
-                            last_rendered_hash, last_edit_at, last_event_seq, next_update_id, avatar_hash, updated_at
-                        ) VALUES (?, ?, 1, NULL, NULL, '', 0, ?, ?, '', ?)
-                        """,
-                        (clean_bot, clean_chat, init_seq, max(0, int(initial_next_update_id)), now),
+                assert row is not None
+                cur_chat = str(row["chat_id"] or "")
+                cur_cfg_chat = str(row["config_chat_id"] or "")
+                cur_owner = str(row["owner_user_id"] or "")
+                cur_cfg_owner = str(row["config_owner_user_id"] or "")
+                if cur_cfg_chat and req_chat and req_chat != cur_cfg_chat:
+                    raise ConflictError(
+                        "telegram_chat_pinned_in_config",
+                        "TELEGRAM_CHAT is pinned in telegram.conf; edit telegram.conf to change destination chat",
                     )
-                elif not bool(row["chat_locked"]) and not str(row["chat_id"] or ""):
-                    next_upd = max(int(row["next_update_id"] or 0), int(initial_next_update_id))
+                if cur_cfg_owner and req_owner and req_owner != cur_cfg_owner:
+                    raise ConflictError(
+                        "telegram_owner_pinned_in_config",
+                        "TELEGRAM_OWNER_ID is pinned in telegram.conf; edit telegram.conf to change owner_user_id",
+                    )
+                next_chat = cur_cfg_chat or req_chat or cur_chat
+                eff_req_owner = req_owner or (req_chat if req_chat.isdigit() else "")
+                next_owner = cur_cfg_owner or eff_req_owner or cur_owner
+                next_locked = bool(next_chat)
+                changed_chat = next_chat != cur_chat
+                new_pair = secrets.token_hex(5)
+                conn.execute(
+                    """
+                    UPDATE telegram_bot_state
+                    SET chat_id = ?,
+                        chat_locked = ?,
+                        owner_user_id = ?,
+                        pair_code = ?,
+                        active_message_id = CASE WHEN ? THEN NULL ELSE active_message_id END,
+                        pending_finalize_message_id = CASE WHEN ? THEN NULL ELSE pending_finalize_message_id END,
+                        last_rendered_hash = CASE WHEN ? THEN '' ELSE last_rendered_hash END,
+                        updated_at = ?
+                    WHERE bot_id = ?
+                    """,
+                    (
+                        next_chat,
+                        1 if next_locked else 0,
+                        next_owner,
+                        new_pair,
+                        1 if changed_chat else 0,
+                        1 if changed_chat else 0,
+                        1 if changed_chat else 0,
+                        now,
+                        clean_bot,
+                    ),
+                )
+                if next_locked:
                     conn.execute(
-                        """
-                        UPDATE telegram_bot_state
-                        SET chat_id = ?, chat_locked = 1, next_update_id = ?, updated_at = ?
-                        WHERE bot_id = ?
-                        """,
-                        (clean_chat, next_upd, now, clean_bot),
+                        "DELETE FROM telegram_pending_candidates WHERE bot_id = ?",
+                        (clean_bot,),
                     )
                 out_row = conn.execute(
                     "SELECT * FROM telegram_bot_state WHERE bot_id = ?",
@@ -11280,13 +11660,14 @@ class ReviewStore:
                 assert out_row is not None
                 out = self._telegram_bot_state_row_to_dict(out_row)
                 conn.execute("COMMIT")
-                return out
             except Exception:
                 if conn.in_transaction:
                     conn.execute("ROLLBACK")
                 raise
             finally:
                 conn.close()
+        self.notify_all()
+        return out
 
     def list_telegram_events_since(
         self,
@@ -11362,6 +11743,7 @@ class ReviewStore:
             ).fetchone()
             if row is None:
                 return None
+            keys = row.keys()
             return {
                 "bot_id": str(row["bot_id"]),
                 "chat_id": str(row["chat_id"]),
@@ -11374,6 +11756,8 @@ class ReviewStore:
                 "options": [str(x) for x in _safe_json_list(row["options_json"])],
                 "recommendation": str(row["recommendation"] or ""),
                 "header_html": str(row["header_html"] or ""),
+                "is_deleted": bool(row["is_deleted"]) if "is_deleted" in keys else False,
+                "needs_finalize": bool(row["needs_finalize"]) if "needs_finalize" in keys else False,
                 "created_at": float(row["created_at"]),
             }
 
@@ -11395,6 +11779,7 @@ class ReviewStore:
                   AND room_id = ?
                   AND ask_turn_seq = ?
                   AND ask_role = ?
+                  AND COALESCE(is_deleted, 0) = 0
                 LIMIT 1
                 """,
                 (
@@ -11406,6 +11791,34 @@ class ReviewStore:
                 ),
             ).fetchone()
             return row is not None
+
+    def record_telegram_stall_alert(
+        self,
+        bot_id: str,
+        target_key: str,
+        episode_anchor_ts: float,
+        event_seq: int = 0,
+    ) -> None:
+        now = self._clock()
+        with self._cond:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO telegram_stall_alerts (
+                        bot_id, target_key, episode_anchor_ts, event_seq, alerted_at
+                    ) VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (str(bot_id).strip(), str(target_key), round(float(episode_anchor_ts), 3), int(event_seq), now),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
 
     def is_telegram_stall_episode_alerted(
         self,
@@ -11456,8 +11869,9 @@ class ReviewStore:
                     """
                     INSERT OR REPLACE INTO telegram_message_targets (
                         bot_id, chat_id, message_id, target_kind, project_id, room_id,
-                        ask_turn_seq, ask_role, options_json, recommendation, header_html, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ask_turn_seq, ask_role, options_json, recommendation, header_html,
+                        is_deleted, needs_finalize, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)
                     """,
                     (
                         clean_bot,
@@ -11494,28 +11908,39 @@ class ReviewStore:
                     if cand_prev != msg_id_int:
                         prev_active = cand_prev
                 if make_active_board:
+                    if prev_active is not None:
+                        conn.execute(
+                            """
+                            UPDATE telegram_message_targets
+                            SET needs_finalize = 1
+                            WHERE bot_id = ? AND chat_id = ? AND message_id = ?
+                              AND COALESCE(is_deleted, 0) = 0
+                            """,
+                            (clean_bot, clean_chat, prev_active),
+                        )
                     if st_row is None:
                         conn.execute(
                             """
                             INSERT INTO telegram_bot_state (
-                                bot_id, chat_id, chat_locked, active_message_id, pending_finalize_message_id,
+                                bot_id, chat_id, config_chat_id, chat_locked,
+                                owner_user_id, config_owner_user_id, pair_code,
+                                active_message_id, pending_finalize_message_id,
                                 last_rendered_hash, last_edit_at, last_event_seq, next_update_id, avatar_hash, updated_at
-                            ) VALUES (?, ?, 1, ?, NULL, ?, ?, ?, 0, '', ?)
+                            ) VALUES (?, ?, '', 1, '', '', ?, ?, NULL, ?, ?, ?, 0, '', ?)
                             """,
-                            (clean_bot, clean_chat, msg_id_int, rendered_hash, now, int(last_event_seq), now),
+                            (
+                                clean_bot,
+                                clean_chat,
+                                secrets.token_hex(5),
+                                msg_id_int,
+                                rendered_hash,
+                                now,
+                                int(last_event_seq),
+                                now,
+                            ),
                         )
                     else:
                         next_seq = max(int(st_row["last_event_seq"] or 0), int(last_event_seq))
-                        eff_pending_prev = (
-                            prev_active
-                            if prev_active is not None
-                            else (
-                                int(st_row["pending_finalize_message_id"])
-                                if st_row["pending_finalize_message_id"] is not None
-                                and int(st_row["pending_finalize_message_id"]) != msg_id_int
-                                else None
-                            )
-                        )
                         conn.execute(
                             """
                             UPDATE telegram_bot_state
@@ -11529,7 +11954,7 @@ class ReviewStore:
                             """,
                             (
                                 msg_id_int,
-                                eff_pending_prev,
+                                prev_active,
                                 rendered_hash,
                                 now,
                                 next_seq,
@@ -11537,6 +11962,15 @@ class ReviewStore:
                                 clean_bot,
                             ),
                         )
+                elif st_row is not None and int(last_event_seq) > int(st_row["last_event_seq"] or 0):
+                    conn.execute(
+                        """
+                        UPDATE telegram_bot_state
+                        SET last_event_seq = MAX(last_event_seq, ?), updated_at = ?
+                        WHERE bot_id = ?
+                        """,
+                        (int(last_event_seq), now, clean_bot),
+                    )
                 out_row = conn.execute(
                     "SELECT * FROM telegram_bot_state WHERE bot_id = ?",
                     (clean_bot,),
@@ -11552,11 +11986,81 @@ class ReviewStore:
             finally:
                 conn.close()
 
-    def clear_telegram_pending_finalize(
+    def list_telegram_unfinalized_targets(
         self,
         bot_id: str,
+        chat_id: str,
+        exclude_message_id: int | None = None,
+    ) -> list[dict[str, Any]]:
+        clean_bot = str(bot_id).strip()
+        clean_chat = str(chat_id).strip()
+        with self._read_tx() as conn:
+            st_row = conn.execute(
+                "SELECT pending_finalize_message_id, active_message_id FROM telegram_bot_state WHERE bot_id = ?",
+                (clean_bot,),
+            ).fetchone()
+            eff_excl = (
+                int(exclude_message_id)
+                if exclude_message_id is not None
+                else (
+                    int(st_row["active_message_id"])
+                    if st_row is not None and st_row["active_message_id"] is not None
+                    else -1
+                )
+            )
+            rows = conn.execute(
+                """
+                SELECT message_id, header_html
+                FROM telegram_message_targets
+                WHERE bot_id = ?
+                  AND chat_id = ?
+                  AND COALESCE(needs_finalize, 0) = 1
+                  AND COALESCE(is_deleted, 0) = 0
+                  AND message_id != ?
+                ORDER BY message_id ASC
+                """,
+                (clean_bot, clean_chat, eff_excl),
+            ).fetchall()
+            out = [
+                {"message_id": int(r["message_id"]), "header_html": str(r["header_html"] or "")}
+                for r in rows
+            ]
+            seen_ids = {item["message_id"] for item in out}
+            if (
+                st_row is not None
+                and st_row["pending_finalize_message_id"] is not None
+                and int(st_row["pending_finalize_message_id"]) != eff_excl
+                and int(st_row["pending_finalize_message_id"]) not in seen_ids
+            ):
+                legacy_mid = int(st_row["pending_finalize_message_id"])
+                l_row = conn.execute(
+                    """
+                    SELECT header_html, COALESCE(is_deleted, 0) AS del_flag
+                    FROM telegram_message_targets
+                    WHERE bot_id = ? AND chat_id = ? AND message_id = ?
+                    """,
+                    (clean_bot, clean_chat, legacy_mid),
+                ).fetchone()
+                if l_row is None or not bool(l_row["del_flag"]):
+                    out.append(
+                        {
+                            "message_id": legacy_mid,
+                            "header_html": str(l_row["header_html"] or "") if l_row is not None else "",
+                        }
+                    )
+            return out
+
+    def mark_telegram_target_finalized(
+        self,
+        bot_id: str,
+        chat_id: str,
         finalized_message_id: int,
+        *,
+        is_deleted: bool = False,
     ) -> None:
+        clean_bot = str(bot_id).strip()
+        clean_chat = str(chat_id).strip()
+        mid_int = int(finalized_message_id)
         now = self._clock()
         with self._cond:
             conn = self._connect()
@@ -11564,11 +12068,24 @@ class ReviewStore:
                 conn.execute("BEGIN IMMEDIATE")
                 conn.execute(
                     """
-                    UPDATE telegram_bot_state
-                    SET pending_finalize_message_id = NULL, updated_at = ?
-                    WHERE bot_id = ? AND pending_finalize_message_id = ?
+                    UPDATE telegram_message_targets
+                    SET needs_finalize = 0,
+                        is_deleted = CASE WHEN ? THEN 1 ELSE COALESCE(is_deleted, 0) END
+                    WHERE bot_id = ? AND chat_id = ? AND message_id = ?
                     """,
-                    (now, str(bot_id).strip(), int(finalized_message_id)),
+                    (1 if is_deleted else 0, clean_bot, clean_chat, mid_int),
+                )
+                conn.execute(
+                    """
+                    UPDATE telegram_bot_state
+                    SET pending_finalize_message_id = CASE
+                            WHEN pending_finalize_message_id = ? THEN NULL
+                            ELSE pending_finalize_message_id
+                        END,
+                        updated_at = ?
+                    WHERE bot_id = ?
+                    """,
+                    (mid_int, now, clean_bot),
                 )
                 conn.execute("COMMIT")
             except Exception:
@@ -11577,6 +12094,19 @@ class ReviewStore:
                 raise
             finally:
                 conn.close()
+
+    def clear_telegram_pending_finalize(
+        self,
+        bot_id: str,
+        finalized_message_id: int,
+    ) -> None:
+        st = self.get_or_init_telegram_bot_state(bot_id)
+        self.mark_telegram_target_finalized(
+            bot_id,
+            str(st.get("chat_id") or ""),
+            finalized_message_id,
+            is_deleted=False,
+        )
 
     def record_telegram_board_edit(
         self,
@@ -11645,12 +12175,34 @@ class ReviewStore:
         bot_id: str,
         lost_message_id: int,
         last_event_seq: int | None = None,
+        *,
+        chat_id: str = "",
     ) -> None:
+        clean_bot = str(bot_id).strip()
+        clean_chat = str(chat_id or "").strip()
+        mid_int = int(lost_message_id)
         now = self._clock()
         with self._cond:
             conn = self._connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                eff_chat = clean_chat
+                if not eff_chat:
+                    st_r = conn.execute(
+                        "SELECT chat_id FROM telegram_bot_state WHERE bot_id = ?",
+                        (clean_bot,),
+                    ).fetchone()
+                    if st_r is not None:
+                        eff_chat = str(st_r["chat_id"] or "")
+                if eff_chat:
+                    conn.execute(
+                        """
+                        UPDATE telegram_message_targets
+                        SET is_deleted = 1, needs_finalize = 0
+                        WHERE bot_id = ? AND chat_id = ? AND message_id = ?
+                        """,
+                        (clean_bot, eff_chat, mid_int),
+                    )
                 if last_event_seq is not None:
                     conn.execute(
                         """
@@ -11662,11 +12214,11 @@ class ReviewStore:
                         WHERE bot_id = ?
                         """,
                         (
-                            int(lost_message_id),
-                            int(lost_message_id),
+                            mid_int,
+                            mid_int,
                             int(last_event_seq),
                             now,
-                            str(bot_id).strip(),
+                            clean_bot,
                         ),
                     )
                 else:
@@ -11676,7 +12228,7 @@ class ReviewStore:
                         SET active_message_id = NULL, last_rendered_hash = '', updated_at = ?
                         WHERE bot_id = ? AND active_message_id = ?
                         """,
-                        (now, str(bot_id).strip(), int(lost_message_id)),
+                        (now, clean_bot, mid_int),
                     )
                 conn.execute("COMMIT")
             except Exception:
@@ -11716,10 +12268,12 @@ class ReviewStore:
         update_id: int,
         update_obj: Mapping[str, Any],
         has_configured_chat: bool = False,
+        configured_owner_user_id: str = "",
     ) -> dict[str, Any]:
         """Atomically process one Telegram incoming update and advance `next_update_id` in the same SQLite commit."""
         clean_bot = str(bot_id).strip()
         clean_allowed = str(allowed_chat_id).strip()
+        clean_cfg_owner = str(configured_owner_user_id or "").strip()
         upd_int = int(update_id)
         now = self._clock()
         recorded_op = False
@@ -11740,6 +12294,24 @@ class ReviewStore:
                     conn.execute("COMMIT")
                     return {"status": "already_processed", "update_id": upd_int}
 
+                cur_locked = bool(st_row["chat_locked"]) if st_row is not None else bool(clean_allowed)
+                cur_chat = str(st_row["chat_id"] or "") if st_row is not None else clean_allowed
+                eff_allowed = cur_chat if cur_locked else ""
+                cur_owner = (
+                    str(st_row["owner_user_id"] or "")
+                    if (st_row is not None and "owner_user_id" in st_row.keys())
+                    else ""
+                )
+                if clean_cfg_owner:
+                    cur_owner = clean_cfg_owner
+                elif not cur_owner and eff_allowed and eff_allowed.isdigit():
+                    cur_owner = eff_allowed
+                cur_pair_code = (
+                    str(st_row["pair_code"] or "")
+                    if (st_row is not None and "pair_code" in st_row.keys())
+                    else ""
+                )
+
                 def _advance_offset_in_tx() -> None:
                     if st_row is None:
                         max_ev = conn.execute(
@@ -11749,14 +12321,20 @@ class ReviewStore:
                         conn.execute(
                             """
                             INSERT INTO telegram_bot_state (
-                                bot_id, chat_id, chat_locked, active_message_id, pending_finalize_message_id,
+                                bot_id, chat_id, config_chat_id, chat_locked,
+                                owner_user_id, config_owner_user_id, pair_code,
+                                active_message_id, pending_finalize_message_id,
                                 last_rendered_hash, last_edit_at, last_event_seq, next_update_id, avatar_hash, updated_at
-                            ) VALUES (?, ?, ?, NULL, NULL, '', 0, ?, ?, '', ?)
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, '', 0, ?, ?, '', ?)
                             """,
                             (
                                 clean_bot,
                                 clean_allowed,
+                                clean_allowed if has_configured_chat else "",
                                 1 if clean_allowed else 0,
+                                cur_owner,
+                                clean_cfg_owner,
+                                secrets.token_hex(5),
                                 init_seq,
                                 upd_int + 1,
                                 now,
@@ -11772,29 +12350,72 @@ class ReviewStore:
                             (upd_int + 1, now, clean_bot),
                         )
 
-                if not isinstance(msg_obj, Mapping) or not clean_allowed:
+                def _extract_human_sender(src_obj: Mapping[str, Any] | None) -> tuple[str, str]:
+                    if not isinstance(src_obj, Mapping):
+                        return "", ""
+                    f_obj = src_obj.get("from")
+                    if not isinstance(f_obj, Mapping) or f_obj.get("is_bot") or f_obj.get("id") is None:
+                        return "", ""
+                    uid = str(f_obj["id"]).strip()
+                    if not uid.isdigit():
+                        return "", ""
+                    uname = str(f_obj.get("username") or "").strip()
+                    fname = " ".join(
+                        p
+                        for p in (
+                            str(f_obj.get("first_name") or "").strip(),
+                            str(f_obj.get("last_name") or "").strip(),
+                        )
+                        if p
+                    )
+                    lbl = fname or (f"@{uname}" if uname else uid)
+                    if fname and uname:
+                        lbl = f"{fname} (@{uname})"
+                    return uid, lbl
+
+                def _extract_chat_meta(c_obj: Mapping[str, Any] | None) -> tuple[str, str, str]:
+                    if not isinstance(c_obj, Mapping) or c_obj.get("id") is None:
+                        return "", "", ""
+                    cid = str(c_obj["id"]).strip()
+                    ctype = str(c_obj.get("type") or "").strip().lower()
+                    ctitle = str(c_obj.get("title") or "").strip()
+                    uname = str(c_obj.get("username") or "").strip()
+                    if not ctitle:
+                        ctitle = " ".join(
+                            p
+                            for p in (
+                                str(c_obj.get("first_name") or "").strip(),
+                                str(c_obj.get("last_name") or "").strip(),
+                            )
+                            if p
+                        )
+                    if uname and f"@{uname}" not in ctitle:
+                        ctitle = f"{ctitle} (@{uname})".strip()
+                    return cid, ctype, ctitle or cid
+
+                # 1. Handle my_chat_member updates (candidate recording when unbound, or owner-authenticated channel migration).
+                if not isinstance(msg_obj, Mapping):
                     mcm_obj = update_obj.get("my_chat_member")
-                    if (
-                        not has_configured_chat
-                        and clean_allowed
-                        and clean_allowed.isdigit()
-                        and isinstance(mcm_obj, Mapping)
-                    ):
-                        m_from = mcm_obj.get("from")
-                        m_chat = mcm_obj.get("chat")
+                    if isinstance(mcm_obj, Mapping):
+                        m_uid, m_ulbl = _extract_human_sender(mcm_obj)
+                        m_cid, m_ctype, m_ctitle = _extract_chat_meta(
+                            mcm_obj.get("chat") if isinstance(mcm_obj.get("chat"), Mapping) else None
+                        )
                         m_new = mcm_obj.get("new_chat_member")
+                        m_status = (
+                            str(m_new.get("status") or "").strip().lower()
+                            if isinstance(m_new, Mapping)
+                            else ""
+                        )
                         if (
-                            isinstance(m_from, Mapping)
-                            and not m_from.get("is_bot")
-                            and str(m_from.get("id") or "").strip() == clean_allowed
-                            and isinstance(m_chat, Mapping)
-                            and m_chat.get("id") is not None
-                            and str(m_chat.get("type") or "").strip().lower()
-                            in ("channel", "supergroup", "group")
-                            and isinstance(m_new, Mapping)
-                            and str(m_new.get("status") or "").strip().lower() == "administrator"
+                            cur_locked
+                            and not has_configured_chat
+                            and cur_owner
+                            and m_uid == cur_owner
+                            and m_cid
+                            and m_ctype in ("channel", "supergroup", "group")
+                            and m_status == "administrator"
                         ):
-                            new_chan_id = str(m_chat["id"]).strip()
                             conn.execute(
                                 """
                                 UPDATE telegram_bot_state
@@ -11807,55 +12428,244 @@ class ReviewStore:
                                     updated_at = ?
                                 WHERE bot_id = ?
                                 """,
-                                (new_chan_id, upd_int + 1, now, clean_bot),
+                                (m_cid, upd_int + 1, now, clean_bot),
                             )
                             conn.execute("COMMIT")
                             return {
                                 "status": "migrated_to_channel",
-                                "chat_id": new_chan_id,
+                                "chat_id": m_cid,
+                                "owner_user_id": cur_owner,
                                 "update_id": upd_int,
                             }
+                        if not cur_locked and m_cid:
+                            if m_status in ("left", "kicked"):
+                                conn.execute(
+                                    "DELETE FROM telegram_pending_candidates WHERE bot_id = ? AND chat_id = ?",
+                                    (clean_bot, m_cid),
+                                )
+                            elif m_status in ("administrator", "member"):
+                                conn.execute(
+                                    """
+                                    INSERT OR REPLACE INTO telegram_pending_candidates (
+                                        bot_id, chat_id, chat_type, chat_title, from_user_id, from_label, seen_at
+                                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                                    """,
+                                    (clean_bot, m_cid, m_ctype, m_ctitle[:160], m_uid, m_ulbl[:160], now),
+                                )
+                            _advance_offset_in_tx()
+                            conn.execute("COMMIT")
+                            return {"status": "recorded_pending_candidate", "update_id": upd_int}
                     _advance_offset_in_tx()
                     conn.execute("COMMIT")
                     return {"status": "ignored_non_message", "update_id": upd_int}
 
                 chat_obj = msg_obj.get("chat")
-                if not isinstance(chat_obj, Mapping) or chat_obj.get("id") is None:
+                incoming_chat_id, incoming_chat_type, incoming_chat_title = _extract_chat_meta(
+                    chat_obj if isinstance(chat_obj, Mapping) else None
+                )
+                if not incoming_chat_id:
                     _advance_offset_in_tx()
                     conn.execute("COMMIT")
                     return {"status": "ignored_non_message", "update_id": upd_int}
 
-                incoming_chat_id = str(chat_obj.get("id")).strip()
-                incoming_chat_type = str(chat_obj.get("type") or "").strip().lower()
-                incoming_username = str(chat_obj.get("username") or "").strip()
-                chat_matches = incoming_chat_id == clean_allowed or (
-                    clean_allowed.startswith("@")
-                    and bool(incoming_username)
-                    and f"@{incoming_username}".lower() == clean_allowed.lower()
+                sender_uid, sender_label = _extract_human_sender(msg_obj)
+                incoming_username = (
+                    str(chat_obj.get("username") or "").strip()
+                    if isinstance(chat_obj, Mapping)
+                    else ""
                 )
-                if not chat_matches:
+                raw_text = msg_obj.get("text")
+                trimmed_text = raw_text.strip() if isinstance(raw_text, str) else ""
+
+                # 2. Trusted one-time `/bind <code>` pairing from Web UI / local CLI.
+                m_bind = re.match(
+                    r"^/bind(?:@[A-Za-z0-9_]+)?\s+([A-Za-z0-9_-]{4,64})\s*$",
+                    trimmed_text,
+                    flags=re.IGNORECASE,
+                )
+                if m_bind is not None and cur_pair_code:
+                    submitted_code = m_bind.group(1).strip()
+                    if secrets.compare_digest(submitted_code.lower(), cur_pair_code.lower()):
+                        next_chat_b = cur_chat if has_configured_chat else incoming_chat_id
+                        next_owner_b = (
+                            clean_cfg_owner
+                            or sender_uid
+                            or (incoming_chat_id if incoming_chat_type == "private" and incoming_chat_id.isdigit() else "")
+                            or cur_owner
+                        )
+                        changed_b = next_chat_b != cur_chat
+                        rotated_pair = secrets.token_hex(5)
+                        if st_row is None:
+                            max_ev = conn.execute(
+                                "SELECT COALESCE(MAX(event_seq), 0) AS m FROM room_events"
+                            ).fetchone()
+                            init_seq = int(max_ev["m"]) if max_ev is not None else 0
+                            conn.execute(
+                                """
+                                INSERT INTO telegram_bot_state (
+                                    bot_id, chat_id, config_chat_id, chat_locked,
+                                    owner_user_id, config_owner_user_id, pair_code,
+                                    active_message_id, pending_finalize_message_id,
+                                    last_rendered_hash, last_edit_at, last_event_seq, next_update_id, avatar_hash, updated_at
+                                ) VALUES (?, ?, ?, 1, ?, ?, ?, NULL, NULL, '', 0, ?, ?, '', ?)
+                                """,
+                                (
+                                    clean_bot,
+                                    next_chat_b,
+                                    clean_allowed if has_configured_chat else "",
+                                    next_owner_b,
+                                    clean_cfg_owner,
+                                    rotated_pair,
+                                    init_seq,
+                                    upd_int + 1,
+                                    now,
+                                ),
+                            )
+                        else:
+                            conn.execute(
+                                """
+                                UPDATE telegram_bot_state
+                                SET chat_id = ?,
+                                    chat_locked = 1,
+                                    owner_user_id = ?,
+                                    pair_code = ?,
+                                    active_message_id = CASE WHEN ? THEN NULL ELSE active_message_id END,
+                                    pending_finalize_message_id = CASE WHEN ? THEN NULL ELSE pending_finalize_message_id END,
+                                    last_rendered_hash = CASE WHEN ? THEN '' ELSE last_rendered_hash END,
+                                    next_update_id = MAX(next_update_id, ?),
+                                    updated_at = ?
+                                WHERE bot_id = ?
+                                """,
+                                (
+                                    next_chat_b,
+                                    next_owner_b,
+                                    rotated_pair,
+                                    1 if changed_b else 0,
+                                    1 if changed_b else 0,
+                                    1 if changed_b else 0,
+                                    upd_int + 1,
+                                    now,
+                                    clean_bot,
+                                ),
+                            )
+                        conn.execute(
+                            "DELETE FROM telegram_pending_candidates WHERE bot_id = ?",
+                            (clean_bot,),
+                        )
+                        conn.execute("COMMIT")
+                        return {
+                            "status": "bound_via_code",
+                            "chat_id": next_chat_b,
+                            "owner_user_id": next_owner_b,
+                            "update_id": upd_int,
+                        }
+
+                # 3. Until destination chat is confirmed, record candidate only and send zero project data.
+                if not cur_locked or not eff_allowed:
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO telegram_pending_candidates (
+                            bot_id, chat_id, chat_type, chat_title, from_user_id, from_label, seen_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            clean_bot,
+                            incoming_chat_id,
+                            incoming_chat_type,
+                            incoming_chat_title[:160],
+                            sender_uid,
+                            sender_label[:160],
+                            now,
+                        ),
+                    )
+                    _advance_offset_in_tx()
+                    conn.execute("COMMIT")
+                    return {"status": "recorded_pending_candidate", "update_id": upd_int}
+
+                chat_matches_publish = incoming_chat_id == eff_allowed or (
+                    eff_allowed.startswith("@")
+                    and bool(incoming_username)
+                    and f"@{incoming_username}".lower() == eff_allowed.lower()
+                )
+                if (
+                    chat_matches_publish
+                    and not eff_allowed.startswith("-")
+                    and not eff_allowed.startswith("@")
+                    and incoming_chat_type
+                    and incoming_chat_type != "private"
+                ):
+                    chat_matches_publish = False
+                chat_matches_owner_dm = bool(
+                    cur_owner
+                    and incoming_chat_type == "private"
+                    and incoming_chat_id == cur_owner
+                )
+                if not (chat_matches_publish or chat_matches_owner_dm):
+                    if not cur_owner and sender_uid and incoming_chat_type in ("private", "group", "supergroup"):
+                        conn.execute(
+                            """
+                            INSERT OR REPLACE INTO telegram_pending_candidates (
+                                bot_id, chat_id, chat_type, chat_title, from_user_id, from_label, seen_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                clean_bot,
+                                incoming_chat_id,
+                                incoming_chat_type,
+                                incoming_chat_title[:160],
+                                sender_uid,
+                                sender_label[:160],
+                                now,
+                            ),
+                        )
+                        _advance_offset_in_tx()
+                        conn.execute("COMMIT")
+                        return {"status": "recorded_pending_candidate", "update_id": upd_int}
                     _advance_offset_in_tx()
                     conn.execute("COMMIT")
                     return {"status": "ignored_unauthorized", "update_id": upd_int}
-                if not clean_allowed.startswith("-") and not clean_allowed.startswith("@"):
-                    if incoming_chat_type and incoming_chat_type != "private":
-                        _advance_offset_in_tx()
-                        conn.execute("COMMIT")
-                        return {"status": "ignored_unauthorized", "update_id": upd_int}
 
-                raw_text = msg_obj.get("text")
-                if not isinstance(raw_text, str) or not raw_text.strip():
+                if not trimmed_text:
                     _advance_offset_in_tx()
                     conn.execute("COMMIT")
                     return {"status": "ignored_empty_text", "update_id": upd_int}
 
-                trimmed_text = raw_text.strip()
                 first_tok = trimmed_text.split()[0].lower()
                 cmd_base = first_tok.split("@", 1)[0]
                 if cmd_base in ("/status", "/start"):
+                    if (
+                        incoming_chat_type in ("group", "supergroup")
+                        and cur_owner
+                        and sender_uid != cur_owner
+                    ):
+                        _advance_offset_in_tx()
+                        conn.execute("COMMIT")
+                        return {"status": "ignored_unauthorized", "update_id": upd_int}
                     _advance_offset_in_tx()
                     conn.execute("COMMIT")
                     return {"status": "send_fresh_board", "update_id": upd_int}
+
+                # 4. Decision authority check: ONLY the confirmed human owner (`sender_uid == cur_owner`) may answer questions.
+                if not cur_owner:
+                    _advance_offset_in_tx()
+                    conn.execute("COMMIT")
+                    return {
+                        "status": "owner_not_bound",
+                        "update_id": upd_int,
+                        "reply_chat_id": incoming_chat_id,
+                    }
+                if not sender_uid:
+                    _advance_offset_in_tx()
+                    conn.execute("COMMIT")
+                    return {
+                        "status": "anonymous_sender_rejected",
+                        "update_id": upd_int,
+                        "reply_chat_id": incoming_chat_id,
+                    }
+                if sender_uid != cur_owner:
+                    _advance_offset_in_tx()
+                    conn.execute("COMMIT")
+                    return {"status": "ignored_unauthorized", "update_id": upd_int}
 
                 reply_obj = msg_obj.get("reply_to_message")
                 if not isinstance(reply_obj, Mapping) or reply_obj.get("message_id") is None:
@@ -11864,17 +12674,25 @@ class ReviewStore:
                     return {
                         "status": "hint_need_reply",
                         "update_id": upd_int,
+                        "reply_chat_id": incoming_chat_id,
                         "reply_to_incoming_id": msg_obj.get("message_id"),
                     }
 
                 reply_msg_id = int(reply_obj["message_id"])
-                trow = conn.execute(
-                    """
-                    SELECT * FROM telegram_message_targets
-                    WHERE bot_id = ? AND chat_id = ? AND message_id = ?
-                    """,
-                    (clean_bot, clean_allowed, reply_msg_id),
-                ).fetchone()
+                target_lookup_chats = [incoming_chat_id]
+                if chat_matches_publish and eff_allowed not in target_lookup_chats:
+                    target_lookup_chats.append(eff_allowed)
+                trow = None
+                for cand_tchat in target_lookup_chats:
+                    trow = conn.execute(
+                        """
+                        SELECT * FROM telegram_message_targets
+                        WHERE bot_id = ? AND chat_id = ? AND message_id = ?
+                        """,
+                        (clean_bot, cand_tchat, reply_msg_id),
+                    ).fetchone()
+                    if trow is not None:
+                        break
                 if (
                     trow is None
                     or str(trow["target_kind"]) != "ask_operator"
@@ -11886,6 +12704,7 @@ class ReviewStore:
                     return {
                         "status": "not_a_question",
                         "update_id": upd_int,
+                        "reply_chat_id": incoming_chat_id,
                         "reply_to_incoming_id": msg_obj.get("message_id"),
                     }
 
@@ -11910,6 +12729,7 @@ class ReviewStore:
                         "ask_turn_seq": ask_turn_seq,
                         "room_id": bound_room_id,
                         "project_id": bound_proj_id,
+                        "reply_chat_id": incoming_chat_id,
                         "reply_to_incoming_id": msg_obj.get("message_id"),
                     }
 
@@ -11933,6 +12753,7 @@ class ReviewStore:
                             "ask_turn_seq": ask_turn_seq,
                             "room_id": bound_room_id,
                             "project_id": eff_proj_id,
+                            "reply_chat_id": incoming_chat_id,
                             "reply_to_incoming_id": msg_obj.get("message_id"),
                         }
 
@@ -11948,6 +12769,7 @@ class ReviewStore:
                         "ask_turn_seq": ask_turn_seq,
                         "room_id": bound_room_id,
                         "project_id": eff_proj_id,
+                        "reply_chat_id": incoming_chat_id,
                         "reply_to_incoming_id": msg_obj.get("message_id"),
                     }
 
@@ -11955,31 +12777,35 @@ class ReviewStore:
                 resolved_text = trimmed_text
                 selected_option_idx: int | None = None
                 if saved_options:
-                    m_choice = re.match(
-                        r"^(\d{1,2})(?:[).:-](?:\s+(.*))?|\s+(.*)|$)",
-                        trimmed_text,
-                        flags=re.DOTALL,
+                    m_bare = re.fullmatch(r"(\d{1,2})", trimmed_text)
+                    m_pref = (
+                        None
+                        if m_bare is not None
+                        else re.fullmatch(r"(\d{1,2})[).:](?:\s+([\s\S]+))?", trimmed_text)
                     )
-                    if m_choice is not None:
-                        cand_idx = int(m_choice.group(1))
+                    if m_bare is not None or m_pref is not None:
+                        cand_idx = int(
+                            m_bare.group(1) if m_bare is not None else m_pref.group(1)  # type: ignore[union-attr]
+                        )
                         extra_note = (
-                            m_choice.group(2)
-                            if m_choice.group(2) is not None
-                            else (m_choice.group(3) or "")
-                        ).strip()
+                            ""
+                            if m_bare is not None
+                            else str(m_pref.group(2) or "").strip()  # type: ignore[union-attr]
+                        )
                         if 1 <= cand_idx <= len(saved_options):
                             selected_option_idx = cand_idx
                             opt_body = saved_options[cand_idx - 1]
                             resolved_text = f"Выбран вариант {cand_idx}: {opt_body}"
                             if extra_note:
                                 resolved_text += f"\nКомментарий оператора: {extra_note}"
-                        elif not extra_note:
+                        else:
                             _advance_offset_in_tx()
                             conn.execute("COMMIT")
                             return {
                                 "status": "invalid_option_index",
                                 "update_id": upd_int,
                                 "max_option": len(saved_options),
+                                "reply_chat_id": incoming_chat_id,
                                 "reply_to_incoming_id": msg_obj.get("message_id"),
                             }
 
@@ -12060,5 +12886,6 @@ class ReviewStore:
             "target_role": target_role_out,
             "selected_option_index": selected_option_idx,
             "resolved_text": resolved_text,
+            "reply_chat_id": incoming_chat_id,
             "reply_to_incoming_id": msg_obj.get("message_id"),
         }

@@ -3106,11 +3106,12 @@ def cmd_progress(args: argparse.Namespace) -> int:
                 "remaining_items": remaining_items,
                 "deferred_items": deferred_items,
                 "final_review": final_review_opt,
-                "wait_external": wait_external_opt,
                 "claim": claim,
                 "client": client_name,
                 "session": session_id,
             }
+            if wait_external_opt is not None:
+                p_prog_intent["wait_external"] = wait_external_opt
             req_id_p, journal_path_p, reused_prog_p = acquire_durable_request_id(
                 intent=p_prog_intent,
                 explicit_request_id=explicit_req_id,
@@ -3187,6 +3188,10 @@ def cmd_progress(args: argparse.Namespace) -> int:
         return 0
 
     room_id = target_id
+    if wait_external_opt is not None:
+        raise ValueError(
+            "--wait-external (wait_external) is only valid for between-review project progress, not a room"
+        )
     if expected_seq is None:
         expected_seq = load_observed_turn_seq(
             server_url, room_id, canonical_role, cfg_dir, session_id=session_id
