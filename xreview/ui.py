@@ -4191,7 +4191,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         };
       }
 
-      if (!proj.developer_client) {
+      if (!proj.developer_client && devWs === "waiting_pickup") {
         return {
           tone: projActSt === "stalled" ? "tone-op" : "tone-wait",
           hollowDot: projActSt !== "stalled",
@@ -6124,7 +6124,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
 
     async function submitTelegramBind(chatId, ownerUserId, bindKey) {
-      if (!chatId || !ownerUserId || bindingTelegramKey) return;
+      if ((!chatId && !ownerUserId) || bindingTelegramKey) return;
       bindingTelegramKey = bindKey;
       telegramBindError = "";
       render();
@@ -10585,12 +10585,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             waitCard.style.marginTop = "14px";
           }
           const projHasPlan = projectHasPlan(proj);
-          if (!proj.developer_client) {
+          const effDevWs = resolveEffectiveProjectDevState(proj);
+          const devLbl = proj.developer_client || "Автор";
+          if (!proj.developer_client && effDevWs === "waiting_pickup") {
             waitCard.textContent = "Связанные сессии ревью пока не открывались — подключи чаты автора и ревьюера по постоянной ссылке /p/" + proj.project_id + ".";
           } else if (!projHasPlan) {
-            waitCard.textContent = "Сессия № 1 ещё не открыта — " + proj.developer_client + " готовит план этапов, формальную цель и целевые артефакты.";
+            waitCard.textContent = "Сессия № 1 ещё не открыта — " + devLbl + " готовит план этапов, формальную цель и целевые артефакты.";
           } else {
-            waitCard.textContent = "Сессия № 1 ещё не открыта — автор (" + proj.developer_client + ") готовит согласование формальной цели, артефактов и точек ревью по ссылке /p/" + proj.project_id + ".";
+            waitCard.textContent = "Сессия № 1 ещё не открыта — автор (" + devLbl + ") готовит согласование формальной цели, артефактов и точек ревью по ссылке /p/" + proj.project_id + ".";
           }
           feedArea.appendChild(waitCard);
         }

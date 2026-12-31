@@ -5719,6 +5719,35 @@ class ReviewStore:
             view["operator_messages"] = [self._operator_msg_row_to_dict(r) for r in op_rows]
         return view
 
+    @staticmethod
+    def _reconstruct_room_operator_answer(
+        conn: sqlite3.Connection,
+        room_id: str,
+        ball: str,
+        turn_count: int,
+        max_op_msg_id: int,
+    ) -> tuple[bool, int | None, float | None]:
+        if ball not in ("operator_dev", "operator_rev") or max_op_msg_id <= 0 or not room_id:
+            return False, None, None
+        pause_owner_target = "author" if ball == "operator_dev" else "reviewer"
+        ans_row = conn.execute(
+            """
+            SELECT message_id, created_at
+            FROM operator_messages
+            WHERE room_id = ?
+              AND message_id <= ?
+              AND after_turn_seq = ?
+              AND COALESCE(message_kind, 'operator') = 'operator'
+              AND (CASE WHEN target_role = 'developer' THEN 'author' ELSE COALESCE(target_role, 'both') END) IN ('both', ?)
+            ORDER BY message_id DESC
+            LIMIT 1
+            """,
+            (room_id, int(max_op_msg_id), int(turn_count), pause_owner_target),
+        ).fetchone()
+        if ans_row is None:
+            return False, None, None
+        return True, int(ans_row["message_id"]), float(ans_row["created_at"])
+
     def _hydrate_historical_snapshot(
         self,
         conn: sqlite3.Connection,
@@ -5728,6 +5757,7 @@ class ReviewStore:
         need_defaults = (
             "last_operator_msg_id" not in snapshot
             or "latest_operator_message" not in snapshot
+            or "operator_answered" not in snapshot
             or "subtask" not in snapshot
             or "work_state" not in snapshot
             or "ball_claimed_at" not in snapshot
@@ -5755,6 +5785,20 @@ class ReviewStore:
                     patched["map_snapshot"] = ms_short
                 patched.setdefault("last_operator_msg_id", 0)
                 patched.setdefault("latest_operator_message", None)
+                if "operator_answered" not in patched or (
+                    patched.get("operator_answer_msg_id") is not None
+                    and int(patched["operator_answer_msg_id"]) > int(patched.get("last_operator_msg_id") or 0)
+                ):
+                    op_ans_s, op_ans_id_s, op_ans_at_s = self._reconstruct_room_operator_answer(
+                        conn,
+                        str(patched.get("room_id") or ""),
+                        str(patched.get("ball") or ""),
+                        int(patched.get("turn_count") or 0),
+                        int(patched.get("last_operator_msg_id") or 0),
+                    )
+                    patched["operator_answered"] = op_ans_s
+                    patched["operator_answer_msg_id"] = op_ans_id_s
+                    patched["operator_answer_at"] = op_ans_at_s
                 patched.setdefault("subtask", "")
                 patched.setdefault(
                     "work_state",
@@ -5888,6 +5932,20 @@ class ReviewStore:
                 None,
             )
         hydrated["last_operator_msg_id"] = historical_op_id
+        if "operator_answered" not in hydrated or (
+            hydrated.get("operator_answer_msg_id") is not None
+            and int(hydrated["operator_answer_msg_id"]) > historical_op_id
+        ):
+            op_ans_f, op_ans_id_f, op_ans_at_f = self._reconstruct_room_operator_answer(
+                conn,
+                str(room_id),
+                str(hydrated.get("ball") or ""),
+                historical_turn_count,
+                historical_op_id,
+            )
+            hydrated["operator_answered"] = op_ans_f
+            hydrated["operator_answer_msg_id"] = op_ans_id_f
+            hydrated["operator_answer_at"] = op_ans_at_f
         return self._refresh_replayed_room_live_meta(hydrated)
 
     def _refresh_replayed_room_live_meta(self, room_snap: dict[str, Any]) -> dict[str, Any]:
@@ -12004,12 +12062,17 @@ class ReviewStore:
                     "SELECT * FROM telegram_bot_state WHERE bot_id = ?",
                     (clean_bot,),
                 ).fetchone()
+                is_current_dest = (
+                    True
+                    if st_row is None
+                    else (bool(st_row["chat_locked"]) and str(st_row["chat_id"] or "") == clean_chat)
+                )
                 prev_active: int | None = None
-                if st_row is not None and st_row["active_message_id"] is not None:
+                if is_current_dest and st_row is not None and st_row["active_message_id"] is not None:
                     cand_prev = int(st_row["active_message_id"])
                     if cand_prev != msg_id_int:
                         prev_active = cand_prev
-                if make_active_board:
+                if make_active_board and is_current_dest:
                     if prev_active is not None:
                         conn.execute(
                             """
@@ -12043,6 +12106,11 @@ class ReviewStore:
                         )
                     else:
                         next_seq = max(int(st_row["last_event_seq"] or 0), int(last_event_seq))
+                        same_active = (
+                            st_row["active_message_id"] is not None
+                            and int(st_row["active_message_id"]) == msg_id_int
+                        )
+                        next_edit_at = float(st_row["last_edit_at"] or 0.0) if same_active else now
                         conn.execute(
                             """
                             UPDATE telegram_bot_state
@@ -12058,7 +12126,7 @@ class ReviewStore:
                                 msg_id_int,
                                 prev_active,
                                 rendered_hash,
-                                now,
+                                next_edit_at,
                                 next_seq,
                                 now,
                                 clean_bot,
@@ -12079,6 +12147,7 @@ class ReviewStore:
                 ).fetchone()
                 assert out_row is not None
                 out_state = self._telegram_bot_state_row_to_dict(out_row)
+                out_state["destination_changed"] = bool(make_active_board and not is_current_dest)
                 conn.execute("COMMIT")
                 return out_state
             except Exception:
@@ -12217,7 +12286,9 @@ class ReviewStore:
         message_id: int,
         rendered_hash: str,
         last_event_seq: int,
+        chat_id: str = "",
     ) -> None:
+        clean_chat = str(chat_id or "").strip()
         now = self._clock()
         with self._cond:
             conn = self._connect()
@@ -12226,15 +12297,25 @@ class ReviewStore:
                 conn.execute(
                     """
                     UPDATE telegram_bot_state
-                    SET last_rendered_hash = CASE WHEN active_message_id = ? THEN ? ELSE last_rendered_hash END,
-                        last_edit_at = CASE WHEN active_message_id = ? THEN ? ELSE last_edit_at END,
+                    SET last_rendered_hash = CASE
+                            WHEN (? = '' OR chat_id = ?) AND active_message_id = ? THEN ?
+                            ELSE last_rendered_hash
+                        END,
+                        last_edit_at = CASE
+                            WHEN (? = '' OR chat_id = ?) AND active_message_id = ? THEN ?
+                            ELSE last_edit_at
+                        END,
                         last_event_seq = MAX(last_event_seq, ?),
                         updated_at = ?
                     WHERE bot_id = ?
                     """,
                     (
+                        clean_chat,
+                        clean_chat,
                         int(message_id),
                         str(rendered_hash),
+                        clean_chat,
+                        clean_chat,
                         int(message_id),
                         now,
                         int(last_event_seq),
@@ -12309,14 +12390,24 @@ class ReviewStore:
                     conn.execute(
                         """
                         UPDATE telegram_bot_state
-                        SET active_message_id = CASE WHEN active_message_id = ? THEN NULL ELSE active_message_id END,
-                            last_rendered_hash = CASE WHEN active_message_id = ? THEN '' ELSE last_rendered_hash END,
+                        SET active_message_id = CASE
+                                WHEN (? = '' OR chat_id = ?) AND active_message_id = ? THEN NULL
+                                ELSE active_message_id
+                            END,
+                            last_rendered_hash = CASE
+                                WHEN (? = '' OR chat_id = ?) AND active_message_id = ? THEN ''
+                                ELSE last_rendered_hash
+                            END,
                             last_event_seq = MAX(last_event_seq, ?),
                             updated_at = ?
                         WHERE bot_id = ?
                         """,
                         (
+                            clean_chat,
+                            clean_chat,
                             mid_int,
+                            clean_chat,
+                            clean_chat,
                             mid_int,
                             int(last_event_seq),
                             now,
@@ -12328,9 +12419,9 @@ class ReviewStore:
                         """
                         UPDATE telegram_bot_state
                         SET active_message_id = NULL, last_rendered_hash = '', updated_at = ?
-                        WHERE bot_id = ? AND active_message_id = ?
+                        WHERE bot_id = ? AND active_message_id = ? AND (? = '' OR chat_id = ?)
                         """,
-                        (now, clean_bot, mid_int),
+                        (now, clean_bot, mid_int, clean_chat, clean_chat),
                     )
                 conn.execute("COMMIT")
             except Exception:
