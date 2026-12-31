@@ -17,7 +17,14 @@ from typing import Any
 from urllib.parse import urlparse
 import uuid
 
-from .client import ListenTimeoutError, OpponentTimeoutError, RemoteAPIError, ReviewClient
+from .client import (
+    ListenTimeoutError,
+    OpponentTimeoutError,
+    RemoteAPIError,
+    ReviewClient,
+    is_project_external_wait_holding,
+    is_room_ready_for_role,
+)
 from .store import ROLE_CHOICES, actionable_balls_for_role, normalize_role
 
 ROOM_URL_PATH_RE = re.compile(r"^/(?:r|api/rooms)/([A-Za-z0-9._-]{2,64})/?$")
@@ -296,6 +303,9 @@ START_PAYLOAD_KEYS = frozenset(
         "base_commit",
         "head_commit",
         "verification",
+        "options",
+        "question_options",
+        "recommendation",
         "current_stage",
         "subtask",
         "done_items",
@@ -370,6 +380,7 @@ PROGRESS_PAYLOAD_KEYS = frozenset(
         "remaining_items",
         "deferred_items",
         "final_review",
+        "wait_external",
         "claim",
         "client",
         "request_id",
@@ -412,6 +423,9 @@ SEND_PAYLOAD_KEYS = frozenset(
         "head_commit",
         "reviewed_commit",
         "verification",
+        "options",
+        "question_options",
+        "recommendation",
         "subtask",
         "current_stage",
         "done_items",
@@ -1589,20 +1603,80 @@ def _strip_empty_turn_version_fields(turn: dict[str, Any]) -> dict[str, Any]:
         k: v
         for k, v in turn.items()
         if not (
-            k in ("base_commit", "head_commit", "reviewed_commit", "verification")
+            k
+            in (
+                "base_commit",
+                "head_commit",
+                "reviewed_commit",
+                "verification",
+                "options",
+                "recommendation",
+            )
             and not v
         )
     }
 
 
+def _pick_opt_question_fields(
+    args: argparse.Namespace,
+    payload: dict[str, Any],
+) -> tuple[list[str] | None, str | None]:
+    cli_opts = getattr(args, "options", None)
+    has_pf_opts = "options" in payload and payload.get("options") is not None
+    has_pf_qopts = "question_options" in payload and payload.get("question_options") is not None
+    if has_pf_opts and has_pf_qopts and payload["options"] != payload["question_options"]:
+        raise ValueError("conflicting 'options' and 'question_options' in payload")
+    pf_opts_raw = payload.get("options") if has_pf_opts else (payload.get("question_options") if has_pf_qopts else None)
+    if cli_opts is not None and pf_opts_raw is not None:
+        raise ValueError("cannot combine --option CLI flags with payload 'options'")
+    options_out: list[str] | None = None
+    if cli_opts is not None:
+        options_out = [str(item) for item in cli_opts]
+    elif pf_opts_raw is not None:
+        if not isinstance(pf_opts_raw, list) or any(not isinstance(x, str) for x in pf_opts_raw):
+            raise ValueError("payload field 'options' must be a list of strings")
+        options_out = [str(item) for item in pf_opts_raw]
+
+    recommendation_out = _pick_opt_str(
+        getattr(args, "recommendation", None),
+        payload,
+        ("recommendation",),
+    )
+    return options_out, recommendation_out
+
+
+_COMPACT_ROOM_OMIT_KEYS = frozenset(
+    {
+        "turns",
+        "operator_messages",
+        "map_snapshot",
+        "findings",
+        "stall_threshold_sec",
+        "pickup_timeout_sec",
+        "server_now",
+        "silence_episode_anchor",
+        "cli_author_connected",
+        "cli_reviewer_connected",
+    }
+)
+
+
+def _strip_unused_room_pause_fields(out: dict[str, Any]) -> None:
+    if not out.get("operator_answered"):
+        out.pop("operator_answer_msg_id", None)
+        out.pop("operator_answer_at", None)
+    if not out.get("opponent_timed_out"):
+        out.pop("timeout_kind", None)
+        out.pop("timeout_waiting_role", None)
+        out.pop("timeout_message_id", None)
+        out.pop("timeout_message", None)
+
+
 def _compact_room_summary(room: Any) -> dict[str, Any] | None:
     if not isinstance(room, dict):
         return None
-    out = {
-        k: v
-        for k, v in room.items()
-        if k not in ("turns", "operator_messages", "map_snapshot", "findings")
-    }
+    out = {k: v for k, v in room.items() if k not in _COMPACT_ROOM_OMIT_KEYS}
+    _strip_unused_room_pause_fields(out)
     fs = out.get("findings_summary")
     if isinstance(fs, dict) and not int(fs.get("total") or 0):
         out.pop("findings_summary", None)
@@ -1623,7 +1697,20 @@ def _compact_room_summary(room: Any) -> dict[str, Any] | None:
 def _compact_primary_room(room: dict[str, Any]) -> dict[str, Any]:
     if not room.get("project_id"):
         return room
-    out = dict(room)
+    out = {
+        k: v
+        for k, v in room.items()
+        if k
+        not in (
+            "stall_threshold_sec",
+            "pickup_timeout_sec",
+            "server_now",
+            "silence_episode_anchor",
+            "cli_author_connected",
+            "cli_reviewer_connected",
+        )
+    }
+    _strip_unused_room_pause_fields(out)
     fs = out.get("findings_summary")
     if isinstance(fs, dict) and not int(fs.get("total") or 0):
         out.pop("findings_summary", None)
@@ -1649,7 +1736,19 @@ def _compact_primary_room(room: dict[str, Any]) -> dict[str, Any]:
 
 
 def _compact_project_view(project: dict[str, Any]) -> dict[str, Any]:
-    out = dict(project)
+    out = {
+        k: v
+        for k, v in project.items()
+        if k
+        not in (
+            "stall_threshold_sec",
+            "pickup_timeout_sec",
+            "server_now",
+            "silence_episode_anchor",
+            "cli_author_connected",
+            "cli_reviewer_connected",
+        )
+    }
     out["active_room"] = _compact_room_summary(project.get("active_room"))
     out["latest_room"] = _compact_room_summary(project.get("latest_room"))
     if isinstance(project.get("reviews"), list):
@@ -1681,6 +1780,8 @@ def _project_view_fields(
         "project_url": f"{server_url}/p/{project_id}",
         "state_version": project["state_version"],
         "phase": project["phase"],
+        "activity_state": project.get("activity_state"),
+        "ball_holder": project.get("ball_holder"),
         "operator_paused": bool(project.get("operator_paused", False)),
         "project": proj_out,
         "active_room": proj_out.get("active_room"),
@@ -1927,6 +2028,7 @@ def cmd_start(args: argparse.Namespace) -> int:
     base_commit = _pick_opt_str(getattr(args, "base_commit", None), payload, ("base_commit",))
     head_commit = _pick_opt_str(getattr(args, "head_commit", None), payload, ("head_commit",))
     verification = _pick_opt_str(getattr(args, "verification", None), payload, ("verification",))
+    ask_options, ask_recommendation = _pick_opt_question_fields(args, payload)
     current_stage = _pick_opt_str(getattr(args, "current_stage", None), payload, ("current_stage",))
     review_title = _pick_opt_str(getattr(args, "review_title", None), payload, ("review_title",))
     done_items = _pick_opt_str_list(
@@ -1974,9 +2076,11 @@ def cmd_start(args: argparse.Namespace) -> int:
         "fresh_request",
         default=False,
     )
-    claim = _pick_bool(args.claim, payload, "claim", default=True)
+    claim = _pick_bool(args.claim, payload, "claim", default=False)
     listen = _pick_bool(args.listen, payload, "listen", default=False)
     timeout = _pick_opt_float(args.timeout, payload, "timeout")
+    if (ask_options or ask_recommendation) and (action or "review") != "ask_operator":
+        raise ValueError("options and recommendation require --action ask_operator")
 
     # Branch 1: Open Review #N inside an existing project (`--project http://.../p/<id>`).
     if project_target is not None:
@@ -2043,6 +2147,10 @@ def cmd_start(args: argparse.Namespace) -> int:
             rev_intent["head_commit"] = head_commit
         if verification is not None:
             rev_intent["verification"] = verification
+        if ask_options is not None:
+            rev_intent["options"] = ask_options
+        if ask_recommendation is not None:
+            rev_intent["recommendation"] = ask_recommendation
         req_id, journal_path, reused_rev_j = acquire_durable_request_id(
             intent=rev_intent,
             explicit_request_id=explicit_req_id,
@@ -2076,6 +2184,8 @@ def cmd_start(args: argparse.Namespace) -> int:
                 base_commit=base_commit,
                 head_commit=head_commit,
                 verification=verification,
+                options=ask_options,
+                recommendation=ask_recommendation,
                 current_stage=current_stage,
                 subtask=subtask,
                 title=opt_title,
@@ -2118,8 +2228,6 @@ def cmd_start(args: argparse.Namespace) -> int:
         clear_durable_request_id(journal_path)
 
         if not listen:
-            return 0
-        if eff_action == "ask_operator" and not replayed_rev:
             return 0
         try:
             outcome = client.listen_for_project(
@@ -2185,9 +2293,12 @@ def cmd_start(args: argparse.Namespace) -> int:
                 "summary_next": next_step,
                 "details": details_text,
             }
-        elif any(v is not None for v in (findings, base_commit, head_commit, verification)):
+        elif any(
+            v is not None
+            for v in (findings, base_commit, head_commit, verification, ask_options, ask_recommendation)
+        ):
             raise ValueError(
-                "--summary and --next (an initial review turn) are required when passing findings or commit/verification fields to 'start'"
+                "--summary and --next (an initial review turn) are required when passing findings, options, or commit/verification fields to 'start'"
             )
 
         proj_intent: dict[str, Any] = {
@@ -2225,6 +2336,10 @@ def cmd_start(args: argparse.Namespace) -> int:
             proj_intent["head_commit"] = head_commit
         if verification is not None:
             proj_intent["verification"] = verification
+        if ask_options is not None:
+            proj_intent["options"] = ask_options
+        if ask_recommendation is not None:
+            proj_intent["recommendation"] = ask_recommendation
         req_id, journal_path, reused_proj_j = acquire_durable_request_id(
             intent=proj_intent,
             explicit_request_id=explicit_req_id,
@@ -2254,6 +2369,8 @@ def cmd_start(args: argparse.Namespace) -> int:
                 base_commit=base_commit,
                 head_commit=head_commit,
                 verification=verification,
+                options=ask_options,
+                recommendation=ask_recommendation,
                 current_stage=current_stage,
                 subtask=subtask,
                 developer_client=eff_client,
@@ -2311,8 +2428,6 @@ def cmd_start(args: argparse.Namespace) -> int:
         clear_durable_request_id(journal_path)
 
         if not listen or initial_turn_proj is None or not isinstance(init_r, dict):
-            return 0
-        if initial_turn_proj["action"] == "ask_operator" and init_r["ball"] == "operator_dev":
             return 0
         try:
             outcome = client.listen_for_project(
@@ -2392,7 +2507,8 @@ def cmd_start(args: argparse.Namespace) -> int:
     details_text = _read_details(args, payload, used_pf) if (summary or next_step) else ""
     initial_turn: dict[str, Any] | None = None
     has_start_turn_ext = any(
-        v is not None for v in (findings, base_commit, head_commit, verification)
+        v is not None
+        for v in (findings, base_commit, head_commit, verification, ask_options, ask_recommendation)
     )
     if summary or next_step:
         if not (summary and next_step):
@@ -2405,7 +2521,7 @@ def cmd_start(args: argparse.Namespace) -> int:
         }
     elif has_start_turn_ext:
         raise ValueError(
-            "--summary and --next (an initial turn) are required when passing findings or commit/verification fields to 'start'"
+            "--summary and --next (an initial turn) are required when passing findings, options, or commit/verification fields to 'start'"
         )
 
     base_start_intent: dict[str, Any] = {
@@ -2428,6 +2544,10 @@ def cmd_start(args: argparse.Namespace) -> int:
         intent["head_commit"] = head_commit
     if verification is not None:
         intent["verification"] = verification
+    if ask_options is not None:
+        intent["options"] = ask_options
+    if ask_recommendation is not None:
+        intent["recommendation"] = ask_recommendation
     intent["session"] = session_id
 
     legacy_1cf_start: dict[str, Any] | None = None
@@ -2477,6 +2597,8 @@ def cmd_start(args: argparse.Namespace) -> int:
             base_commit=base_commit,
             head_commit=head_commit,
             verification=verification,
+            options=ask_options,
+            recommendation=ask_recommendation,
         )
     except RemoteAPIError as exc:
         _handle_journal_on_remote_error(exc, journal_path, reused_room_j, server_url)
@@ -2516,8 +2638,7 @@ def cmd_start(args: argparse.Namespace) -> int:
     if not listen:
         return 0
 
-    actionable = actionable_balls_for_role("developer")
-    if room["ball"] in actionable:
+    if initial_turn is None or room["ball"] == "done":
         return 0
 
     try:
@@ -2579,7 +2700,7 @@ def cmd_join(args: argparse.Namespace) -> int:
     client_name = _pick_opt_str(args.client, payload, ("client",), default="Codex") or "Codex"
     role_raw = _pick_opt_str(args.role, payload, ("role",), default="reviewer") or "reviewer"
     subtask = _pick_opt_str(args.subtask, payload, ("subtask",))
-    claim = _pick_bool(args.claim, payload, "claim", default=True)
+    claim = _pick_bool(args.claim, payload, "claim", default=bool(subtask))
     listen = _pick_bool(args.listen, payload, "listen", default=False)
     timeout = _pick_opt_float(args.timeout, payload, "timeout")
 
@@ -2605,7 +2726,7 @@ def cmd_join(args: argparse.Namespace) -> int:
         role_out = "author" if canonical_role == "developer" else "reviewer"
         if canonical_role == "reviewer":
             ready_now = proj["status"] == "completed" or (
-                isinstance(active_r, dict) and active_r.get("ball") in ("reviewer", "operator_rev")
+                isinstance(active_r, dict) and is_room_ready_for_role(active_r, "reviewer")
             )
         else:
             is_parked_at_pause = bool(
@@ -2613,14 +2734,18 @@ def cmd_join(args: argparse.Namespace) -> int:
                 and proj.get("operator_paused")
                 and active_r is None
             )
+            is_holding_ext = is_project_external_wait_holding(proj)
             ready_now = (
                 proj["status"] == "completed"
-                or (active_r is None and not is_parked_at_pause)
+                or (active_r is None and not is_parked_at_pause and not is_holding_ext)
                 or (
                     isinstance(active_r, dict)
                     and (
-                        active_r.get("ball") in ("developer", "operator_dev")
-                        or (active_r.get("ball") == "done" and not is_parked_at_pause)
+                        (active_r.get("ball") == "done" and not is_parked_at_pause)
+                        or (
+                            active_r.get("ball") != "done"
+                            and is_room_ready_for_role(active_r, "developer")
+                        )
                     )
                 )
             )
@@ -2717,8 +2842,7 @@ def cmd_join(args: argparse.Namespace) -> int:
     room = joined["room"]
     role = joined["role"]
     room_url = f"{server_url}/r/{room_id}"
-    actionable = actionable_balls_for_role(canonical_role)
-    room_ready_now = room["ball"] in actionable
+    room_ready_now = is_room_ready_for_role(room, canonical_role)
     if (
         listen
         and room_ready_now
@@ -2887,6 +3011,11 @@ def cmd_progress(args: argparse.Namespace) -> int:
         payload,
         "final_review",
     )
+    wait_external_opt = _pick_opt_bool_nullable(
+        getattr(args, "wait_external", None),
+        payload,
+        "wait_external",
+    )
     claim = _pick_bool(args.claim, payload, "claim", default=True)
     client_name = _pick_opt_str(args.client, payload, ("client",))
     explicit_req_id = _pick_opt_str(getattr(args, "request_id", None), payload, ("request_id",))
@@ -2919,6 +3048,7 @@ def cmd_progress(args: argparse.Namespace) -> int:
             deferred_items,
             current_stage,
             final_review_opt,
+            wait_external_opt,
         )
     )
     use_durable_req = bool(explicit_req_id or has_map_fields)
@@ -2926,6 +3056,8 @@ def cmd_progress(args: argparse.Namespace) -> int:
     if target_kind == "project":
         project_id = target_id
         if explicit_room_id is not None:
+            if wait_external_opt is not None:
+                raise ValueError("--wait-external (wait_external) is only valid between reviews (without --room-id)")
             if expected_seq is None:
                 expected_seq = load_observed_turn_seq(
                     server_url, explicit_room_id, canonical_role, cfg_dir, session_id=session_id
@@ -2974,6 +3106,7 @@ def cmd_progress(args: argparse.Namespace) -> int:
                 "remaining_items": remaining_items,
                 "deferred_items": deferred_items,
                 "final_review": final_review_opt,
+                "wait_external": wait_external_opt,
                 "claim": claim,
                 "client": client_name,
                 "session": session_id,
@@ -3010,6 +3143,7 @@ def cmd_progress(args: argparse.Namespace) -> int:
                 remaining_items=remaining_items,
                 deferred_items=deferred_items,
                 final_review=final_review_opt,
+                wait_external=wait_external_opt,
                 claim=claim,
                 client_name=client_name,
                 request_id=req_id_p,
@@ -3226,6 +3360,7 @@ def cmd_send(args: argparse.Namespace) -> int:
         ("reviewed_commit",),
     )
     verification = _pick_opt_str(getattr(args, "verification", None), payload, ("verification",))
+    send_options, send_recommendation = _pick_opt_question_fields(args, payload)
     explicit_room_id = _pick_opt_str(getattr(args, "room_id", None), payload, ("room_id",))
     expected_state_ver = _pick_opt_int(
         getattr(args, "expected_state_version", None),
@@ -3263,7 +3398,7 @@ def cmd_send(args: argparse.Namespace) -> int:
         "fresh_request",
         default=False,
     )
-    claim = _pick_bool(args.claim, payload, "claim", default=True)
+    claim = _pick_bool(args.claim, payload, "claim", default=False)
     listen = _pick_bool(args.listen, payload, "listen", default=False)
     timeout = _pick_opt_float(args.timeout, payload, "timeout")
 
@@ -3303,6 +3438,8 @@ def cmd_send(args: argparse.Namespace) -> int:
                 ("head_commit", head_commit),
                 ("reviewed_commit", reviewed_commit),
                 ("verification", verification),
+                ("options", send_options),
+                ("recommendation", send_recommendation),
                 ("current_stage", current_stage),
                 ("subtask", subtask),
                 ("final_review", final_review_opt),
@@ -3426,9 +3563,21 @@ def cmd_send(args: argparse.Namespace) -> int:
             final_review_opt,
         )
     )
+    eff_send_action = action or ("review" if canonical_role == "developer" else "return")
+    if (send_options or send_recommendation) and eff_send_action != "ask_operator":
+        raise ValueError("options and recommendation require --action ask_operator")
+
     has_turn_ext_fields = any(
         val is not None
-        for val in (findings, base_commit, head_commit, reviewed_commit, verification)
+        for val in (
+            findings,
+            base_commit,
+            head_commit,
+            reviewed_commit,
+            verification,
+            send_options,
+            send_recommendation,
+        )
     )
     base_send_intent: dict[str, Any] = {
         "op": "send",
@@ -3436,7 +3585,7 @@ def cmd_send(args: argparse.Namespace) -> int:
         "room_id": room_id,
         "role": canonical_role,
         "expected_turn_seq": expected_seq,
-        "action": action or ("review" if canonical_role == "developer" else "return"),
+        "action": eff_send_action,
         "summary": summary,
         "next": next_step,
         "details": details,
@@ -3471,6 +3620,10 @@ def cmd_send(args: argparse.Namespace) -> int:
             intent["reviewed_commit"] = reviewed_commit
         if verification is not None:
             intent["verification"] = verification
+        if send_options is not None:
+            intent["options"] = send_options
+        if send_recommendation is not None:
+            intent["recommendation"] = send_recommendation
         if has_map_fields:
             map_edit_intent: dict[str, Any] = {
                 "expected_state_version": expected_state_ver,
@@ -3541,6 +3694,8 @@ def cmd_send(args: argparse.Namespace) -> int:
                 head_commit=head_commit,
                 reviewed_commit=reviewed_commit,
                 verification=verification,
+                options=send_options,
+                recommendation=send_recommendation,
                 done_items=done_items,
                 remaining_items=remaining_items,
                 deferred_items=deferred_items,
@@ -3574,6 +3729,8 @@ def cmd_send(args: argparse.Namespace) -> int:
                 head_commit=head_commit,
                 reviewed_commit=reviewed_commit,
                 verification=verification,
+                options=send_options,
+                recommendation=send_recommendation,
                 done_items=done_items,
                 remaining_items=remaining_items,
                 deferred_items=deferred_items,
@@ -3661,8 +3818,6 @@ def cmd_send(args: argparse.Namespace) -> int:
     if proj_after is not None:
         proj_id_str = str(proj_after["project_id"])
         proj_url_str = f"{server_url}/p/{proj_id_str}"
-        if turn["action"] == "ask_operator" and not replayed:
-            return 0
         if turn["action"] == "done":
             if canonical_role != "reviewer":
                 return 0
@@ -3746,11 +3901,11 @@ def cmd_send(args: argparse.Namespace) -> int:
         )
 
     # Standalone room `--listen` handling:
-    if turn["action"] in ("ask_operator", "done") and not replayed:
+    if turn["action"] == "done" and not replayed:
         return 0
 
-    # On an idempotent replay where the partner already replied (or closed), verify/claim and emit ball_ready!
-    if room["ball"] in actionable:
+    # On an idempotent replay where the partner/operator already replied (or closed), verify/claim and emit ball_ready!
+    if is_room_ready_for_role(room, canonical_role):
         ready_deadline = (time.monotonic() + timeout) if timeout is not None else None
         try:
             ok, verified_room = client.verify_and_claim_ready_room(
@@ -3848,7 +4003,7 @@ def cmd_listen(args: argparse.Namespace) -> int:
     assert raw_target is not None
     explicit_room_id = _pick_opt_str(getattr(args, "room_id", None), payload, ("room_id",))
     role_raw = _pick_req_str(args.role, payload, ("role",), "--role")
-    claim = _pick_bool(args.claim, payload, "claim", default=True)
+    claim = _pick_bool(args.claim, payload, "claim", default=False)
     timeout = _pick_opt_float(args.timeout, payload, "timeout")
     after_timeout_id = _pick_opt_int(
         args.after_timeout_id,
@@ -4302,6 +4457,8 @@ def main(argv: list[str] | None = None) -> int:
     p_start.add_argument("--base-commit", default=None, help="Base Git commit hex SHA (7..64 hex chars) for this review")
     p_start.add_argument("--head-commit", default=None, help="Head Git commit hex SHA (7..64 hex chars) submitted by author")
     p_start.add_argument("--verification", default=None, help="1-line verification summary (tests/checks executed)")
+    p_start.add_argument("--option", dest="options", action="append", default=None, help="Decision option for --action ask_operator (repeatable)")
+    p_start.add_argument("--recommendation", default=None, help="Recommended option and 1-line rationale for --action ask_operator")
     p_start.add_argument("--current-stage", default=None, help="Current project stage")
     p_start.add_argument("--subtask", default=None, help="Initial active subtask")
     p_start.add_argument("--done-item", dest="done_items", action="append", default=None, help="Completed roadmap item (repeatable)")
@@ -4328,6 +4485,7 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Discard any saved pending request_id journal for this command and generate a fresh request_id",
     )
+    p_start.add_argument("--claim", dest="claim", action="store_true", default=None)
     p_start.add_argument("--no-claim", dest="claim", action="store_false", default=None)
     p_start.add_argument("--listen", action="store_true", default=None, help="Listen on SSE stream after sending first step")
     p_start.add_argument("--timeout", type=float, default=None)
@@ -4340,6 +4498,7 @@ def main(argv: list[str] | None = None) -> int:
     p_join.add_argument("--client", default=None, help="Your model/chat name")
     p_join.add_argument("--role", choices=ROLE_CHOICES, default=None)
     p_join.add_argument("--subtask", default=None, help="Optional subtask update if ball already belongs to role")
+    p_join.add_argument("--claim", dest="claim", action="store_true", default=None)
     p_join.add_argument("--no-claim", dest="claim", action="store_false", default=None)
     p_join.add_argument("--listen", action="store_true", default=None, help="Wait via SSE if ball is still with partner")
     p_join.add_argument("--timeout", type=float, default=None)
@@ -4381,6 +4540,8 @@ def main(argv: list[str] | None = None) -> int:
     p_prog.add_argument("--empty-deferred", action="store_true", default=False)
     p_prog.add_argument("--final-review", dest="final_review", action="store_true", default=None)
     p_prog.add_argument("--not-final-review", dest="final_review", action="store_false", default=None)
+    p_prog.add_argument("--wait-external", dest="wait_external", action="store_true", default=None, help="Explicitly park author between reviews waiting for an external event or operator message")
+    p_prog.add_argument("--claim", dest="claim", action="store_true", default=None)
     p_prog.add_argument("--no-claim", dest="claim", action="store_false", default=None)
     p_prog.add_argument("--client", default=None, help="Optional client display name")
     p_prog.add_argument("--request-id", default=None)
@@ -4432,6 +4593,8 @@ def main(argv: list[str] | None = None) -> int:
     p_send.add_argument("--head-commit", default=None, help="Head Git commit hex SHA (7..64 hex chars) submitted by author")
     p_send.add_argument("--reviewed-commit", default=None, help="Git commit hex SHA (7..64 hex chars) verified by reviewer")
     p_send.add_argument("--verification", default=None, help="1-line verification summary (tests/checks executed)")
+    p_send.add_argument("--option", dest="options", action="append", default=None, help="Decision option for --action ask_operator (repeatable)")
+    p_send.add_argument("--recommendation", default=None, help="Recommended option and 1-line rationale for --action ask_operator")
     p_send.add_argument("--done-item", dest="done_items", action="append", default=None)
     p_send.add_argument("--empty-done", action="store_true", default=False)
     p_send.add_argument("--remaining-item", dest="remaining_items", action="append", default=None)
@@ -4458,6 +4621,7 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Discard any saved pending request_id journal for this command and generate a fresh request_id",
     )
+    p_send.add_argument("--claim", dest="claim", action="store_true", default=None)
     p_send.add_argument("--no-claim", dest="claim", action="store_false", default=None)
     p_send.add_argument("--listen", action="store_true", default=None, help="Listen via SSE push for the partner's reply")
     p_send.add_argument("--timeout", type=float, default=None)
@@ -4468,6 +4632,7 @@ def main(argv: list[str] | None = None) -> int:
     p_listen.add_argument("--project", default=None, help="Project URL (/p/<id>) or project_id")
     p_listen.add_argument("--room-id", default=None, help="Specific review room_id to await on /p/<id>")
     p_listen.add_argument("--role", default=None, choices=ROLE_CHOICES)
+    p_listen.add_argument("--claim", dest="claim", action="store_true", default=None)
     p_listen.add_argument("--no-claim", dest="claim", action="store_false", default=None)
     p_listen.add_argument("--timeout", type=float, default=None)
     p_listen.add_argument(

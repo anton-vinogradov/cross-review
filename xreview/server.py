@@ -22,16 +22,23 @@ from urllib.parse import parse_qs, urlparse
 from .store import AuthError, ConflictError, NotFoundError, ReviewStore, ValidationError
 from .ui import DASHBOARD_HTML, FAVICON_ICO_BYTES, FAVICON_SVG
 
+try:
+    from . import telegram_notify as _telegram_notify
+except ImportError:  # pragma: no cover - standalone client skill bundle omits server-only notifier
+    _telegram_notify = None  # type: ignore[assignment]
+
 LOGGER = logging.getLogger("xreview.server")
 
 ROOM_API_RE = re.compile(r"^/api/rooms/([A-Za-z0-9._-]{2,64})(?:/([a-z-]+))?$")
 ROOM_PAGE_RE = re.compile(r"^/r/([A-Za-z0-9._-]{2,64})/?$")
 PROJECT_API_RE = re.compile(r"^/api/projects/([A-Za-z0-9._-]{2,64})(?:/([a-z-]+))?$")
 PROJECT_PAGE_RE = re.compile(r"^/p/([A-Za-z0-9._-]{2,64})/?$")
+SAFE_HOST_HEADER_RE = re.compile(r"^[A-Za-z0-9.-]+(?::\d{1,5})?$")
 MAX_BODY_BYTES = 2 * 1024 * 1024
 AUTH_COOKIE_NAME = "xreview_auth"
 SERVER_CAPABILITIES = (
-    "goal_spec,artifacts,project_pause,site_skill,room_findings,version_binding,operator_webhooks,project_roadmap"
+    "goal_spec,artifacts,project_pause,site_skill,room_findings,version_binding,"
+    "operator_webhooks,project_roadmap,telegram_live_status"
 )
 SKILL_BUNDLE_REL_PATHS = (
     "SKILL.md",
@@ -224,6 +231,15 @@ class ReviewHTTPApp:
         self.skill_root = skill_root or Path(__file__).resolve().parent.parent
         self._skill_bundle = build_skill_bundle(self.skill_root)
         self.skill_hash: str = str(self._skill_bundle["skill_hash"])
+        self.observed_base_url: str = ""
+
+    def _observe_request_host(self, headers: Mapping[str, str]) -> None:
+        raw_host = (_get_header(headers, "Host") or "").strip()
+        if not raw_host or not SAFE_HOST_HEADER_RE.match(raw_host):
+            return
+        if _is_loopback_host(raw_host) or raw_host.startswith("0.0.0.0"):
+            return
+        self.observed_base_url = f"http://{raw_host}"
 
     def dispatch(
         self,
@@ -233,6 +249,7 @@ class ReviewHTTPApp:
         body: bytes = b"",
         abort_check: Callable[[], bool] | None = None,
     ) -> HttpResponse | SseStreamResponse:
+        self._observe_request_host(headers)
         res = self._dispatch_inner(method, raw_path, headers, body, abort_check=abort_check)
         res.headers["X-XReview-Version"] = self.version
         res.headers["X-XReview-Skill-Hash"] = self.skill_hash
@@ -1064,6 +1081,7 @@ def main(argv: list[str] | None = None) -> int:
         def_port = int(_env_nonempty("XREVIEW_PORT", "8765"))
         def_opp_tmo = float(_env_nonempty("XREVIEW_OPPONENT_TIMEOUT_SEC", "14400"))
         def_pick_tmo = float(_env_nonempty("XREVIEW_PICKUP_TIMEOUT_SEC", "900"))
+        def_stall_sec = float(_env_nonempty("XREVIEW_STALL_THRESHOLD_SEC", "1800"))
         def_wh_tmo = float(_env_nonempty("XREVIEW_NOTIFY_WEBHOOK_TIMEOUT", "5.0"))
         def_wh_att = int(_env_nonempty("XREVIEW_NOTIFY_WEBHOOK_MAX_ATTEMPTS", "3"))
     except ValueError as exc:
@@ -1121,6 +1139,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Seconds before emitting an unclaimed review pickup alert in projects (default 900 = 15m)",
     )
     parser.add_argument(
+        "--stall-threshold-sec",
+        type=float,
+        default=def_stall_sec,
+        help="Seconds without progress before marking an active task as stalled (default 1800 = 30m)",
+    )
+    parser.add_argument(
         "--notify-webhook-url",
         default=os.environ.get("XREVIEW_NOTIFY_WEBHOOK_URL"),
         help="Optional HTTP/HTTPS URL receiving post-commit JSON operator alerts (or XREVIEW_NOTIFY_WEBHOOK_URL)",
@@ -1141,6 +1165,22 @@ def main(argv: list[str] | None = None) -> int:
         "--public-base-url",
         default=os.environ.get("XREVIEW_PUBLIC_BASE_URL"),
         help="Optional external base URL (e.g. http://host:8765) included in outbound webhook payloads (or XREVIEW_PUBLIC_BASE_URL)",
+    )
+    parser.add_argument(
+        "--telegram-config",
+        default=os.environ.get("XREVIEW_TELEGRAM_CONFIG"),
+        help="Optional isolated telegram.sh config file (defaults to /etc/cross-review/telegram.conf if present)",
+    )
+    parser.add_argument(
+        "--telegram-bin",
+        default=_env_nonempty("XREVIEW_TELEGRAM_BIN", "/usr/local/bin/telegram"),
+        help="Path to telegram.sh CLI executable (default /usr/local/bin/telegram or XREVIEW_TELEGRAM_BIN)",
+    )
+    parser.add_argument(
+        "--disable-telegram",
+        action="store_true",
+        default=not _env_bool("XREVIEW_TELEGRAM_ENABLED", True),
+        help="Disable Telegram live status worker even if /etc/cross-review/telegram.conf exists",
     )
     args = parser.parse_args(argv)
     if not args.db:
@@ -1163,6 +1203,7 @@ def main(argv: list[str] | None = None) -> int:
             admin_token=admin_token,
             opponent_timeout_sec=args.opponent_timeout_sec,
             pickup_timeout_sec=args.pickup_timeout_sec,
+            stall_threshold_sec=args.stall_threshold_sec,
             notify_webhook_url=args.notify_webhook_url,
             notify_webhook_timeout_sec=args.notify_webhook_timeout,
             notify_webhook_max_attempts=args.notify_webhook_max_attempts,
@@ -1173,6 +1214,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(str(exc))
 
     httpd: DaemonThreadingHTTPServer | None = None
+    tg_worker: Any = None
     try:
         origins: set[str] | None = set(args.allowed_origin) if args.allowed_origin else None
         env_origins = os.environ.get("XREVIEW_ALLOWED_ORIGINS", "").strip()
@@ -1198,7 +1240,37 @@ def main(argv: list[str] | None = None) -> int:
                 os.close(fd)
             token_path.chmod(0o600)
         store.start_webhook_worker()
+
+        actual_host, actual_port = httpd.server_address[:2]
+        explicit_tg_cfg = (args.telegram_config or "").strip()
+        eff_tg_cfg: Path | None = None
+        if not args.disable_telegram and _telegram_notify is not None:
+            if explicit_tg_cfg:
+                eff_tg_cfg = Path(explicit_tg_cfg)
+            else:
+                def_cfg = Path(_telegram_notify.DEFAULT_TELEGRAM_CONFIG_PATH)
+                if def_cfg.is_file():
+                    eff_tg_cfg = def_cfg
+        if eff_tg_cfg is not None and _telegram_notify is not None:
+            repo_root = Path(__file__).resolve().parent.parent
+            def_avatar = repo_root / "docs" / "assets" / "telegram-avatar.jpg"
+            assert httpd is not None
+            tg_worker = _telegram_notify.TelegramStatusWorker(
+                store,
+                config_path=eff_tg_cfg,
+                telegram_bin=args.telegram_bin,
+                avatar_path=def_avatar if def_avatar.is_file() else None,
+                base_url_provider=lambda: (
+                    store.public_base_url
+                    or httpd.app.observed_base_url
+                    or _telegram_notify.detect_lan_base_url(actual_port)
+                ),
+            )
+            tg_worker.start()
+            LOGGER.info("telegram_worker_started config=%s bin=%s", eff_tg_cfg, args.telegram_bin)
     except Exception:
+        if tg_worker is not None:
+            tg_worker.stop()
         if httpd is not None:
             httpd.server_close()
         store.close()
@@ -1224,6 +1296,8 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         LOGGER.info("server_stopping reason=keyboard_interrupt")
     finally:
+        if tg_worker is not None:
+            tg_worker.stop()
         httpd.server_close()
         store.close()
     return 0

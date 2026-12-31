@@ -1422,6 +1422,32 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       margin-top: 7px;
       margin-bottom: 2px;
     }
+    .turn-question-box {
+      background: #101929;
+      border: 1px solid #263854;
+      border-radius: 10px;
+      padding: 9px 12px;
+      margin-top: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .turn-question-rec {
+      color: #f0b44c;
+      font-size: 12.5px;
+      font-weight: 600;
+      line-height: 1.4;
+    }
+    .turn-question-opts {
+      margin: 0;
+      padding-left: 18px;
+      color: #c9d4e5;
+      font-size: 12.5px;
+      line-height: 1.45;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
     .room-findings-card {
       background: #111826;
       border: 1px solid #24334a;
@@ -3067,6 +3093,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
       const aBadge = document.createElement("span");
       aBadge.className = "role-badge-pair is-author" + (authorActive ? " is-active-holder" : "");
+      const effCliAuthor = options.cliAuthorConnected !== undefined
+        ? Boolean(options.cliAuthorConnected)
+        : Boolean(!isClosedObj && room && room.cli_author_connected);
+      const effCliRev = options.cliReviewerConnected !== undefined
+        ? Boolean(options.cliReviewerConnected)
+        : Boolean(!isClosedObj && room && room.cli_reviewer_connected);
+
       const aKey = document.createElement("span");
       aKey.className = "role-badge-key";
       aKey.textContent = "Автор:";
@@ -3074,7 +3107,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       aVal.className = "role-badge-val";
       aVal.textContent = devName;
       aBadge.append(aKey, aVal);
-      if (options.cliAuthorConnected) {
+      if (effCliAuthor) {
         const aSse = document.createElement("span");
         aSse.className = "cli-sse-dot";
         aSse.textContent = "SSE";
@@ -3090,7 +3123,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       rVal.className = "role-badge-val";
       rVal.textContent = revName;
       rBadge.append(rKey, rVal);
-      if (options.cliReviewerConnected) {
+      if (effCliRev) {
         const rSse = document.createElement("span");
         rSse.className = "cli-sse-dot";
         rSse.textContent = "SSE";
@@ -3377,6 +3410,112 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       return "handed_off";
     }
 
+    function effectiveServerNowForObj(obj) {
+      if (!obj || typeof obj.server_now !== "number" || !(obj.server_now > 0)) {
+        return null;
+      }
+      if (typeof obj._clientReceivedSec !== "number") {
+        Object.defineProperty(obj, "_clientReceivedSec", {
+          value: Date.now() / 1000,
+          enumerable: false,
+          configurable: true,
+          writable: true
+        });
+      }
+      return obj.server_now + Math.max(0, Date.now() / 1000 - obj._clientReceivedSec);
+    }
+
+    function resolveRoomActivityState(room) {
+      if (!room) return "waiting_pickup";
+      if (room.ball === "done") return "completed";
+      const srvNow = effectiveServerNowForObj(room);
+      const stallSec = typeof room.stall_threshold_sec === "number" ? room.stall_threshold_sec : 0;
+      const pickupSec = typeof room.pickup_timeout_sec === "number" ? room.pickup_timeout_sec : 0;
+      const effPickupLimit = pickupSec > 0 ? pickupSec : stallSec;
+
+      if (room.ball === "operator_dev" || room.ball === "operator_rev") {
+        if (!room.operator_answered) return "waiting_operator";
+        if (srvNow !== null && effPickupLimit > 0) {
+          const ansAnchor = Number(room.operator_answer_at || room.ball_updated_at || room.updated_at || srvNow);
+          if (Math.max(0, srvNow - ansAnchor) >= effPickupLimit) return "stalled";
+        } else if (room.activity_state === "stalled") {
+          return "stalled";
+        }
+        return "waiting_operator_pickup";
+      }
+
+      if (room.opponent_timed_out) return "stalled";
+      const ws = resolveWorkState(room);
+      if (ws === "in_progress") {
+        if (srvNow !== null && stallSec > 0) {
+          const workAnchor = Number(room.ball_activity_at || room.ball_claimed_at || room.ball_updated_at || room.updated_at || srvNow);
+          if (Math.max(0, srvNow - workAnchor) >= stallSec) return "stalled";
+        } else if (room.activity_state === "stalled") {
+          return "stalled";
+        }
+        return "working";
+      }
+
+      if (srvNow !== null && effPickupLimit > 0) {
+        const handAnchor = Number(room.ball_updated_at || room.updated_at || srvNow);
+        if (Math.max(0, srvNow - handAnchor) >= effPickupLimit) return "stalled";
+      } else if (room.activity_state === "stalled") {
+        return "stalled";
+      }
+      return "waiting_pickup";
+    }
+
+    function resolveProjectActivityState(proj) {
+      if (!proj) return "waiting_pickup";
+      if (proj.status === "completed" || proj.phase === "completed") return "completed";
+      const ar = proj.active_room;
+      if (ar && ar.ball !== "done") {
+        return resolveRoomActivityState(ar);
+      }
+      if (proj.phase === "paused" || proj.operator_paused) return "paused";
+
+      const srvNow = effectiveServerNowForObj(proj);
+      const stallSec = typeof proj.stall_threshold_sec === "number" ? proj.stall_threshold_sec : 0;
+      const pickupSec = typeof proj.pickup_timeout_sec === "number" ? proj.pickup_timeout_sec : 0;
+      const effPickupLimit = pickupSec > 0 ? pickupSec : stallSec;
+      const hasPlan = projectHasPlan(proj);
+      const explicitDevWs = proj.dev_work_state;
+      const devWs = (!proj.developer_client || !hasPlan || Number(proj.review_count || 0) === 0)
+        ? "waiting_pickup"
+        : (explicitDevWs || "working");
+
+      if (devWs === "waiting_external") {
+        if (proj.external_wait_answered) {
+          if (srvNow !== null && effPickupLimit > 0) {
+            const extAnchor = Number(proj.external_wait_answer_at || proj.last_activity_at || proj.updated_at || srvNow);
+            if (Math.max(0, srvNow - extAnchor) >= effPickupLimit) return "stalled";
+          } else if (proj.activity_state === "stalled") {
+            return "stalled";
+          }
+          return "waiting_pickup";
+        }
+        return "listening_idle";
+      }
+
+      if (devWs === "waiting_pickup") {
+        if (srvNow !== null && effPickupLimit > 0) {
+          const pickAnchor = Number(proj.last_activity_at || proj.updated_at || srvNow);
+          if (Math.max(0, srvNow - pickAnchor) >= effPickupLimit) return "stalled";
+        } else if (proj.activity_state === "stalled") {
+          return "stalled";
+        }
+        return "waiting_pickup";
+      }
+
+      if (srvNow !== null && stallSec > 0) {
+        const devAnchor = Number(proj.last_activity_at || proj.updated_at || srvNow);
+        if (Math.max(0, srvNow - devAnchor) >= stallSec) return "stalled";
+      } else if (proj.activity_state === "stalled") {
+        return "stalled";
+      }
+      return "working";
+    }
+
     function describeBall(room) {
       const dev = room.developer_client || "Автор";
       const rev = room.reviewer_client || "Ревьюер";
@@ -3407,7 +3546,18 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
 
       if (room.ball === "reviewer") {
+        const actSt = resolveRoomActivityState(room);
         if (ws === "in_progress") {
+          if (actSt === "stalled") {
+            return {
+              tone: "tone-op",
+              hollowDot: false,
+              since: room.ball_activity_at || room.ball_claimed_at || room.ball_updated_at || room.updated_at,
+              badge: "Замерло · нет движения от " + rev,
+              bannerTitle: "Замерло · давно нет progress от " + rev + turnSuffix,
+              hint: "Проверь чат " + rev + ": ход взят в работу, но обновление progress давно не поступало."
+            };
+          }
           return {
             tone: "tone-rev",
             hollowDot: false,
@@ -3415,6 +3565,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             badge: "В работе · " + rev,
             bannerTitle: "В работе · " + rev + turnSuffix,
             hint: ""
+          };
+        }
+        if (actSt === "stalled") {
+          return {
+            tone: "tone-op",
+            hollowDot: false,
+            since: room.ball_updated_at || room.updated_at,
+            badge: "Не подхвачено · ждёт " + rev,
+            bannerTitle: "Задание ещё не взято в работу · нет progress от " + rev + turnSuffix,
+            hint: "Открой чат " + rev + ": ревью ещё не подтверждено через progress."
           };
         }
         return {
@@ -3435,23 +3595,57 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         };
       }
       if (room.ball === "operator_dev") {
+        const opActD = resolveRoomActivityState(room);
+        if (room.operator_answered) {
+          return {
+            tone: opActD === "stalled" ? "tone-op" : "tone-wait",
+            hollowDot: opActD !== "stalled",
+            since: room.operator_answer_at || room.ball_updated_at || room.updated_at,
+            badge: opActD === "stalled"
+              ? ("Замерло после ответа · ждёт " + dev)
+              : ("Ответ дан · ждём подхвата " + dev),
+            bannerTitle: (opActD === "stalled"
+              ? ("Замерло после ответа оператора · нет продолжения от " + dev)
+              : ("Ответ оператора записан · ждём продолжения " + dev)) + turnSuffix,
+            hint: opActD === "stalled"
+              ? ("Ответ уже в сообщениях оператора, но " + dev + " не возобновил ход — проверь чат " + dev + ".")
+              : ("Ответ записан в сообщениях оператора — слушатель " + dev + " продолжит ход.")
+          };
+        }
         return {
           tone: "tone-op",
           hollowDot: false,
           since: room.ball_updated_at || room.updated_at,
           badge: "Ждёт тебя в чате " + dev,
           bannerTitle: "Ждёт тебя в чате " + dev + turnSuffix,
-          hint: "Пауза без зацикливания. Ответь в открытом чате " + dev + " — после этого модели продолжат сами."
+          hint: "Пауза без зацикливания. Ответь реплаем в Telegram, сообщением справа или в открытом чате " + dev + "."
         };
       }
       if (room.ball === "operator_rev") {
+        const opActR = resolveRoomActivityState(room);
+        if (room.operator_answered) {
+          return {
+            tone: opActR === "stalled" ? "tone-op" : "tone-wait",
+            hollowDot: opActR !== "stalled",
+            since: room.operator_answer_at || room.ball_updated_at || room.updated_at,
+            badge: opActR === "stalled"
+              ? ("Замерло после ответа · ждёт " + rev)
+              : ("Ответ дан · ждём подхвата " + rev),
+            bannerTitle: (opActR === "stalled"
+              ? ("Замерло после ответа оператора · нет продолжения от " + rev)
+              : ("Ответ оператора записан · ждём продолжения " + rev)) + turnSuffix,
+            hint: opActR === "stalled"
+              ? ("Ответ уже в сообщениях оператора, но " + rev + " не возобновил ход — проверь чат " + rev + ".")
+              : ("Ответ записан в сообщениях оператора — слушатель " + rev + " продолжит ход.")
+          };
+        }
         return {
           tone: "tone-op",
           hollowDot: false,
           since: room.ball_updated_at || room.updated_at,
           badge: "Ждёт тебя в чате " + rev,
           bannerTitle: "Ждёт тебя в чате " + rev + turnSuffix,
-          hint: "Пауза без зацикливания. Ответь в открытом чате " + rev + " — после этого модели продолжат сами."
+          hint: "Пауза без зацикливания. Ответь реплаем в Telegram, сообщением справа или в открытом чате " + rev + "."
         };
       }
       if (room.ball === "done") {
@@ -3486,7 +3680,18 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           hint: ""
         };
       }
+      const devActSt = resolveRoomActivityState(room);
       if (ws === "in_progress") {
+        if (devActSt === "stalled") {
+          return {
+            tone: "tone-op",
+            hollowDot: false,
+            since: room.ball_activity_at || room.ball_claimed_at || room.ball_updated_at || room.updated_at,
+            badge: "Замерло · нет движения от " + dev,
+            bannerTitle: "Замерло · давно нет progress от " + dev + turnSuffix,
+            hint: "Проверь чат " + dev + ": ход взят в работу, но обновление progress давно не поступало."
+          };
+        }
         return {
           tone: "tone-dev",
           hollowDot: false,
@@ -3506,6 +3711,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           hint: room.project_id
             ? ("Скопируй запросы ниже с постоянной ссылкой /p/" + room.project_id + " в чаты автора и ревьюера.")
             : "Скопируй запросы ниже в чаты автора и ревьюера — автор подключится и отправит первый ход."
+        };
+      }
+      if (devActSt === "stalled") {
+        return {
+          tone: "tone-op",
+          hollowDot: false,
+          since: room.ball_updated_at || room.updated_at,
+          badge: "Не подхвачено · ждёт " + dev,
+          bannerTitle: "Задание ещё не взято в работу · нет progress от " + dev + turnSuffix,
+          hint: "Открой чат " + dev + ": ход ещё не подтверждён через progress."
         };
       }
       return {
@@ -3942,6 +4157,52 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       }
 
       const afterLabel = revCount > 0 ? (" · после ревью № " + revCount) : "";
+      const projActSt = resolveProjectActivityState(proj);
+      const sinceDev = proj.last_activity_at || proj.updated_at;
+      if (proj.dev_work_state === "waiting_external") {
+        if (proj.external_wait_answered) {
+          return {
+            tone: projActSt === "stalled" ? "tone-op" : "tone-wait",
+            hollowDot: projActSt !== "stalled",
+            since: proj.external_wait_answer_at || sinceDev,
+            badge: (projActSt === "stalled" ? "Замерло после ответа · ждёт " : "Ответ дан · ждём подхвата ") + dev + afterLabel,
+            bannerTitle: (projActSt === "stalled" ? "Замерло после ответа · нет движения от " : "Ответ записан · ждём подхвата ") + dev + afterLabel,
+            hint: "Сообщение оператора получено — автор (" + dev + ") должен возобновить разработку через progress или открыть ревью."
+          };
+        }
+        return {
+          tone: "tone-wait",
+          hollowDot: true,
+          since: sinceDev,
+          badge: "Ожидание события на listen · " + dev + afterLabel,
+          bannerTitle: "Автор ждёт внешнего события или сообщения · " + dev + afterLabel,
+          hint: proj.cli_author_connected
+            ? ("Открыто SSE-соединение CLI (" + dev + "). Отправь сообщение оператора, чтобы разбудить автора.")
+            : ("Автор (" + dev + ") перевёл проект в ожидание внешнего события между ревью.")
+        };
+      }
+      if (proj.dev_work_state === "waiting_pickup") {
+        return {
+          tone: projActSt === "stalled" ? "tone-op" : "tone-wait",
+          hollowDot: projActSt !== "stalled",
+          since: sinceDev,
+          badge: (projActSt === "stalled" ? "Не подхвачено автором · " : "Ждём подхвата автором · ") + dev + afterLabel,
+          bannerTitle: (projActSt === "stalled" ? "Разработка не подхвачена · нет progress от " : "Ревью закрыто · ждём подхвата ") + dev + afterLabel,
+          hint: projActSt === "stalled"
+            ? ("Проверь чат " + dev + ": после закрытия ревью автор ещё не подтвердил начало следующего этапа через progress.")
+            : ("Автор (" + dev + ") получил итог ревью и должен подтвердить переход к следующему этапу через progress.")
+        };
+      }
+      if (projActSt === "stalled") {
+        return {
+          tone: "tone-op",
+          hollowDot: false,
+          since: sinceDev,
+          badge: "Замерло · нет движения от " + dev + afterLabel,
+          bannerTitle: "Замерло в разработке · давно нет progress от " + dev + afterLabel,
+          hint: "Проверь чат " + dev + ": давно не было обновлений progress или открытия следующего ревью."
+        };
+      }
       let devHint = "";
       if (!rev) {
         devHint = "Передай постоянную ссылку /p/" + proj.project_id + " во второй чат — она действует на все ревью проекта.";
@@ -3953,7 +4214,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       return {
         tone: "tone-dev",
         hollowDot: false,
-        since: proj.updated_at,
+        since: sinceDev,
         badge: "Автор в разработке · " + dev + afterLabel,
         bannerTitle: "Автор в разработке · " + dev + afterLabel,
         hint: devHint
@@ -5788,37 +6049,22 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const doneProjectsCount = doneProjects.length;
       const doneRoomsCount = doneRooms.length;
 
-      const pausedRoomsCount = activeRooms.filter((r) => r.ball === "operator_dev" || r.ball === "operator_rev").length;
-      const pausedProjCount = activeProjects.filter((p) => {
-        const ar = p.active_room;
-        return Boolean(ar && (ar.ball === "operator_dev" || ar.ball === "operator_rev"));
-      }).length;
-      const checkpointPausedProjs = activeProjects.filter((p) => Boolean(
-        (p.phase === "paused" || p.operator_paused) && (!p.active_room || p.active_room.ball === "done")
-      )).length;
+      const pausedRoomsCount = activeRooms.filter((r) => resolveRoomActivityState(r) === "waiting_operator").length;
+      const pausedProjCount = activeProjects.filter((p) => resolveProjectActivityState(p) === "waiting_operator").length;
+      const checkpointPausedProjs = activeProjects.filter((p) => resolveProjectActivityState(p) === "paused").length;
 
-      const inProgressRooms = activeRooms.filter((r) => resolveWorkState(r) === "in_progress").length;
-      const inProgressProjs = activeProjects.filter((p) => {
-        if (p.active_room && p.active_room.ball !== "done") {
-          return resolveWorkState(p.active_room) === "in_progress";
-        }
-        if (p.phase === "paused" || p.operator_paused) {
-          return false;
-        }
-        const hasPlan = projectHasPlan(p);
-        return Boolean(p.developer_client) && hasPlan && Number(p.review_count || 0) > 0;
+      const inProgressRooms = activeRooms.filter((r) => resolveRoomActivityState(r) === "working").length;
+      const inProgressProjs = activeProjects.filter((p) => resolveProjectActivityState(p) === "working").length;
+      const waitingPickupRooms = activeRooms.filter((r) => {
+        const st = resolveRoomActivityState(r);
+        return st === "waiting_pickup" || st === "waiting_operator_pickup";
       }).length;
-      const waitingPickupRooms = activeRooms.filter((r) => resolveWorkState(r) === "handed_off").length;
       const waitingPickupProjs = activeProjects.filter((p) => {
-        if (p.active_room && p.active_room.ball !== "done") {
-          return resolveWorkState(p.active_room) === "handed_off";
-        }
-        if (p.phase === "paused" || p.operator_paused) {
-          return false;
-        }
-        const hasPlan = projectHasPlan(p);
-        return !p.developer_client || !hasPlan || Number(p.review_count || 0) === 0;
+        const st = resolveProjectActivityState(p);
+        return st === "waiting_pickup" || st === "waiting_operator_pickup" || st === "listening_idle";
       }).length;
+      const stalledRoomsCount = activeRooms.filter((r) => resolveRoomActivityState(r) === "stalled").length;
+      const stalledProjsCount = activeProjects.filter((p) => resolveProjectActivityState(p) === "stalled").length;
 
       const screenBar = document.createElement("div");
       screenBar.id = "overviewScreenSwitcher";
@@ -5858,6 +6104,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const screenPausedCount = isProjectsScreen ? pausedProjCount : pausedRoomsCount;
       const screenInProgressCount = isProjectsScreen ? inProgressProjs : inProgressRooms;
       const screenWaitingCount = isProjectsScreen ? waitingPickupProjs : waitingPickupRooms;
+      const screenStalledCount = isProjectsScreen ? stalledProjsCount : stalledRoomsCount;
 
       const head = document.createElement("div");
       head.className = "section-head";
@@ -5884,6 +6131,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           pAlert.className = "stat-pill is-alert";
           pAlert.textContent = "Нужен ответ человека: " + screenPausedCount;
           stats.appendChild(pAlert);
+        }
+        if (screenStalledCount > 0) {
+          const pStall = document.createElement("span");
+          pStall.className = "stat-pill is-alert";
+          pStall.textContent = "Замерло: " + screenStalledCount;
+          stats.appendChild(pStall);
         }
         if (isProjectsScreen && checkpointPausedProjs > 0) {
           const pHold = document.createElement("span");
@@ -7041,6 +7294,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         card.appendChild(head);
         const turnVerBar = makeTurnVersionMetaNode(t);
         if (turnVerBar) card.appendChild(turnVerBar);
+        const turnQBox = makeTurnQuestionMetaNode(t);
+        if (turnQBox) card.appendChild(turnQBox);
         card.appendChild(grid);
 
         if (t.details) {
@@ -8256,6 +8511,33 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         bar.appendChild(chip);
       }
       return bar;
+    }
+
+    function makeTurnQuestionMetaNode(t) {
+      if (!t || t.action !== "ask_operator") return null;
+      const opts = Array.isArray(t.options) ? t.options.map((x) => String(x || "").trim()).filter(Boolean) : [];
+      const rec = String(t.recommendation || "").trim();
+      if (opts.length === 0 && !rec) return null;
+
+      const box = document.createElement("div");
+      box.className = "turn-question-box";
+      if (rec) {
+        const recEl = document.createElement("div");
+        recEl.className = "turn-question-rec";
+        recEl.textContent = "★ Рекомендация: " + rec;
+        box.appendChild(recEl);
+      }
+      if (opts.length > 0) {
+        const ol = document.createElement("ol");
+        ol.className = "turn-question-opts";
+        opts.forEach((optText) => {
+          const li = document.createElement("li");
+          li.textContent = optText;
+          ol.appendChild(li);
+        });
+        box.appendChild(ol);
+      }
+      return box;
     }
 
     function makeRoomVersionStrip(room) {
@@ -9736,6 +10018,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           card.appendChild(head);
           const turnVerBarP = makeTurnVersionMetaNode(t);
           if (turnVerBarP) card.appendChild(turnVerBarP);
+          const turnQBoxP = makeTurnQuestionMetaNode(t);
+          if (turnQBoxP) card.appendChild(turnQBoxP);
           card.appendChild(grid);
 
           if (t.details) {
@@ -10151,6 +10435,15 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       root.appendChild(workspace);
     }
 
+    let lastRenderedActivitySignature = "";
+    function computeVisibleActivitySignature() {
+      const pSig = projects.map((p) => p.project_id + ":" + resolveProjectActivityState(p)).join("|");
+      const rSig = rooms.filter((r) => !r.project_id).map((r) => r.room_id + ":" + resolveRoomActivityState(r)).join("|");
+      const detP = activeProjectDetail ? (activeProjectDetail.project_id + ":" + resolveProjectActivityState(activeProjectDetail)) : "";
+      const detR = activeRoomDetail ? (activeRoomDetail.room_id + ":" + resolveRoomActivityState(activeRoomDetail)) : "";
+      return pSig + ";;" + rSig + ";;" + detP + ";;" + detR;
+    }
+
     function render() {
       renderTopBar();
       syncDocumentTitle();
@@ -10192,6 +10485,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           }
         }
       }
+      lastRenderedActivitySignature = computeVisibleActivitySignature();
     }
 
     async function loadRoomDetail(roomId) {
@@ -10475,6 +10769,18 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         const formatted = formatDuration(since);
         el.textContent = el.dataset.bare === "1" ? formatted : ("(" + formatted + ")");
       });
+      if (!needsLogin) {
+        const nextActSig = computeVisibleActivitySignature();
+        if (lastRenderedActivitySignature && nextActSig !== lastRenderedActivitySignature) {
+          const ae = document.activeElement;
+          const isTyping = Boolean(ae && (ae.tagName === "TEXTAREA" || ae.tagName === "INPUT"));
+          if (!isTyping) {
+            render();
+          }
+        } else if (!lastRenderedActivitySignature) {
+          lastRenderedActivitySignature = nextActSig;
+        }
+      }
     }, 1000);
 
     document.getElementById("homeBtn").addEventListener("click", () => navigateToScreen("projects"));

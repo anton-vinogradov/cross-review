@@ -10,7 +10,7 @@ import time
 import unittest
 
 from tests.helpers import SwappableServerHarness
-from xreview.client import RemoteAPIError
+from xreview.client import ListenTimeoutError, RemoteAPIError
 
 
 class RoomsAndTurnsTest(unittest.TestCase):
@@ -152,79 +152,92 @@ class RoomsAndTurnsTest(unittest.TestCase):
         """Scenario 2: reviewer's ask_operator does not wake author early or allow author to close room."""
         with tempfile.TemporaryDirectory() as tmp_str:
             harness = SwappableServerHarness(Path(tmp_str) / "xreview.db")
-            self.addCleanup(harness.close)
-            client = harness.client(harness.admin_token)
-            client.create_room(title="Webhook retries", developer_client="Antigravity", room_id="pay")
-            client.join_room("pay", client_name="Codex")
+            try:
+                client = harness.client(harness.admin_token)
+                client.create_room(title="Webhook retries", developer_client="Antigravity", room_id="pay")
+                client.join_room("pay", client_name="Codex")
 
-            client.send_turn(
-                room_id="pay",
-                actor="author",
-                expected_turn_seq=0,
-                summary_primary="Implemented retry loop.",
-                summary_next="Add metrics.",
-            )
-
-            author_woke_room: dict[str, dict] = {}
-            listener_started = threading.Event()
-
-            def _author_listener() -> None:
-                listener_started.set()
-                author_woke_room["room"] = client.listen_for_ball(
-                    "pay", role="author", overall_timeout_sec=5.0
-                )
-
-            author_thread = threading.Thread(target=_author_listener, daemon=True)
-            author_thread.start()
-            self.assertTrue(listener_started.wait(timeout=2.0))
-            time.sleep(0.06)
-
-            # Reviewer pauses for human decision in reviewer's chat (ball -> operator_rev).
-            paused = client.send_turn(
-                room_id="pay",
-                actor="reviewer",
-                expected_turn_seq=1,
-                action="ask_operator",
-                summary_primary="Unsure whether to cap retries at 5.",
-                summary_next="Waiting for answer in Codex chat.",
-            )
-            self.assertEqual(paused["room"]["ball"], "operator_rev")
-
-            # Author listener must keep listening while reviewer awaits human.
-            time.sleep(0.12)
-            self.assertTrue(author_thread.is_alive())
-
-            # Author cannot write or close the room during reviewer's operator pause.
-            with self.assertRaises(RemoteAPIError) as blocked_author:
                 client.send_turn(
                     room_id="pay",
                     actor="author",
-                    expected_turn_seq=2,
-                    action="done",
-                    summary_primary="Premature close.",
-                    summary_next="Closed.",
+                    expected_turn_seq=0,
+                    summary_primary="Implemented retry loop.",
+                    summary_next="Add metrics.",
                 )
-            self.assertEqual(blocked_author.exception.status, 409)
-            self.assertEqual(blocked_author.exception.code, "paused_for_operator")
 
-            # Reconnecting reviewer sees its own paused ball immediately without hanging.
-            rev_snap = client.listen_for_ball("pay", role="reviewer", overall_timeout_sec=1.0)
-            self.assertEqual(rev_snap["ball"], "operator_rev")
+                author_woke_room: dict[str, dict] = {}
+                listener_started = threading.Event()
 
-            # Reviewer receives human answer in chat and returns ball to author.
-            client.send_turn(
-                room_id="pay",
-                actor="reviewer",
-                expected_turn_seq=2,
-                action="return",
-                summary_primary="Operator confirmed 24-hour retry TTL.",
-                summary_next="Implement 24-hour cutoff.",
-            )
+                def _author_listener() -> None:
+                    listener_started.set()
+                    author_woke_room["room"] = client.listen_for_ball(
+                        "pay", role="author", overall_timeout_sec=5.0
+                    )
 
-            author_thread.join(timeout=3.0)
-            self.assertFalse(author_thread.is_alive())
-            self.assertEqual(author_woke_room["room"]["ball"], "developer")
-            self.assertEqual(author_woke_room["room"]["turn_count"], 3)
+                author_thread = threading.Thread(target=_author_listener, daemon=True)
+                author_thread.start()
+                self.assertTrue(listener_started.wait(timeout=2.0))
+                time.sleep(0.06)
+
+                # Reviewer pauses for human decision (ball -> operator_rev, unanswered yet).
+                paused = client.send_turn(
+                    room_id="pay",
+                    actor="reviewer",
+                    expected_turn_seq=1,
+                    action="ask_operator",
+                    summary_primary="Unsure whether to cap retries at 5.",
+                    summary_next="Waiting for answer.",
+                )
+                self.assertEqual(paused["room"]["ball"], "operator_rev")
+                self.assertFalse(paused["room"]["operator_answered"])
+
+                # Author listener must keep listening while reviewer awaits human.
+                time.sleep(0.12)
+                self.assertTrue(author_thread.is_alive())
+
+                # Author cannot write or close the room during reviewer's operator pause.
+                with self.assertRaises(RemoteAPIError) as blocked_author:
+                    client.send_turn(
+                        room_id="pay",
+                        actor="author",
+                        expected_turn_seq=2,
+                        action="done",
+                        summary_primary="Premature close.",
+                        summary_next="Closed.",
+                    )
+                self.assertEqual(blocked_author.exception.status, 409)
+                self.assertEqual(blocked_author.exception.code, "paused_for_operator")
+
+                # Unanswered operator_rev holds reviewer's listen until an operator message for reviewer/both arrives.
+                with self.assertRaises(ListenTimeoutError):
+                    client.listen_for_ball("pay", role="reviewer", overall_timeout_sec=0.12)
+
+                client.send_operator_message(
+                    room_id="pay",
+                    text="Use 24-hour retry TTL.",
+                    target_role="reviewer",
+                )
+                rev_snap = client.listen_for_ball("pay", role="reviewer", overall_timeout_sec=1.0)
+                self.assertEqual(rev_snap["ball"], "operator_rev")
+                self.assertTrue(rev_snap["operator_answered"])
+                self.assertTrue(author_thread.is_alive())
+
+                # Reviewer resumes after human answer and returns ball to author.
+                client.send_turn(
+                    room_id="pay",
+                    actor="reviewer",
+                    expected_turn_seq=2,
+                    action="return",
+                    summary_primary="Operator confirmed 24-hour retry TTL.",
+                    summary_next="Implement 24-hour cutoff.",
+                )
+
+                author_thread.join(timeout=3.0)
+                self.assertFalse(author_thread.is_alive())
+                self.assertEqual(author_woke_room["room"]["ball"], "developer")
+                self.assertEqual(author_woke_room["room"]["turn_count"], 3)
+            finally:
+                harness.close()
 
     def test_empty_human_summary_is_rejected_with_400(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:

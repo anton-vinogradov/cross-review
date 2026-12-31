@@ -153,9 +153,27 @@ HEX_COMMIT_RE = re.compile(r"^[0-9A-Fa-f]{7,64}$")
 
 DEFAULT_OPPONENT_TIMEOUT_SEC = 4 * 3600.0
 DEFAULT_PICKUP_TIMEOUT_SEC = 15 * 60.0
+DEFAULT_STALL_THRESHOLD_SEC = 30 * 60.0
 DEFAULT_WEBHOOK_TIMEOUT_SEC = 5.0
 DEFAULT_WEBHOOK_MAX_ATTEMPTS = 3
 DEFAULT_WEBHOOK_RETRY_BASE_SEC = 2.0
+
+MAX_ASK_OPTIONS = 8
+MAX_ASK_OPTION_CHARS = 280
+MAX_RECOMMENDATION_CHARS = 400
+DEV_WORK_STATES = frozenset({"waiting_pickup", "working", "waiting_external"})
+ACTIVITY_STATES = frozenset(
+    {
+        "working",
+        "waiting_pickup",
+        "waiting_operator",
+        "waiting_operator_pickup",
+        "listening_idle",
+        "paused",
+        "stalled",
+        "completed",
+    }
+)
 
 
 def _clean_webhook_url(value: str | None, field_name: str) -> str:
@@ -2241,6 +2259,230 @@ def _parse_turn_version_fields(
     return base_commit, head_commit, reviewed_commit, verification
 
 
+def _parse_turn_question_fields(
+    turn_obj: Mapping[str, Any] | dict[str, Any],
+    *,
+    action: str,
+    fallback_obj: Mapping[str, Any] | dict[str, Any] | None = None,
+) -> tuple[list[str], str]:
+    def _pick_opt_field(names: tuple[str, ...], label: str) -> Any:
+        primary_vals = [
+            (n, turn_obj.get(n))
+            for n in names
+            if n in turn_obj and turn_obj.get(n) is not None
+        ]
+        fb_vals = [
+            (n, fallback_obj.get(n))
+            for n in names
+            if fallback_obj is not None and n in fallback_obj and fallback_obj.get(n) is not None
+        ]
+        if len(primary_vals) > 1 and primary_vals[0][1] != primary_vals[1][1]:
+            raise ValidationError(f"conflicting {label} aliases in turn payload")
+        if len(fb_vals) > 1 and fb_vals[0][1] != fb_vals[1][1]:
+            raise ValidationError(f"conflicting {label} aliases in payload")
+        if primary_vals and fb_vals and primary_vals[0][1] != fb_vals[0][1]:
+            raise ValidationError(
+                f"conflicting {label} values between initial_turn and top-level payload"
+            )
+        if primary_vals:
+            return primary_vals[0][1]
+        if fb_vals:
+            return fb_vals[0][1]
+        return None
+
+    raw_options = _pick_opt_field(("options", "question_options"), "options")
+    raw_rec = _pick_opt_field(("recommendation",), "recommendation")
+
+    cleaned_options: list[str] = []
+    if raw_options is not None:
+        if not isinstance(raw_options, list):
+            raise ValidationError("options must be a list of strings")
+        if len(raw_options) > MAX_ASK_OPTIONS:
+            raise ValidationError(f"options cannot exceed {MAX_ASK_OPTIONS} items")
+        for idx, item in enumerate(raw_options, start=1):
+            line = _clean_required_line(item, "options item", MAX_ASK_OPTION_CHARS)
+            m_num = re.match(r"^(\d{1,2})[.)]\s+(.+)$", line)
+            if m_num and int(m_num.group(1)) == idx:
+                line = m_num.group(2).strip()
+            cleaned_options.append(line)
+
+    cleaned_rec = ""
+    if raw_rec is not None:
+        raw_rec_str = _clean_optional_text(raw_rec, "recommendation", MAX_RECOMMENDATION_CHARS)
+        cleaned_rec = " ".join(raw_rec_str.split()) if raw_rec_str else ""
+
+    if (cleaned_options or cleaned_rec) and action != "ask_operator":
+        raise ValidationError("options and recommendation are only valid when action is 'ask_operator'")
+    return cleaned_options, cleaned_rec
+
+
+def _compute_room_activity_meta(
+    room_view: Mapping[str, Any],
+    *,
+    now: float,
+    pickup_timeout_sec: float,
+    stall_threshold_sec: float,
+) -> dict[str, Any]:
+    ball = str(room_view.get("ball") or "developer")
+    work_state = str(room_view.get("work_state") or "handed_off")
+    ball_updated_at = float(room_view.get("ball_updated_at") or room_view.get("updated_at") or now)
+    ball_claimed_at_raw = room_view.get("ball_claimed_at")
+    ball_claimed_at = float(ball_claimed_at_raw) if ball_claimed_at_raw is not None else None
+    ball_activity_at = float(
+        room_view.get("ball_activity_at")
+        or (ball_claimed_at if ball_claimed_at is not None else ball_updated_at)
+    )
+    is_timed_out = bool(room_view.get("opponent_timed_out"))
+    operator_answered = bool(room_view.get("operator_answered"))
+    op_ans_at_raw = room_view.get("operator_answer_at")
+    op_ans_at = float(op_ans_at_raw) if op_ans_at_raw is not None else None
+    pickup_limit = pickup_timeout_sec if pickup_timeout_sec > 0 else stall_threshold_sec
+
+    if ball == "done":
+        return {
+            "activity_state": "completed",
+            "ball_holder": None,
+            "last_activity_at": ball_updated_at,
+            "silence_episode_anchor": None,
+        }
+
+    if ball in ("operator_dev", "operator_rev"):
+        owner_role = "author" if ball == "operator_dev" else "reviewer"
+        if not operator_answered:
+            return {
+                "activity_state": "waiting_operator",
+                "ball_holder": "operator",
+                "last_activity_at": ball_updated_at,
+                "silence_episode_anchor": None,
+            }
+        anchor = op_ans_at if op_ans_at is not None else ball_updated_at
+        stalled = bool(pickup_limit > 0 and max(0.0, now - anchor) >= pickup_limit)
+        return {
+            "activity_state": "stalled" if stalled else "waiting_operator_pickup",
+            "ball_holder": owner_role,
+            "last_activity_at": anchor,
+            "silence_episode_anchor": anchor,
+        }
+
+    holder = "author" if ball == "developer" else "reviewer"
+    if work_state == "in_progress":
+        anchor = ball_activity_at
+        stalled = bool(
+            is_timed_out
+            or (stall_threshold_sec > 0 and max(0.0, now - anchor) >= stall_threshold_sec)
+        )
+        return {
+            "activity_state": "stalled" if stalled else "working",
+            "ball_holder": holder,
+            "last_activity_at": anchor,
+            "silence_episode_anchor": anchor,
+        }
+
+    anchor = ball_updated_at
+    stalled = bool(
+        is_timed_out or (pickup_limit > 0 and max(0.0, now - anchor) >= pickup_limit)
+    )
+    return {
+        "activity_state": "stalled" if stalled else "waiting_pickup",
+        "ball_holder": holder,
+        "last_activity_at": anchor,
+        "silence_episode_anchor": anchor,
+    }
+
+
+def _compute_project_activity_meta(
+    *,
+    phase: str,
+    dev_work_state: str,
+    developer_client: str,
+    active_room_view: Mapping[str, Any] | None,
+    updated_at: float,
+    completed_at: float | None,
+    paused_at: float | None,
+    dev_state_updated_at: float | None,
+    last_model_activity_at: float | None,
+    external_wait_answered: bool,
+    external_wait_answer_at: float | None,
+    now: float,
+    pickup_timeout_sec: float,
+    stall_threshold_sec: float,
+) -> dict[str, Any]:
+    if phase == "completed":
+        return {
+            "activity_state": "completed",
+            "ball_holder": None,
+            "last_activity_at": float(completed_at if completed_at is not None else updated_at),
+            "silence_episode_anchor": None,
+        }
+
+    if active_room_view is not None and active_room_view.get("ball") != "done":
+        return {
+            "activity_state": str(active_room_view["activity_state"]),
+            "ball_holder": active_room_view["ball_holder"],
+            "last_activity_at": float(active_room_view["last_activity_at"]),
+            "silence_episode_anchor": active_room_view["silence_episode_anchor"],
+        }
+
+    if phase == "paused":
+        return {
+            "activity_state": "paused",
+            "ball_holder": "operator",
+            "last_activity_at": float(paused_at if paused_at is not None else updated_at),
+            "silence_episode_anchor": None,
+        }
+
+    pickup_limit = pickup_timeout_sec if pickup_timeout_sec > 0 else stall_threshold_sec
+    eff_dev_state = dev_work_state if dev_work_state in DEV_WORK_STATES else "waiting_pickup"
+    if not developer_client:
+        eff_dev_state = "waiting_pickup"
+
+    if eff_dev_state == "waiting_external":
+        if external_wait_answered:
+            anchor = float(
+                external_wait_answer_at
+                if external_wait_answer_at is not None
+                else (dev_state_updated_at if dev_state_updated_at is not None else updated_at)
+            )
+            stalled = bool(pickup_limit > 0 and max(0.0, now - anchor) >= pickup_limit)
+            return {
+                "activity_state": "stalled" if stalled else "waiting_pickup",
+                "ball_holder": "author",
+                "last_activity_at": anchor,
+                "silence_episode_anchor": anchor,
+            }
+        return {
+            "activity_state": "listening_idle",
+            "ball_holder": "operator",
+            "last_activity_at": float(
+                dev_state_updated_at if dev_state_updated_at is not None else updated_at
+            ),
+            "silence_episode_anchor": None,
+        }
+
+    if eff_dev_state == "waiting_pickup":
+        anchor = float(dev_state_updated_at if dev_state_updated_at is not None else updated_at)
+        stalled = bool(pickup_limit > 0 and max(0.0, now - anchor) >= pickup_limit)
+        return {
+            "activity_state": "stalled" if stalled else "waiting_pickup",
+            "ball_holder": "author",
+            "last_activity_at": anchor,
+            "silence_episode_anchor": anchor,
+        }
+
+    anchor = float(
+        last_model_activity_at
+        if last_model_activity_at is not None
+        else (dev_state_updated_at if dev_state_updated_at is not None else updated_at)
+    )
+    stalled = bool(stall_threshold_sec > 0 and max(0.0, now - anchor) >= stall_threshold_sec)
+    return {
+        "activity_state": "stalled" if stalled else "working",
+        "ball_holder": "author",
+        "last_activity_at": anchor,
+        "silence_episode_anchor": anchor,
+    }
+
+
 def _reject_version_or_findings_without_turn(
     payload: Mapping[str, Any] | dict[str, Any],
     *,
@@ -2248,7 +2490,16 @@ def _reject_version_or_findings_without_turn(
 ) -> None:
     present = [
         k
-        for k in ("findings", "base_commit", "head_commit", "reviewed_commit", "verification")
+        for k in (
+            "findings",
+            "base_commit",
+            "head_commit",
+            "reviewed_commit",
+            "verification",
+            "options",
+            "question_options",
+            "recommendation",
+        )
         if k in payload and payload.get(k) is not None
     ]
     if present:
@@ -2878,6 +3129,7 @@ class ReviewStore:
         opponent_timeout_sec: float = DEFAULT_OPPONENT_TIMEOUT_SEC,
         pickup_timeout_sec: float = DEFAULT_PICKUP_TIMEOUT_SEC,
         *,
+        stall_threshold_sec: float = DEFAULT_STALL_THRESHOLD_SEC,
         notify_webhook_url: str | None = None,
         notify_webhook_timeout_sec: float = DEFAULT_WEBHOOK_TIMEOUT_SEC,
         notify_webhook_max_attempts: int = DEFAULT_WEBHOOK_MAX_ATTEMPTS,
@@ -2892,6 +3144,7 @@ class ReviewStore:
         self._clock = clock
         self.opponent_timeout_sec = float(opponent_timeout_sec)
         self.pickup_timeout_sec = float(pickup_timeout_sec)
+        self.stall_threshold_sec = float(stall_threshold_sec)
         self.notify_webhook_url = _clean_webhook_url(notify_webhook_url, "notify_webhook_url")
         self.public_base_url = _clean_public_base_url(public_base_url, "public_base_url")
         if float(notify_webhook_timeout_sec) <= 0:
@@ -2920,6 +3173,7 @@ class ReviewStore:
         self._next_timeout_deadline_ts: float | None = None
         self._deadline_db_sig: tuple[int, int, int, int] = (0, 0, 0, 0)
         self._cli_listeners: dict[tuple[str, str], int] = {}
+        self._event_wake_callbacks: list[Callable[[], None]] = []
         self._webhook_delivery_lock = threading.Lock()
         self._webhook_wake_lock = threading.Lock()
         self._webhook_cond = threading.Condition(self._webhook_wake_lock)
@@ -2999,6 +3253,60 @@ class ReviewStore:
             self._refresh_deadline_db_sig()
             self._bump_write_gen_and_notify()
 
+    def _record_room_presence_event(self, room_id: str) -> None:
+        """Emit a lightweight `cli_presence` SSE event on standalone rooms without altering `updated_at`."""
+        now = self._clock()
+        conn = self._connect()
+        recorded = False
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            r_row = conn.execute(
+                "SELECT * FROM rooms WHERE room_id = ?",
+                (room_id,),
+            ).fetchone()
+            if r_row is not None and not r_row["project_id"] and r_row["ball"] != "done":
+                cur = conn.execute(
+                    """
+                    INSERT INTO room_events (
+                        room_id, project_id, event_type, turn_seq,
+                        snapshot_json, project_snapshot_json, created_at
+                    ) VALUES (?, NULL, 'cli_presence', NULL, NULL, NULL, ?)
+                    """,
+                    (room_id, now),
+                )
+                ev_seq = int(cur.lastrowid)
+                conn.execute(
+                    "UPDATE rooms SET event_seq = ? WHERE room_id = ?",
+                    (ev_seq, room_id),
+                )
+                r_row_after = conn.execute(
+                    "SELECT * FROM rooms WHERE room_id = ?",
+                    (room_id,),
+                ).fetchone()
+                assert r_row_after is not None
+                room_overview = self._build_room_view(conn, r_row_after, include_turns=False)
+                room_snap_str = json.dumps(room_overview, ensure_ascii=False, separators=(",", ":"))
+                conn.execute(
+                    "UPDATE room_events SET snapshot_json = ? WHERE event_seq = ?",
+                    (room_snap_str, ev_seq),
+                )
+                self._sync_next_timeout_deadline_from_conn(conn)
+                recorded = True
+            conn.execute("COMMIT")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+        if recorded:
+            self._refresh_deadline_db_sig()
+            self._bump_write_gen_and_notify()
+
+    def register_event_wake_callback(self, callback: Callable[[], None]) -> None:
+        with self._cond:
+            self._event_wake_callbacks.append(callback)
+
     def register_cli_listener(
         self,
         *,
@@ -3020,6 +3328,7 @@ class ReviewStore:
 
         eff_proj_id: str | None = None
         eff_active_rid: str | None = None
+        eff_standalone_rid: str | None = None
         try:
             with self._read_tx() as conn:
                 if project_id:
@@ -3040,18 +3349,19 @@ class ReviewStore:
                         """,
                         (room_id,),
                     ).fetchone()
-                    if (
-                        r_row is not None
-                        and r_row["project_id"]
-                        and r_row["ball"] != "done"
-                        and r_row["status"] != "completed"
-                        and r_row["active_room_id"] == room_id
-                    ):
-                        eff_proj_id = str(r_row["project_id"])
-                        eff_active_rid = room_id
+                    if r_row is not None and r_row["ball"] != "done":
+                        if not r_row["project_id"]:
+                            eff_standalone_rid = room_id
+                        elif (
+                            r_row["status"] != "completed"
+                            and r_row["active_room_id"] == room_id
+                        ):
+                            eff_proj_id = str(r_row["project_id"])
+                            eff_active_rid = room_id
         except sqlite3.Error:
             eff_proj_id = None
             eff_active_rid = None
+            eff_standalone_rid = None
 
         key = (target_key, canonical_role)
         with self._cond:
@@ -3060,17 +3370,30 @@ class ReviewStore:
             was_connected = (
                 self._is_cli_role_connected(eff_proj_id, eff_active_rid, canonical_role)
                 if eff_proj_id
-                else False
+                else (
+                    self._is_room_cli_role_connected(eff_standalone_rid, None, canonical_role)
+                    if eff_standalone_rid
+                    else False
+                )
             )
             self._cli_listeners[key] = self._cli_listeners.get(key, 0) + 1
             now_connected = (
                 self._is_cli_role_connected(eff_proj_id, eff_active_rid, canonical_role)
                 if eff_proj_id
-                else False
+                else (
+                    self._is_room_cli_role_connected(eff_standalone_rid, None, canonical_role)
+                    if eff_standalone_rid
+                    else False
+                )
             )
             if eff_proj_id and now_connected != was_connected:
                 try:
                     self._record_project_presence_event(eff_proj_id)
+                except sqlite3.Error:
+                    pass
+            elif eff_standalone_rid and now_connected != was_connected:
+                try:
+                    self._record_room_presence_event(eff_standalone_rid)
                 except sqlite3.Error:
                     pass
         released = False
@@ -3093,10 +3416,28 @@ class ReviewStore:
                             self._record_project_presence_event(eff_proj_id)
                         except sqlite3.Error:
                             pass
+                    elif eff_standalone_rid and not self._closed:
+                        try:
+                            self._record_room_presence_event(eff_standalone_rid)
+                        except sqlite3.Error:
+                            pass
                 else:
                     self._cli_listeners[key] = cur - 1
 
         return _unregister
+
+    def _is_room_cli_role_connected(
+        self,
+        room_id: str,
+        project_id: str | None,
+        canonical_role: str,
+    ) -> bool:
+        with self._cond:
+            if self._cli_listeners.get((f"r:{room_id}", canonical_role), 0) > 0:
+                return True
+            if project_id and self._cli_listeners.get((f"p:{project_id}", canonical_role), 0) > 0:
+                return True
+            return False
 
     def _is_cli_role_connected(
         self,
@@ -3168,6 +3509,12 @@ class ReviewStore:
         with self._cond:
             self._closed = True
             self._cond.notify_all()
+            callbacks = list(self._event_wake_callbacks)
+        for cb in callbacks:
+            try:
+                cb()
+            except Exception:
+                pass
         if self._webhook_thread is not None and self._webhook_thread.is_alive():
             self._webhook_thread.join(
                 timeout=min(5.0, max(0.5, self.notify_webhook_timeout_sec + 1.0))
@@ -3176,18 +3523,30 @@ class ReviewStore:
     def notify_all(self) -> None:
         with self._cond:
             self._cond.notify_all()
+            callbacks = list(self._event_wake_callbacks)
         if self._webhook_enabled:
             with self._webhook_cond:
                 self._webhook_cond.notify_all()
+        for cb in callbacks:
+            try:
+                cb()
+            except Exception:
+                pass
 
     def _bump_write_gen_and_notify(self) -> None:
         with self._cond:
             self._write_gen += 1
             self._cond.notify_all()
+            callbacks = list(self._event_wake_callbacks)
         if self._webhook_enabled:
             with self._webhook_cond:
                 self._webhook_wake_gen += 1
                 self._webhook_cond.notify_all()
+        for cb in callbacks:
+            try:
+                cb()
+            except Exception:
+                pass
 
     def _db_file_signature(self) -> tuple[int, int, int, int]:
         """Fast stat-only signature to spot writes made by other OS processes without SQL polling."""
@@ -3266,6 +3625,10 @@ class ReviewStore:
                     operator_paused INTEGER NOT NULL DEFAULT 0,
                     pause_reason TEXT NOT NULL DEFAULT '',
                     paused_at REAL,
+                    dev_work_state TEXT NOT NULL DEFAULT 'waiting_pickup',
+                    dev_state_updated_at REAL,
+                    dev_wait_after_op_msg_id INTEGER NOT NULL DEFAULT 0,
+                    last_model_activity_at REAL,
                     review_count INTEGER NOT NULL DEFAULT 0,
                     active_room_id TEXT,
                     state_version INTEGER NOT NULL DEFAULT 1,
@@ -3327,6 +3690,8 @@ class ReviewStore:
                     head_commit TEXT NOT NULL DEFAULT '',
                     reviewed_commit TEXT NOT NULL DEFAULT '',
                     verification TEXT NOT NULL DEFAULT '',
+                    options_json TEXT NOT NULL DEFAULT '[]',
+                    recommendation TEXT NOT NULL DEFAULT '',
                     request_id TEXT NOT NULL,
                     payload_hash TEXT NOT NULL,
                     created_at REAL NOT NULL,
@@ -3394,6 +3759,48 @@ class ReviewStore:
                     changed INTEGER NOT NULL DEFAULT 0,
                     created_at REAL NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS telegram_bot_state (
+                    bot_id TEXT PRIMARY KEY,
+                    chat_id TEXT NOT NULL DEFAULT '',
+                    chat_locked INTEGER NOT NULL DEFAULT 0,
+                    active_message_id INTEGER,
+                    pending_finalize_message_id INTEGER,
+                    last_rendered_hash TEXT NOT NULL DEFAULT '',
+                    last_edit_at REAL NOT NULL DEFAULT 0,
+                    last_event_seq INTEGER NOT NULL DEFAULT 0,
+                    next_update_id INTEGER NOT NULL DEFAULT 0,
+                    avatar_hash TEXT NOT NULL DEFAULT '',
+                    updated_at REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS telegram_message_targets (
+                    bot_id TEXT NOT NULL,
+                    chat_id TEXT NOT NULL,
+                    message_id INTEGER NOT NULL,
+                    target_kind TEXT NOT NULL,
+                    project_id TEXT,
+                    room_id TEXT,
+                    ask_turn_seq INTEGER,
+                    ask_role TEXT,
+                    options_json TEXT NOT NULL DEFAULT '[]',
+                    recommendation TEXT NOT NULL DEFAULT '',
+                    header_html TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL,
+                    PRIMARY KEY (bot_id, chat_id, message_id)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_telegram_targets_room
+                    ON telegram_message_targets(room_id, ask_turn_seq);
+
+                CREATE TABLE IF NOT EXISTS telegram_stall_alerts (
+                    bot_id TEXT NOT NULL,
+                    target_key TEXT NOT NULL,
+                    episode_anchor_ts REAL NOT NULL,
+                    event_seq INTEGER NOT NULL DEFAULT 0,
+                    alerted_at REAL NOT NULL,
+                    PRIMARY KEY (bot_id, target_key, episode_anchor_ts)
+                );
                 """
             )
             wh_cols = {
@@ -3421,6 +3828,34 @@ class ReviewStore:
                 conn.execute("ALTER TABLE projects ADD COLUMN pause_reason TEXT NOT NULL DEFAULT ''")
             if "paused_at" not in proj_cols:
                 conn.execute("ALTER TABLE projects ADD COLUMN paused_at REAL")
+            if "dev_work_state" not in proj_cols:
+                conn.execute(
+                    "ALTER TABLE projects ADD COLUMN dev_work_state TEXT NOT NULL DEFAULT 'waiting_pickup'"
+                )
+                conn.execute(
+                    """
+                    UPDATE projects
+                    SET dev_work_state = CASE
+                        WHEN status != 'completed' AND active_room_id IS NULL AND review_count > 0 AND COALESCE(operator_paused, 0) = 0
+                        THEN 'working'
+                        ELSE 'waiting_pickup'
+                    END
+                    """
+                )
+            if "dev_state_updated_at" not in proj_cols:
+                conn.execute("ALTER TABLE projects ADD COLUMN dev_state_updated_at REAL")
+                conn.execute(
+                    "UPDATE projects SET dev_state_updated_at = updated_at WHERE dev_state_updated_at IS NULL"
+                )
+            if "dev_wait_after_op_msg_id" not in proj_cols:
+                conn.execute(
+                    "ALTER TABLE projects ADD COLUMN dev_wait_after_op_msg_id INTEGER NOT NULL DEFAULT 0"
+                )
+            if "last_model_activity_at" not in proj_cols:
+                conn.execute("ALTER TABLE projects ADD COLUMN last_model_activity_at REAL")
+                conn.execute(
+                    "UPDATE projects SET last_model_activity_at = updated_at WHERE last_model_activity_at IS NULL"
+                )
 
             room_cols = {
                 row["name"]
@@ -3470,6 +3905,10 @@ class ReviewStore:
                 conn.execute("ALTER TABLE turns ADD COLUMN reviewed_commit TEXT NOT NULL DEFAULT ''")
             if "verification" not in turn_cols:
                 conn.execute("ALTER TABLE turns ADD COLUMN verification TEXT NOT NULL DEFAULT ''")
+            if "options_json" not in turn_cols:
+                conn.execute("ALTER TABLE turns ADD COLUMN options_json TEXT NOT NULL DEFAULT '[]'")
+            if "recommendation" not in turn_cols:
+                conn.execute("ALTER TABLE turns ADD COLUMN recommendation TEXT NOT NULL DEFAULT ''")
             conn.execute(
                 """
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_rooms_create_request_id
@@ -4530,6 +4969,12 @@ class ReviewStore:
             "head_commit": str(row["head_commit"] or "") if "head_commit" in keys else "",
             "reviewed_commit": str(row["reviewed_commit"] or "") if "reviewed_commit" in keys else "",
             "verification": str(row["verification"] or "") if "verification" in keys else "",
+            "options": (
+                [str(x) for x in _safe_json_list(row["options_json"])]
+                if "options_json" in keys
+                else []
+            ),
+            "recommendation": str(row["recommendation"] or "") if "recommendation" in keys else "",
             "created_at": float(row["created_at"]),
         }
         if include_details:
@@ -4796,6 +5241,42 @@ class ReviewStore:
             else None
         )
 
+        operator_answered = False
+        operator_answer_msg_id: int | None = None
+        operator_answer_at: float | None = None
+        if room_row["ball"] in ("operator_dev", "operator_rev"):
+            pause_owner_target = "author" if room_row["ball"] == "operator_dev" else "reviewer"
+            ans_row = conn.execute(
+                """
+                SELECT message_id, created_at
+                FROM operator_messages
+                WHERE room_id = ?
+                  AND after_turn_seq = ?
+                  AND COALESCE(message_kind, 'operator') = 'operator'
+                  AND (CASE WHEN target_role = 'developer' THEN 'author' ELSE COALESCE(target_role, 'both') END) IN ('both', ?)
+                ORDER BY message_id DESC
+                LIMIT 1
+                """,
+                (room_id, bound_turn_count, pause_owner_target),
+            ).fetchone()
+            if ans_row is not None:
+                operator_answered = True
+                operator_answer_msg_id = int(ans_row["message_id"])
+                operator_answer_at = float(ans_row["created_at"])
+
+        is_room_done = room_row["ball"] == "done"
+        cli_author_conn = (
+            False
+            if is_room_done
+            else self._is_room_cli_role_connected(room_id, proj_id, "developer")
+        )
+        cli_rev_conn = (
+            False
+            if is_room_done
+            else self._is_room_cli_role_connected(room_id, proj_id, "reviewer")
+        )
+        now_view = self._clock()
+
         view: dict[str, Any] = {
             "room_id": room_id,
             "project_id": proj_id,
@@ -4812,6 +5293,11 @@ class ReviewStore:
             "event_seq": int(room_row["event_seq"]),
             "last_operator_msg_id": last_op_id,
             "latest_operator_message": latest_op,
+            "operator_answered": operator_answered,
+            "operator_answer_msg_id": operator_answer_msg_id,
+            "operator_answer_at": operator_answer_at,
+            "cli_author_connected": cli_author_conn,
+            "cli_reviewer_connected": cli_rev_conn,
             "created_at": float(room_row["created_at"]),
             "updated_at": float(room_row["updated_at"]),
             "ball_updated_at": float(room_row["ball_updated_at"]),
@@ -4826,7 +5312,18 @@ class ReviewStore:
             "findings_summary": findings_summary,
             "version_binding": version_binding,
             "latest_turn": latest_turn,
+            "stall_threshold_sec": self.stall_threshold_sec,
+            "pickup_timeout_sec": self.pickup_timeout_sec,
+            "server_now": now_view,
         }
+        view.update(
+            _compute_room_activity_meta(
+                view,
+                now=now_view,
+                pickup_timeout_sec=self.pickup_timeout_sec,
+                stall_threshold_sec=self.stall_threshold_sec,
+            )
+        )
         if include_turns:
             view["turns"] = [
                 self._turn_row_to_dict(r, include_details=True) for r in full_turn_rows
@@ -4988,6 +5485,68 @@ class ReviewStore:
             else None
         )
 
+        raw_dev_ws = (
+            str(proj_row["dev_work_state"] or "waiting_pickup")
+            if "dev_work_state" in proj_keys
+            else "waiting_pickup"
+        )
+        dev_work_state = raw_dev_ws if raw_dev_ws in DEV_WORK_STATES else "waiting_pickup"
+        dev_state_updated_at = (
+            float(proj_row["dev_state_updated_at"])
+            if ("dev_state_updated_at" in proj_keys and proj_row["dev_state_updated_at"] is not None)
+            else float(proj_row["updated_at"])
+        )
+        dev_wait_after_op_msg_id = (
+            int(proj_row["dev_wait_after_op_msg_id"] or 0)
+            if "dev_wait_after_op_msg_id" in proj_keys
+            else 0
+        )
+        last_model_activity_at = (
+            float(proj_row["last_model_activity_at"])
+            if ("last_model_activity_at" in proj_keys and proj_row["last_model_activity_at"] is not None)
+            else float(proj_row["updated_at"])
+        )
+        external_wait_answered = False
+        external_wait_answer_at: float | None = None
+        if phase == "developing" and dev_work_state == "waiting_external":
+            ext_row = conn.execute(
+                """
+                SELECT message_id, created_at
+                FROM operator_messages
+                WHERE project_id = ?
+                  AND message_id > ?
+                  AND COALESCE(message_kind, 'operator') = 'operator'
+                  AND (CASE WHEN target_role = 'developer' THEN 'author' ELSE COALESCE(target_role, 'both') END) IN ('both', 'author')
+                ORDER BY message_id DESC
+                LIMIT 1
+                """,
+                (project_id, dev_wait_after_op_msg_id),
+            ).fetchone()
+            if ext_row is not None:
+                external_wait_answered = True
+                external_wait_answer_at = float(ext_row["created_at"])
+
+        now_proj_view = self._clock()
+        completed_at_val = (
+            float(proj_row["completed_at"]) if proj_row["completed_at"] is not None else None
+        )
+        proj_act_meta = _compute_project_activity_meta(
+            phase=phase,
+            dev_work_state=dev_work_state,
+            developer_client=str(proj_row["developer_client"] or ""),
+            active_room_view=active_room_view,
+            updated_at=float(proj_row["updated_at"]),
+            completed_at=completed_at_val,
+            paused_at=paused_at,
+            dev_state_updated_at=dev_state_updated_at,
+            last_model_activity_at=last_model_activity_at,
+            external_wait_answered=external_wait_answered,
+            external_wait_answer_at=external_wait_answer_at,
+            now=now_proj_view,
+            pickup_timeout_sec=self.pickup_timeout_sec,
+            stall_threshold_sec=self.stall_threshold_sec,
+        )
+
         view: dict[str, Any] = {
             "project_id": project_id,
             "title": proj_row["title"],
@@ -4998,6 +5557,10 @@ class ReviewStore:
             "reviewer_client": proj_row["reviewer_client"],
             "status": status,
             "phase": phase,
+            "dev_work_state": dev_work_state,
+            "dev_wait_after_op_msg_id": dev_wait_after_op_msg_id,
+            "external_wait_answered": external_wait_answered,
+            "external_wait_answer_at": external_wait_answer_at,
             "operator_paused": operator_paused,
             "pause_reason": pause_reason,
             "paused_at": paused_at,
@@ -5029,10 +5592,14 @@ class ReviewStore:
             ),
             "created_at": float(proj_row["created_at"]),
             "updated_at": float(proj_row["updated_at"]),
-            "completed_at": float(proj_row["completed_at"]) if proj_row["completed_at"] is not None else None,
+            "completed_at": completed_at_val,
+            "stall_threshold_sec": self.stall_threshold_sec,
+            "pickup_timeout_sec": self.pickup_timeout_sec,
+            "server_now": now_proj_view,
             "active_room": active_room_view,
             "latest_room": latest_room_view,
         }
+        view.update(proj_act_meta)
         if include_details:
             rev_rows = conn.execute(
                 """
@@ -5428,7 +5995,7 @@ class ReviewStore:
             _reject_version_or_findings_without_turn(
                 payload, context="create_room without initial_turn"
             )
-        parsed_initial: tuple[str, str, str, str, str, str, str, str] | None = None
+        parsed_initial: tuple[str, str, str, str, str, str, str, str, list[str], str] | None = None
         parsed_init_findings: list[dict[str, Any]] | None = None
         if initial_turn is not None:
             if not isinstance(initial_turn, dict):
@@ -5458,6 +6025,11 @@ class ReviewStore:
                 actor="developer",
                 fallback_obj=payload,
             )
+            init_opts, init_rec = _parse_turn_question_fields(
+                initial_turn,
+                action=action,
+                fallback_obj=payload,
+            )
             parsed_init_findings = _extract_initial_findings_patch(payload, initial_turn)
             init_req_id = _clean_optional_request_id(initial_turn.get("request_id"))
             if create_req_id is None and init_req_id is not None:
@@ -5471,6 +6043,8 @@ class ReviewStore:
                 init_base_c,
                 init_head_c,
                 init_verif,
+                init_opts,
+                init_rec,
             )
             if action == "done" and initial_message:
                 raise ValidationError(
@@ -5491,6 +6065,10 @@ class ReviewStore:
                 init_turn_hash_obj["head_commit"] = parsed_initial[6]
             if parsed_initial[7]:
                 init_turn_hash_obj["verification"] = parsed_initial[7]
+            if parsed_initial[8]:
+                init_turn_hash_obj["options"] = parsed_initial[8]
+            if parsed_initial[9]:
+                init_turn_hash_obj["recommendation"] = parsed_initial[9]
             if parsed_init_findings is not None:
                 init_turn_hash_obj["findings"] = parsed_init_findings
 
@@ -5620,7 +6198,18 @@ class ReviewStore:
                 )
 
                 if parsed_initial is not None:
-                    act, s_primary, s_next, details, turn_req_id, init_base_c, init_head_c, init_verif = parsed_initial
+                    (
+                        act,
+                        s_primary,
+                        s_next,
+                        details,
+                        turn_req_id,
+                        init_base_c,
+                        init_head_c,
+                        init_verif,
+                        init_opts,
+                        init_rec,
+                    ) = parsed_initial
                     t_hash_dict: dict[str, Any] = {
                         "actor": "developer",
                         "action": act,
@@ -5634,6 +6223,10 @@ class ReviewStore:
                         t_hash_dict["head_commit"] = init_head_c
                     if init_verif:
                         t_hash_dict["verification"] = init_verif
+                    if init_opts:
+                        t_hash_dict["options"] = init_opts
+                    if init_rec:
+                        t_hash_dict["recommendation"] = init_rec
                     if parsed_init_findings is not None:
                         t_hash_dict["findings"] = parsed_init_findings
                     p_hash = _payload_digest(t_hash_dict)
@@ -5643,8 +6236,9 @@ class ReviewStore:
                             room_id, seq, actor, client_name, action, ball_after,
                             summary_primary, summary_next, details,
                             base_commit, head_commit, reviewed_commit, verification,
+                            options_json, recommendation,
                             request_id, payload_hash, created_at
-                        ) VALUES (?, 1, 'developer', ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?)
+                        ) VALUES (?, 1, 'developer', ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             room_id,
@@ -5657,6 +6251,8 @@ class ReviewStore:
                             init_base_c,
                             init_head_c,
                             init_verif,
+                            json.dumps(init_opts, ensure_ascii=False, separators=(",", ":")),
+                            init_rec,
                             turn_req_id,
                             p_hash,
                             now,
@@ -5807,12 +6403,21 @@ class ReviewStore:
                     own_pause_ball(requested_role),
                 )
                 subtask_changed = bool(can_edit_subtask and (row["subtask"] or "") != new_subtask)
-                first_reviewer_at_zero = bool(
-                    cur_turn == 0 and not row["reviewer_client"] and requested_role == "reviewer"
+                next_dev_client = (
+                    client_name if requested_role == "developer" else (row["developer_client"] or "")
+                )
+                next_rev_client = (
+                    client_name if requested_role == "reviewer" else (row["reviewer_client"] or "")
+                )
+                became_both_present_at_zero = bool(
+                    cur_turn == 0
+                    and (not row["developer_client"] or not row["reviewer_client"])
+                    and next_dev_client
+                    and next_rev_client
                 )
                 reset_activity = bool(
-                    first_reviewer_at_zero
-                    or (row["ball"] == requested_role and (is_now_claimed or cur_turn == 0))
+                    became_both_present_at_zero
+                    or (row["ball"] == requested_role and (should_claim or subtask_changed))
                 )
                 had_opp_timeout = bool(reset_activity and row["timeout_notified_activity_at"] is not None)
                 had_pickup_timeout = bool(should_claim and row["pickup_notified_activity_at"] is not None)
@@ -5878,11 +6483,17 @@ class ReviewStore:
                                 room_id,
                             ),
                         )
-                    if proj_id and name_changed:
-                        conn.execute(
-                            f"UPDATE projects SET {col} = ?, updated_at = ? WHERE project_id = ?",
-                            (client_name, now, proj_id),
-                        )
+                    if proj_id and (name_changed or should_claim or subtask_changed):
+                        if name_changed:
+                            conn.execute(
+                                f"UPDATE projects SET {col} = ?, last_model_activity_at = ?, updated_at = ? WHERE project_id = ?",
+                                (client_name, now, now, proj_id),
+                            )
+                        else:
+                            conn.execute(
+                                "UPDATE projects SET last_model_activity_at = ? WHERE project_id = ?",
+                                (now, proj_id),
+                            )
                     self._record_event(conn, room_id, f"{requested_role}_joined", now, project_id=proj_id)
                 elif reset_activity:
                     conn.execute(
@@ -6065,6 +6676,10 @@ class ReviewStore:
             payload,
             actor=actor,
         )
+        turn_options, turn_recommendation = _parse_turn_question_fields(
+            payload,
+            action=action,
+        )
         parsed_findings_edit: list[dict[str, Any]] | None = (
             _parse_findings_patch(payload["findings"])
             if "findings" in payload and payload.get("findings") is not None
@@ -6086,6 +6701,10 @@ class ReviewStore:
             hash_input["reviewed_commit"] = reviewed_commit
         if verification:
             hash_input["verification"] = verification
+        if turn_options:
+            hash_input["options"] = turn_options
+        if turn_recommendation:
+            hash_input["recommendation"] = turn_recommendation
         if parsed_findings_edit is not None:
             hash_input["findings"] = parsed_findings_edit
         if has_subtask:
@@ -6534,8 +7153,9 @@ class ReviewStore:
                         room_id, seq, actor, client_name, action, ball_after,
                         summary_primary, summary_next, details,
                         base_commit, head_commit, reviewed_commit, verification,
+                        options_json, recommendation,
                         request_id, payload_hash, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         room_id,
@@ -6551,6 +7171,8 @@ class ReviewStore:
                         head_commit,
                         reviewed_commit,
                         verification,
+                        json.dumps(turn_options, ensure_ascii=False, separators=(",", ":")),
+                        turn_recommendation,
                         request_id,
                         p_hash,
                         now,
@@ -6636,10 +7258,12 @@ class ReviewStore:
                                 SET active_room_id = NULL, status = 'completed', completed_by = 'reviewer',
                                     completion_summary = ?, current_stage = '',
                                     artifacts_json = ?, operator_paused = 0, pause_reason = '', paused_at = NULL,
+                                    dev_work_state = 'waiting_pickup', dev_state_updated_at = ?, dev_wait_after_op_msg_id = 0,
+                                    last_model_activity_at = ?,
                                     state_version = state_version + 1, updated_at = ?, completed_at = ?
                                 WHERE project_id = ?
                                 """,
-                                (summary_primary, art_json_str, now, now, room_proj_id),
+                                (summary_primary, art_json_str, now, now, now, now, room_proj_id),
                             )
                             ev_type = "project_approved"
                         else:
@@ -6648,23 +7272,31 @@ class ReviewStore:
                                 UPDATE projects
                                 SET active_room_id = CASE WHEN active_room_id = ? THEN NULL ELSE active_room_id END,
                                     artifacts_json = ?,
+                                    dev_work_state = 'waiting_pickup', dev_state_updated_at = ?, dev_wait_after_op_msg_id = 0,
+                                    last_model_activity_at = ?,
                                     state_version = state_version + 1, updated_at = ?
                                 WHERE project_id = ?
                                 """,
-                                (room_id, art_json_str, now, room_proj_id),
+                                (room_id, art_json_str, now, now, now, room_proj_id),
                             )
                     elif reviewer_ver_changed:
                         conn.execute(
                             """
                             UPDATE projects
-                            SET artifacts_json = ?, state_version = state_version + 1, updated_at = ?
+                            SET artifacts_json = ?, last_model_activity_at = ?, state_version = state_version + 1, updated_at = ?
                             WHERE project_id = ?
                             """,
                             (
                                 json.dumps(cur_artifacts, ensure_ascii=False, separators=(",", ":")),
                                 now,
+                                now,
                                 room_proj_id,
                             ),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE projects SET last_model_activity_at = ? WHERE project_id = ?",
+                            (now, room_proj_id),
                         )
 
                 self._record_event(
@@ -7223,11 +7855,17 @@ class ReviewStore:
                             room_id,
                         ),
                     )
-                    if room_proj_id and name_changed:
-                        conn.execute(
-                            f"UPDATE projects SET {role_col} = ? WHERE project_id = ?",
-                            (next_client, room_proj_id),
-                        )
+                    if room_proj_id:
+                        if name_changed:
+                            conn.execute(
+                                f"UPDATE projects SET {role_col} = ?, last_model_activity_at = ? WHERE project_id = ?",
+                                (next_client, now, room_proj_id),
+                            )
+                        elif should_claim or did_real_work:
+                            conn.execute(
+                                "UPDATE projects SET last_model_activity_at = ? WHERE project_id = ?",
+                                (now, room_proj_id),
+                            )
                     ev_type = (
                         "ball_claimed"
                         if (
@@ -7252,6 +7890,11 @@ class ReviewStore:
                         "UPDATE rooms SET ball_activity_at = ? WHERE room_id = ?",
                         (now, room_id),
                     )
+                    if room_proj_id:
+                        conn.execute(
+                            "UPDATE projects SET last_model_activity_at = ? WHERE project_id = ?",
+                            (now, room_proj_id),
+                        )
 
                 if req_id is not None:
                     conn.execute(
@@ -7692,6 +8335,11 @@ class ReviewStore:
                 actor="developer",
                 fallback_obj=payload,
             )
+            init_opts_p, init_rec_p = _parse_turn_question_fields(
+                initial_turn,
+                action=act,
+                fallback_obj=payload,
+            )
             parsed_init_findings = _extract_initial_findings_patch(payload, initial_turn)
             init_req_id = _clean_optional_request_id(initial_turn.get("request_id"))
             if create_req_id is None and init_req_id is not None:
@@ -7705,6 +8353,8 @@ class ReviewStore:
                 init_base_c,
                 init_head_c,
                 init_verif,
+                init_opts_p,
+                init_rec_p,
             )
 
         init_proj_turn_hash_obj: dict[str, Any] | None = None
@@ -7721,6 +8371,10 @@ class ReviewStore:
                 init_proj_turn_hash_obj["head_commit"] = parsed_initial[6]
             if parsed_initial[7]:
                 init_proj_turn_hash_obj["verification"] = parsed_initial[7]
+            if parsed_initial[8]:
+                init_proj_turn_hash_obj["options"] = parsed_initial[8]
+            if parsed_initial[9]:
+                init_proj_turn_hash_obj["recommendation"] = parsed_initial[9]
             if parsed_init_findings is not None:
                 init_proj_turn_hash_obj["findings"] = parsed_init_findings
 
@@ -7820,6 +8474,17 @@ class ReviewStore:
                     else:
                         room_id = self._generate_unique_room_id(conn)
 
+                init_dev_ws = (
+                    "waiting_pickup"
+                    if (room_id is None and (is_operator_created or not developer_client))
+                    else "working"
+                )
+                init_model_act_at = (
+                    None
+                    if (room_id is None and is_operator_created and not developer_client)
+                    else now
+                )
+
                 conn.execute(
                     """
                     INSERT INTO projects (
@@ -7827,9 +8492,10 @@ class ReviewStore:
                         status, completed_by, completion_summary,
                         done_items_json, remaining_items_json, deferred_items_json, artifacts_json,
                         outcomes_json, steps_json,
+                        dev_work_state, dev_state_updated_at, dev_wait_after_op_msg_id, last_model_activity_at,
                         review_count, active_room_id, state_version, event_seq,
                         create_request_id, create_payload_hash, created_at, updated_at, completed_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', NULL, '', ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, NULL)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', NULL, '', ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 1, 0, ?, ?, ?, ?, NULL)
                     """,
                     (
                         project_id,
@@ -7845,6 +8511,9 @@ class ReviewStore:
                         json.dumps(init_artifacts, ensure_ascii=False, separators=(",", ":")),
                         json.dumps(init_outcomes, ensure_ascii=False, separators=(",", ":")),
                         json.dumps(init_steps, ensure_ascii=False, separators=(",", ":")),
+                        init_dev_ws,
+                        now,
+                        init_model_act_at,
                         1 if room_id is not None else 0,
                         room_id,
                         create_req_id,
@@ -7855,7 +8524,18 @@ class ReviewStore:
                 )
 
                 if parsed_initial is not None and room_id is not None:
-                    act, s_primary, s_next, details, turn_req_id, init_base_c, init_head_c, init_verif = parsed_initial
+                    (
+                        act,
+                        s_primary,
+                        s_next,
+                        details,
+                        turn_req_id,
+                        init_base_c,
+                        init_head_c,
+                        init_verif,
+                        init_opts_p,
+                        init_rec_p,
+                    ) = parsed_initial
                     initial_ball = "reviewer" if act == "review" else "operator_dev"
                     map_snap_str = json.dumps(
                         _build_map_snapshot_dict(
@@ -7916,6 +8596,10 @@ class ReviewStore:
                         t_hash_obj["head_commit"] = init_head_c
                     if init_verif:
                         t_hash_obj["verification"] = init_verif
+                    if init_opts_p:
+                        t_hash_obj["options"] = init_opts_p
+                    if init_rec_p:
+                        t_hash_obj["recommendation"] = init_rec_p
                     if parsed_init_findings is not None:
                         t_hash_obj["findings"] = parsed_init_findings
                     t_hash = _payload_digest(t_hash_obj)
@@ -7925,8 +8609,9 @@ class ReviewStore:
                             room_id, seq, actor, client_name, action, ball_after,
                             summary_primary, summary_next, details,
                             base_commit, head_commit, reviewed_commit, verification,
+                            options_json, recommendation,
                             request_id, payload_hash, created_at
-                        ) VALUES (?, 1, 'developer', ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?)
+                        ) VALUES (?, 1, 'developer', ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             room_id,
@@ -7939,6 +8624,8 @@ class ReviewStore:
                             init_base_c,
                             init_head_c,
                             init_verif,
+                            json.dumps(init_opts_p, ensure_ascii=False, separators=(",", ":")),
+                            init_rec_p,
                             turn_req_id,
                             t_hash,
                             now,
@@ -8120,6 +8807,8 @@ class ReviewStore:
 
                 room_changed = False
                 reset_activity = False
+                should_claim = False
+                subtask_changed = False
                 if ar_row is not None and active_rid is not None:
                     cur_turn = int(ar_row["turn_count"])
                     cur_claimed_seq = ar_row["ball_claimed_turn_seq"]
@@ -8135,7 +8824,7 @@ class ReviewStore:
                         own_pause_ball(requested_role),
                     )
                     subtask_changed = bool(can_edit_subtask and (ar_row["subtask"] or "") != new_subtask)
-                    reset_activity = bool(ar_row["ball"] == requested_role and is_now_claimed)
+                    reset_activity = bool(ar_row["ball"] == requested_role and (should_claim or subtask_changed))
                     had_opp_timeout = bool(reset_activity and ar_row["timeout_notified_activity_at"] is not None)
                     had_pickup_timeout = bool(should_claim and ar_row["pickup_notified_activity_at"] is not None)
                     was_timed_out = had_opp_timeout or had_pickup_timeout
@@ -8208,9 +8897,20 @@ class ReviewStore:
                         )
 
                 if proj_name_changed:
+                    if should_claim or subtask_changed:
+                        conn.execute(
+                            f"UPDATE projects SET {col} = ?, last_model_activity_at = ?, updated_at = ? WHERE project_id = ?",
+                            (client_name, now, now, project_id),
+                        )
+                    else:
+                        conn.execute(
+                            f"UPDATE projects SET {col} = ?, updated_at = ? WHERE project_id = ?",
+                            (client_name, now, project_id),
+                        )
+                elif should_claim or subtask_changed:
                     conn.execute(
-                        f"UPDATE projects SET {col} = ?, updated_at = ? WHERE project_id = ?",
-                        (client_name, now, project_id),
+                        "UPDATE projects SET last_model_activity_at = ? WHERE project_id = ?",
+                        (now, project_id),
                     )
                 any_changed = proj_name_changed or room_changed
                 if any_changed:
@@ -8325,6 +9025,11 @@ class ReviewStore:
             actor="developer",
             fallback_obj=payload,
         )
+        rev_opts, rev_rec = _parse_turn_question_fields(
+            initial_turn,
+            action=act,
+            fallback_obj=payload,
+        )
         parsed_rev_findings = _extract_initial_findings_patch(payload, initial_turn)
 
         explicit_title = _clean_optional_text(payload.get("title"), "title", MAX_TITLE_CHARS)
@@ -8359,6 +9064,10 @@ class ReviewStore:
             rev_init_turn_hash["head_commit"] = rev_head_c
         if rev_verif:
             rev_init_turn_hash["verification"] = rev_verif
+        if rev_opts:
+            rev_init_turn_hash["options"] = rev_opts
+        if rev_rec:
+            rev_init_turn_hash["recommendation"] = rev_rec
         if parsed_rev_findings is not None:
             rev_init_turn_hash["findings"] = parsed_rev_findings
         req_hash_fields: dict[str, Any] = {
@@ -8658,6 +9367,10 @@ class ReviewStore:
                     t_hash_obj_rev["head_commit"] = rev_head_c
                 if rev_verif:
                     t_hash_obj_rev["verification"] = rev_verif
+                if rev_opts:
+                    t_hash_obj_rev["options"] = rev_opts
+                if rev_rec:
+                    t_hash_obj_rev["recommendation"] = rev_rec
                 if parsed_rev_findings is not None:
                     t_hash_obj_rev["findings"] = parsed_rev_findings
                 t_hash = _payload_digest(t_hash_obj_rev)
@@ -8667,8 +9380,9 @@ class ReviewStore:
                         room_id, seq, actor, client_name, action, ball_after,
                         summary_primary, summary_next, details,
                         base_commit, head_commit, reviewed_commit, verification,
+                        options_json, recommendation,
                         request_id, payload_hash, created_at
-                    ) VALUES (?, 1, 'developer', ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?)
+                    ) VALUES (?, 1, 'developer', ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         room_id,
@@ -8681,6 +9395,8 @@ class ReviewStore:
                         rev_base_c,
                         rev_head_c,
                         rev_verif,
+                        json.dumps(rev_opts, ensure_ascii=False, separators=(",", ":")),
+                        rev_rec,
                         req_id,
                         t_hash,
                         now,
@@ -8693,6 +9409,8 @@ class ReviewStore:
                     SET developer_client = ?, goal = ?, goal_spec = ?, current_stage = ?,
                         done_items_json = ?, remaining_items_json = ?, deferred_items_json = ?,
                         artifacts_json = ?, outcomes_json = ?, steps_json = ?,
+                        dev_work_state = 'working', dev_state_updated_at = ?, dev_wait_after_op_msg_id = 0,
+                        last_model_activity_at = ?,
                         review_count = ?, active_room_id = ?,
                         state_version = state_version + 1, updated_at = ?
                     WHERE project_id = ?
@@ -8708,6 +9426,8 @@ class ReviewStore:
                         json.dumps(eff_artifacts, ensure_ascii=False, separators=(",", ":")),
                         json.dumps(eff_outcomes, ensure_ascii=False, separators=(",", ":")),
                         json.dumps(eff_steps, ensure_ascii=False, separators=(",", ":")),
+                        now,
+                        now,
                         next_rev_num,
                         room_id,
                         now,
@@ -8832,6 +9552,11 @@ class ReviewStore:
             empty_roadmap_in,
             _,
         ) = _parse_roadmap_edit_inputs(payload)
+        raw_wait_ext = payload.get("wait_external")
+        if raw_wait_ext is not None and not isinstance(raw_wait_ext, bool):
+            raise ValidationError("wait_external must be a boolean")
+        wait_external_in = bool(raw_wait_ext)
+
         explicit_client = _clean_optional_text(
             payload.get("client_name"),
             "client_name",
@@ -8842,40 +9567,41 @@ class ReviewStore:
         req_id = _clean_optional_request_id(payload.get("request_id"))
         pprog_req_hash = ""
         if req_id is not None:
-            pprog_req_hash = _payload_digest(
-                {
-                    "op": "project_progress",
-                    "project_id": project_id,
-                    "room_id": None,
-                    "actor": actor,
-                    "expected_state_version": exp_state_ver,
-                    "has_stage": has_stage,
-                    "current_stage": cleaned_stage,
-                    "client_name": explicit_client,
-                    "goal": goal_in,
-                    "goal_spec": goal_spec_in,
-                    "artifacts": parsed_artifacts_in,
-                    "outcomes": parsed_outcomes_in,
-                    "steps": parsed_steps_in,
-                    "step_updates": parsed_step_updates_in,
-                    "empty_roadmap": empty_roadmap_in,
-                    "done_items": _normalize_legacy_list_for_hash(
-                        has_done_p,
-                        raw_done_p,
-                        lambda v: _clean_map_items(v, "done_items", allow_empty=True),
-                    ),
-                    "remaining_items": _normalize_legacy_list_for_hash(
-                        has_rem_p,
-                        raw_rem_p,
-                        lambda v: _clean_map_items(v, "remaining_items", allow_empty=True),
-                    ),
-                    "deferred_items": _normalize_legacy_list_for_hash(
-                        has_def_p,
-                        raw_def_p,
-                        _clean_deferred_items,
-                    ),
-                }
-            )
+            pprog_hash_obj: dict[str, Any] = {
+                "op": "project_progress",
+                "project_id": project_id,
+                "room_id": None,
+                "actor": actor,
+                "expected_state_version": exp_state_ver,
+                "has_stage": has_stage,
+                "current_stage": cleaned_stage,
+                "client_name": explicit_client,
+                "goal": goal_in,
+                "goal_spec": goal_spec_in,
+                "artifacts": parsed_artifacts_in,
+                "outcomes": parsed_outcomes_in,
+                "steps": parsed_steps_in,
+                "step_updates": parsed_step_updates_in,
+                "empty_roadmap": empty_roadmap_in,
+                "done_items": _normalize_legacy_list_for_hash(
+                    has_done_p,
+                    raw_done_p,
+                    lambda v: _clean_map_items(v, "done_items", allow_empty=True),
+                ),
+                "remaining_items": _normalize_legacy_list_for_hash(
+                    has_rem_p,
+                    raw_rem_p,
+                    lambda v: _clean_map_items(v, "remaining_items", allow_empty=True),
+                ),
+                "deferred_items": _normalize_legacy_list_for_hash(
+                    has_def_p,
+                    raw_def_p,
+                    _clean_deferred_items,
+                ),
+            }
+            if wait_external_in:
+                pprog_hash_obj["wait_external"] = True
+            pprog_req_hash = _payload_digest(pprog_hash_obj)
 
         now = self._clock()
         with self._cond:
@@ -9041,6 +9767,25 @@ class ReviewStore:
                         context="update final_review project map",
                     )
 
+                cur_dev_ws = str(p_row["dev_work_state"] or "waiting_pickup")
+                cur_wait_op_id = int(p_row["dev_wait_after_op_msg_id"] or 0)
+                next_dev_ws = "waiting_external" if wait_external_in else "working"
+                if wait_external_in:
+                    max_op_p = conn.execute(
+                        """
+                        SELECT COALESCE(MAX(message_id), 0) AS m
+                        FROM operator_messages
+                        WHERE project_id = ? AND COALESCE(message_kind, 'operator') = 'operator'
+                        """,
+                        (project_id,),
+                    ).fetchone()
+                    next_wait_op_id = int(max_op_p["m"]) if max_op_p is not None else 0
+                else:
+                    next_wait_op_id = 0
+                ws_changed = (cur_dev_ws != next_dev_ws) or (
+                    wait_external_in and cur_wait_op_id != next_wait_op_id
+                )
+
                 roadmap_changed = (eff_outcomes != cur_outcomes) or (eff_steps != cur_steps)
                 changed = (
                     eff_goal != str(p_row["goal"] or "")
@@ -9052,14 +9797,22 @@ class ReviewStore:
                     or eff_def != cur_def
                     or eff_stage != (p_row["current_stage"] or "")
                     or eff_dev != p_row["developer_client"]
+                    or ws_changed
                 )
                 if changed:
+                    next_dev_state_ts = (
+                        now
+                        if ws_changed
+                        else float(p_row["dev_state_updated_at"] or now)
+                    )
                     conn.execute(
                         """
                         UPDATE projects
                         SET developer_client = ?, goal = ?, goal_spec = ?, current_stage = ?,
                             done_items_json = ?, remaining_items_json = ?, deferred_items_json = ?,
                             artifacts_json = ?, outcomes_json = ?, steps_json = ?,
+                            dev_work_state = ?, dev_state_updated_at = ?, dev_wait_after_op_msg_id = ?,
+                            last_model_activity_at = ?,
                             state_version = state_version + 1, updated_at = ?
                         WHERE project_id = ?
                         """,
@@ -9074,6 +9827,10 @@ class ReviewStore:
                             json.dumps(eff_artifacts, ensure_ascii=False, separators=(",", ":")),
                             json.dumps(eff_outcomes, ensure_ascii=False, separators=(",", ":")),
                             json.dumps(eff_steps, ensure_ascii=False, separators=(",", ":")),
+                            next_dev_ws,
+                            next_dev_state_ts,
+                            next_wait_op_id,
+                            now,
                             now,
                             project_id,
                         ),
@@ -9104,6 +9861,11 @@ class ReviewStore:
                         "project_progress",
                         now,
                         project_id=project_id,
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE projects SET last_model_activity_at = ? WHERE project_id = ?",
+                        (now, project_id),
                     )
 
                 if req_id is not None:
@@ -9162,6 +9924,10 @@ class ReviewStore:
                 "head_commit",
                 "reviewed_commit",
                 "verification",
+                "options",
+                "question_options",
+                "recommendation",
+                "wait_external",
                 "current_stage",
                 "subtask",
                 "final_review",
@@ -9376,6 +10142,8 @@ class ReviewStore:
                         current_stage = '', active_room_id = NULL,
                         done_items_json = ?, remaining_items_json = '[]', deferred_items_json = ?,
                         artifacts_json = ?, operator_paused = 0, pause_reason = '', paused_at = NULL,
+                        dev_work_state = 'waiting_pickup', dev_state_updated_at = ?, dev_wait_after_op_msg_id = 0,
+                        last_model_activity_at = ?,
                         state_version = state_version + 1,
                         complete_request_id = ?, complete_payload_hash = ?,
                         updated_at = ?, completed_at = ?
@@ -9387,6 +10155,8 @@ class ReviewStore:
                         json.dumps(eff_done, ensure_ascii=False, separators=(",", ":")),
                         json.dumps(eff_def, ensure_ascii=False, separators=(",", ":")),
                         json.dumps(cur_artifacts, ensure_ascii=False, separators=(",", ":")),
+                        now,
+                        now,
                         req_id,
                         comp_hash,
                         now,
@@ -9501,10 +10271,12 @@ class ReviewStore:
                         conn.execute(
                             """
                             UPDATE projects
-                            SET operator_paused = 0, pause_reason = '', paused_at = NULL, updated_at = ?
+                            SET operator_paused = 0, pause_reason = '', paused_at = NULL,
+                                dev_work_state = 'waiting_pickup', dev_state_updated_at = ?, dev_wait_after_op_msg_id = 0,
+                                updated_at = ?
                             WHERE project_id = ?
                             """,
-                            (now, project_id),
+                            (now, now, project_id),
                         )
                         self._record_event(
                             conn,
@@ -10371,3 +11143,922 @@ class ReviewStore:
                     include_turns=include_turns,
                 )
         return []
+
+    @staticmethod
+    def _telegram_bot_state_row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "bot_id": str(row["bot_id"]),
+            "chat_id": str(row["chat_id"] or ""),
+            "chat_locked": bool(row["chat_locked"]),
+            "active_message_id": (
+                int(row["active_message_id"]) if row["active_message_id"] is not None else None
+            ),
+            "pending_finalize_message_id": (
+                int(row["pending_finalize_message_id"])
+                if row["pending_finalize_message_id"] is not None
+                else None
+            ),
+            "last_rendered_hash": str(row["last_rendered_hash"] or ""),
+            "last_edit_at": float(row["last_edit_at"] or 0.0),
+            "last_event_seq": int(row["last_event_seq"] or 0),
+            "next_update_id": int(row["next_update_id"] or 0),
+            "avatar_hash": str(row["avatar_hash"] or ""),
+            "updated_at": float(row["updated_at"] or 0.0),
+        }
+
+    def get_or_init_telegram_bot_state(
+        self,
+        bot_id: str,
+        configured_chat_id: str = "",
+    ) -> dict[str, Any]:
+        clean_bot = str(bot_id).strip()
+        clean_chat = str(configured_chat_id or "").strip()
+        now = self._clock()
+        with self._cond:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT * FROM telegram_bot_state WHERE bot_id = ?",
+                    (clean_bot,),
+                ).fetchone()
+                if row is None:
+                    max_ev = conn.execute(
+                        "SELECT COALESCE(MAX(event_seq), 0) AS m FROM room_events"
+                    ).fetchone()
+                    init_seq = int(max_ev["m"]) if max_ev is not None else 0
+                    conn.execute(
+                        """
+                        INSERT INTO telegram_bot_state (
+                            bot_id, chat_id, chat_locked, active_message_id, pending_finalize_message_id,
+                            last_rendered_hash, last_edit_at, last_event_seq, next_update_id, avatar_hash, updated_at
+                        ) VALUES (?, ?, ?, NULL, NULL, '', 0, ?, 0, '', ?)
+                        """,
+                        (clean_bot, clean_chat, 1 if clean_chat else 0, init_seq, now),
+                    )
+                elif clean_chat and (str(row["chat_id"] or "") != clean_chat or not bool(row["chat_locked"])):
+                    changed_chat = str(row["chat_id"] or "") != clean_chat
+                    conn.execute(
+                        """
+                        UPDATE telegram_bot_state
+                        SET chat_id = ?, chat_locked = 1,
+                            active_message_id = CASE WHEN ? THEN NULL ELSE active_message_id END,
+                            pending_finalize_message_id = CASE WHEN ? THEN NULL ELSE pending_finalize_message_id END,
+                            last_rendered_hash = CASE WHEN ? THEN '' ELSE last_rendered_hash END,
+                            updated_at = ?
+                        WHERE bot_id = ?
+                        """,
+                        (
+                            clean_chat,
+                            1 if changed_chat else 0,
+                            1 if changed_chat else 0,
+                            1 if changed_chat else 0,
+                            now,
+                            clean_bot,
+                        ),
+                    )
+                out_row = conn.execute(
+                    "SELECT * FROM telegram_bot_state WHERE bot_id = ?",
+                    (clean_bot,),
+                ).fetchone()
+                assert out_row is not None
+                out = self._telegram_bot_state_row_to_dict(out_row)
+                conn.execute("COMMIT")
+                return out
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+    def lock_telegram_discovered_chat(
+        self,
+        bot_id: str,
+        chat_id: str,
+        initial_next_update_id: int = 0,
+    ) -> dict[str, Any]:
+        clean_bot = str(bot_id).strip()
+        clean_chat = str(chat_id).strip()
+        now = self._clock()
+        with self._cond:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT * FROM telegram_bot_state WHERE bot_id = ?",
+                    (clean_bot,),
+                ).fetchone()
+                if row is None:
+                    max_ev = conn.execute(
+                        "SELECT COALESCE(MAX(event_seq), 0) AS m FROM room_events"
+                    ).fetchone()
+                    init_seq = int(max_ev["m"]) if max_ev is not None else 0
+                    conn.execute(
+                        """
+                        INSERT INTO telegram_bot_state (
+                            bot_id, chat_id, chat_locked, active_message_id, pending_finalize_message_id,
+                            last_rendered_hash, last_edit_at, last_event_seq, next_update_id, avatar_hash, updated_at
+                        ) VALUES (?, ?, 1, NULL, NULL, '', 0, ?, ?, '', ?)
+                        """,
+                        (clean_bot, clean_chat, init_seq, max(0, int(initial_next_update_id)), now),
+                    )
+                elif not bool(row["chat_locked"]) and not str(row["chat_id"] or ""):
+                    next_upd = max(int(row["next_update_id"] or 0), int(initial_next_update_id))
+                    conn.execute(
+                        """
+                        UPDATE telegram_bot_state
+                        SET chat_id = ?, chat_locked = 1, next_update_id = ?, updated_at = ?
+                        WHERE bot_id = ?
+                        """,
+                        (clean_chat, next_upd, now, clean_bot),
+                    )
+                out_row = conn.execute(
+                    "SELECT * FROM telegram_bot_state WHERE bot_id = ?",
+                    (clean_bot,),
+                ).fetchone()
+                assert out_row is not None
+                out = self._telegram_bot_state_row_to_dict(out_row)
+                conn.execute("COMMIT")
+                return out
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+    def list_telegram_events_since(
+        self,
+        after_seq: int,
+        limit: int = 64,
+    ) -> list[dict[str, Any]]:
+        with self._read_tx() as conn:
+            rows = conn.execute(
+                """
+                SELECT event_seq, room_id, project_id, event_type, turn_seq,
+                       snapshot_json, project_snapshot_json, created_at
+                FROM room_events
+                WHERE event_seq > ?
+                ORDER BY event_seq ASC
+                LIMIT ?
+                """,
+                (int(after_seq), max(1, int(limit))),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                room_snap: dict[str, Any] | None = None
+                if r["snapshot_json"]:
+                    try:
+                        parsed_r = json.loads(r["snapshot_json"])
+                        if isinstance(parsed_r, dict):
+                            room_snap = parsed_r
+                    except Exception:
+                        room_snap = None
+                proj_snap: dict[str, Any] | None = None
+                if r["project_snapshot_json"]:
+                    try:
+                        parsed_p = json.loads(r["project_snapshot_json"])
+                        if isinstance(parsed_p, dict):
+                            proj_snap = parsed_p
+                    except Exception:
+                        proj_snap = None
+                turn_dict: dict[str, Any] | None = None
+                if r["room_id"] and r["turn_seq"] is not None:
+                    t_row = conn.execute(
+                        "SELECT * FROM turns WHERE room_id = ? AND seq = ?",
+                        (str(r["room_id"]), int(r["turn_seq"])),
+                    ).fetchone()
+                    if t_row is not None:
+                        turn_dict = self._turn_row_to_dict(t_row, include_details=True)
+                out.append(
+                    {
+                        "event_seq": int(r["event_seq"]),
+                        "room_id": r["room_id"],
+                        "project_id": r["project_id"],
+                        "event_type": str(r["event_type"]),
+                        "turn_seq": int(r["turn_seq"]) if r["turn_seq"] is not None else None,
+                        "room": room_snap,
+                        "project": proj_snap,
+                        "turn": turn_dict,
+                        "created_at": float(r["created_at"]),
+                    }
+                )
+            return out
+
+    def get_telegram_message_target(
+        self,
+        bot_id: str,
+        chat_id: str,
+        message_id: int,
+    ) -> dict[str, Any] | None:
+        with self._read_tx() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM telegram_message_targets
+                WHERE bot_id = ? AND chat_id = ? AND message_id = ?
+                """,
+                (str(bot_id), str(chat_id), int(message_id)),
+            ).fetchone()
+            if row is None:
+                return None
+            return {
+                "bot_id": str(row["bot_id"]),
+                "chat_id": str(row["chat_id"]),
+                "message_id": int(row["message_id"]),
+                "target_kind": str(row["target_kind"]),
+                "project_id": row["project_id"],
+                "room_id": row["room_id"],
+                "ask_turn_seq": int(row["ask_turn_seq"]) if row["ask_turn_seq"] is not None else None,
+                "ask_role": row["ask_role"],
+                "options": [str(x) for x in _safe_json_list(row["options_json"])],
+                "recommendation": str(row["recommendation"] or ""),
+                "header_html": str(row["header_html"] or ""),
+                "created_at": float(row["created_at"]),
+            }
+
+    def has_telegram_question_target(
+        self,
+        bot_id: str,
+        chat_id: str,
+        room_id: str,
+        ask_turn_seq: int,
+        ask_role: str,
+    ) -> bool:
+        with self._read_tx() as conn:
+            row = conn.execute(
+                """
+                SELECT 1 FROM telegram_message_targets
+                WHERE bot_id = ?
+                  AND chat_id = ?
+                  AND target_kind = 'ask_operator'
+                  AND room_id = ?
+                  AND ask_turn_seq = ?
+                  AND ask_role = ?
+                LIMIT 1
+                """,
+                (
+                    str(bot_id).strip(),
+                    str(chat_id).strip(),
+                    str(room_id).strip(),
+                    int(ask_turn_seq),
+                    str(ask_role).strip(),
+                ),
+            ).fetchone()
+            return row is not None
+
+    def is_telegram_stall_episode_alerted(
+        self,
+        bot_id: str,
+        target_key: str,
+        episode_anchor_ts: float,
+    ) -> bool:
+        anchor_key = round(float(episode_anchor_ts), 3)
+        with self._read_tx() as conn:
+            row = conn.execute(
+                """
+                SELECT 1 FROM telegram_stall_alerts
+                WHERE bot_id = ? AND target_key = ? AND episode_anchor_ts = ?
+                """,
+                (str(bot_id), str(target_key), anchor_key),
+            ).fetchone()
+            return row is not None
+
+    def record_telegram_sent_message(
+        self,
+        *,
+        bot_id: str,
+        chat_id: str,
+        message_id: int,
+        target_kind: str,
+        rendered_hash: str,
+        last_event_seq: int,
+        header_html: str,
+        project_id: str | None = None,
+        room_id: str | None = None,
+        ask_turn_seq: int | None = None,
+        ask_role: str | None = None,
+        options: list[str] | None = None,
+        recommendation: str = "",
+        stall_episode: tuple[str, float] | None = None,
+        make_active_board: bool = True,
+    ) -> dict[str, Any]:
+        clean_bot = str(bot_id).strip()
+        clean_chat = str(chat_id).strip()
+        msg_id_int = int(message_id)
+        now = self._clock()
+        opts_json = json.dumps(list(options or []), ensure_ascii=False, separators=(",", ":"))
+        with self._cond:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO telegram_message_targets (
+                        bot_id, chat_id, message_id, target_kind, project_id, room_id,
+                        ask_turn_seq, ask_role, options_json, recommendation, header_html, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        clean_bot,
+                        clean_chat,
+                        msg_id_int,
+                        str(target_kind),
+                        project_id,
+                        room_id,
+                        int(ask_turn_seq) if ask_turn_seq is not None else None,
+                        str(ask_role) if ask_role else None,
+                        opts_json,
+                        str(recommendation or ""),
+                        str(header_html or ""),
+                        now,
+                    ),
+                )
+                if stall_episode is not None:
+                    t_key, ep_anchor = stall_episode
+                    conn.execute(
+                        """
+                        INSERT OR IGNORE INTO telegram_stall_alerts (
+                            bot_id, target_key, episode_anchor_ts, event_seq, alerted_at
+                        ) VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (clean_bot, str(t_key), round(float(ep_anchor), 3), int(last_event_seq), now),
+                    )
+                st_row = conn.execute(
+                    "SELECT * FROM telegram_bot_state WHERE bot_id = ?",
+                    (clean_bot,),
+                ).fetchone()
+                prev_active: int | None = None
+                if st_row is not None and st_row["active_message_id"] is not None:
+                    cand_prev = int(st_row["active_message_id"])
+                    if cand_prev != msg_id_int:
+                        prev_active = cand_prev
+                if make_active_board:
+                    if st_row is None:
+                        conn.execute(
+                            """
+                            INSERT INTO telegram_bot_state (
+                                bot_id, chat_id, chat_locked, active_message_id, pending_finalize_message_id,
+                                last_rendered_hash, last_edit_at, last_event_seq, next_update_id, avatar_hash, updated_at
+                            ) VALUES (?, ?, 1, ?, NULL, ?, ?, ?, 0, '', ?)
+                            """,
+                            (clean_bot, clean_chat, msg_id_int, rendered_hash, now, int(last_event_seq), now),
+                        )
+                    else:
+                        next_seq = max(int(st_row["last_event_seq"] or 0), int(last_event_seq))
+                        eff_pending_prev = (
+                            prev_active
+                            if prev_active is not None
+                            else (
+                                int(st_row["pending_finalize_message_id"])
+                                if st_row["pending_finalize_message_id"] is not None
+                                and int(st_row["pending_finalize_message_id"]) != msg_id_int
+                                else None
+                            )
+                        )
+                        conn.execute(
+                            """
+                            UPDATE telegram_bot_state
+                            SET active_message_id = ?,
+                                pending_finalize_message_id = ?,
+                                last_rendered_hash = ?,
+                                last_edit_at = ?,
+                                last_event_seq = ?,
+                                updated_at = ?
+                            WHERE bot_id = ?
+                            """,
+                            (
+                                msg_id_int,
+                                eff_pending_prev,
+                                rendered_hash,
+                                now,
+                                next_seq,
+                                now,
+                                clean_bot,
+                            ),
+                        )
+                out_row = conn.execute(
+                    "SELECT * FROM telegram_bot_state WHERE bot_id = ?",
+                    (clean_bot,),
+                ).fetchone()
+                assert out_row is not None
+                out_state = self._telegram_bot_state_row_to_dict(out_row)
+                conn.execute("COMMIT")
+                return out_state
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+    def clear_telegram_pending_finalize(
+        self,
+        bot_id: str,
+        finalized_message_id: int,
+    ) -> None:
+        now = self._clock()
+        with self._cond:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    """
+                    UPDATE telegram_bot_state
+                    SET pending_finalize_message_id = NULL, updated_at = ?
+                    WHERE bot_id = ? AND pending_finalize_message_id = ?
+                    """,
+                    (now, str(bot_id).strip(), int(finalized_message_id)),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+    def record_telegram_board_edit(
+        self,
+        *,
+        bot_id: str,
+        message_id: int,
+        rendered_hash: str,
+        last_event_seq: int,
+    ) -> None:
+        now = self._clock()
+        with self._cond:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    """
+                    UPDATE telegram_bot_state
+                    SET last_rendered_hash = CASE WHEN active_message_id = ? THEN ? ELSE last_rendered_hash END,
+                        last_edit_at = CASE WHEN active_message_id = ? THEN ? ELSE last_edit_at END,
+                        last_event_seq = MAX(last_event_seq, ?),
+                        updated_at = ?
+                    WHERE bot_id = ?
+                    """,
+                    (
+                        int(message_id),
+                        str(rendered_hash),
+                        int(message_id),
+                        now,
+                        int(last_event_seq),
+                        now,
+                        str(bot_id).strip(),
+                    ),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+    def advance_telegram_event_seq(self, bot_id: str, last_event_seq: int) -> None:
+        now = self._clock()
+        with self._cond:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    """
+                    UPDATE telegram_bot_state
+                    SET last_event_seq = MAX(last_event_seq, ?), updated_at = ?
+                    WHERE bot_id = ?
+                    """,
+                    (int(last_event_seq), now, str(bot_id).strip()),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+    def clear_telegram_lost_active_message(
+        self,
+        bot_id: str,
+        lost_message_id: int,
+        last_event_seq: int | None = None,
+    ) -> None:
+        now = self._clock()
+        with self._cond:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                if last_event_seq is not None:
+                    conn.execute(
+                        """
+                        UPDATE telegram_bot_state
+                        SET active_message_id = CASE WHEN active_message_id = ? THEN NULL ELSE active_message_id END,
+                            last_rendered_hash = CASE WHEN active_message_id = ? THEN '' ELSE last_rendered_hash END,
+                            last_event_seq = MAX(last_event_seq, ?),
+                            updated_at = ?
+                        WHERE bot_id = ?
+                        """,
+                        (
+                            int(lost_message_id),
+                            int(lost_message_id),
+                            int(last_event_seq),
+                            now,
+                            str(bot_id).strip(),
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE telegram_bot_state
+                        SET active_message_id = NULL, last_rendered_hash = '', updated_at = ?
+                        WHERE bot_id = ? AND active_message_id = ?
+                        """,
+                        (now, str(bot_id).strip(), int(lost_message_id)),
+                    )
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+    def record_telegram_avatar_hash(self, bot_id: str, avatar_hash: str) -> None:
+        now = self._clock()
+        with self._cond:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    """
+                    UPDATE telegram_bot_state
+                    SET avatar_hash = ?, updated_at = ?
+                    WHERE bot_id = ?
+                    """,
+                    (str(avatar_hash), now, str(bot_id).strip()),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+    def process_telegram_inbound_update(
+        self,
+        *,
+        bot_id: str,
+        allowed_chat_id: str,
+        update_id: int,
+        update_obj: Mapping[str, Any],
+        has_configured_chat: bool = False,
+    ) -> dict[str, Any]:
+        """Atomically process one Telegram incoming update and advance `next_update_id` in the same SQLite commit."""
+        clean_bot = str(bot_id).strip()
+        clean_allowed = str(allowed_chat_id).strip()
+        upd_int = int(update_id)
+        now = self._clock()
+        recorded_op = False
+
+        msg_obj = update_obj.get("message")
+        if not isinstance(msg_obj, Mapping):
+            msg_obj = update_obj.get("channel_post")
+
+        with self._cond:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                st_row = conn.execute(
+                    "SELECT * FROM telegram_bot_state WHERE bot_id = ?",
+                    (clean_bot,),
+                ).fetchone()
+                if st_row is not None and upd_int < int(st_row["next_update_id"] or 0):
+                    conn.execute("COMMIT")
+                    return {"status": "already_processed", "update_id": upd_int}
+
+                def _advance_offset_in_tx() -> None:
+                    if st_row is None:
+                        max_ev = conn.execute(
+                            "SELECT COALESCE(MAX(event_seq), 0) AS m FROM room_events"
+                        ).fetchone()
+                        init_seq = int(max_ev["m"]) if max_ev is not None else 0
+                        conn.execute(
+                            """
+                            INSERT INTO telegram_bot_state (
+                                bot_id, chat_id, chat_locked, active_message_id, pending_finalize_message_id,
+                                last_rendered_hash, last_edit_at, last_event_seq, next_update_id, avatar_hash, updated_at
+                            ) VALUES (?, ?, ?, NULL, NULL, '', 0, ?, ?, '', ?)
+                            """,
+                            (
+                                clean_bot,
+                                clean_allowed,
+                                1 if clean_allowed else 0,
+                                init_seq,
+                                upd_int + 1,
+                                now,
+                            ),
+                        )
+                    else:
+                        conn.execute(
+                            """
+                            UPDATE telegram_bot_state
+                            SET next_update_id = MAX(next_update_id, ?), updated_at = ?
+                            WHERE bot_id = ?
+                            """,
+                            (upd_int + 1, now, clean_bot),
+                        )
+
+                if not isinstance(msg_obj, Mapping) or not clean_allowed:
+                    mcm_obj = update_obj.get("my_chat_member")
+                    if (
+                        not has_configured_chat
+                        and clean_allowed
+                        and clean_allowed.isdigit()
+                        and isinstance(mcm_obj, Mapping)
+                    ):
+                        m_from = mcm_obj.get("from")
+                        m_chat = mcm_obj.get("chat")
+                        m_new = mcm_obj.get("new_chat_member")
+                        if (
+                            isinstance(m_from, Mapping)
+                            and not m_from.get("is_bot")
+                            and str(m_from.get("id") or "").strip() == clean_allowed
+                            and isinstance(m_chat, Mapping)
+                            and m_chat.get("id") is not None
+                            and str(m_chat.get("type") or "").strip().lower()
+                            in ("channel", "supergroup", "group")
+                            and isinstance(m_new, Mapping)
+                            and str(m_new.get("status") or "").strip().lower() == "administrator"
+                        ):
+                            new_chan_id = str(m_chat["id"]).strip()
+                            conn.execute(
+                                """
+                                UPDATE telegram_bot_state
+                                SET chat_id = ?,
+                                    chat_locked = 1,
+                                    active_message_id = NULL,
+                                    pending_finalize_message_id = NULL,
+                                    last_rendered_hash = '',
+                                    next_update_id = MAX(next_update_id, ?),
+                                    updated_at = ?
+                                WHERE bot_id = ?
+                                """,
+                                (new_chan_id, upd_int + 1, now, clean_bot),
+                            )
+                            conn.execute("COMMIT")
+                            return {
+                                "status": "migrated_to_channel",
+                                "chat_id": new_chan_id,
+                                "update_id": upd_int,
+                            }
+                    _advance_offset_in_tx()
+                    conn.execute("COMMIT")
+                    return {"status": "ignored_non_message", "update_id": upd_int}
+
+                chat_obj = msg_obj.get("chat")
+                if not isinstance(chat_obj, Mapping) or chat_obj.get("id") is None:
+                    _advance_offset_in_tx()
+                    conn.execute("COMMIT")
+                    return {"status": "ignored_non_message", "update_id": upd_int}
+
+                incoming_chat_id = str(chat_obj.get("id")).strip()
+                incoming_chat_type = str(chat_obj.get("type") or "").strip().lower()
+                incoming_username = str(chat_obj.get("username") or "").strip()
+                chat_matches = incoming_chat_id == clean_allowed or (
+                    clean_allowed.startswith("@")
+                    and bool(incoming_username)
+                    and f"@{incoming_username}".lower() == clean_allowed.lower()
+                )
+                if not chat_matches:
+                    _advance_offset_in_tx()
+                    conn.execute("COMMIT")
+                    return {"status": "ignored_unauthorized", "update_id": upd_int}
+                if not clean_allowed.startswith("-") and not clean_allowed.startswith("@"):
+                    if incoming_chat_type and incoming_chat_type != "private":
+                        _advance_offset_in_tx()
+                        conn.execute("COMMIT")
+                        return {"status": "ignored_unauthorized", "update_id": upd_int}
+
+                raw_text = msg_obj.get("text")
+                if not isinstance(raw_text, str) or not raw_text.strip():
+                    _advance_offset_in_tx()
+                    conn.execute("COMMIT")
+                    return {"status": "ignored_empty_text", "update_id": upd_int}
+
+                trimmed_text = raw_text.strip()
+                first_tok = trimmed_text.split()[0].lower()
+                cmd_base = first_tok.split("@", 1)[0]
+                if cmd_base in ("/status", "/start"):
+                    _advance_offset_in_tx()
+                    conn.execute("COMMIT")
+                    return {"status": "send_fresh_board", "update_id": upd_int}
+
+                reply_obj = msg_obj.get("reply_to_message")
+                if not isinstance(reply_obj, Mapping) or reply_obj.get("message_id") is None:
+                    _advance_offset_in_tx()
+                    conn.execute("COMMIT")
+                    return {
+                        "status": "hint_need_reply",
+                        "update_id": upd_int,
+                        "reply_to_incoming_id": msg_obj.get("message_id"),
+                    }
+
+                reply_msg_id = int(reply_obj["message_id"])
+                trow = conn.execute(
+                    """
+                    SELECT * FROM telegram_message_targets
+                    WHERE bot_id = ? AND chat_id = ? AND message_id = ?
+                    """,
+                    (clean_bot, clean_allowed, reply_msg_id),
+                ).fetchone()
+                if (
+                    trow is None
+                    or str(trow["target_kind"]) != "ask_operator"
+                    or not trow["room_id"]
+                    or trow["ask_turn_seq"] is None
+                ):
+                    _advance_offset_in_tx()
+                    conn.execute("COMMIT")
+                    return {
+                        "status": "not_a_question",
+                        "update_id": upd_int,
+                        "reply_to_incoming_id": msg_obj.get("message_id"),
+                    }
+
+                bound_room_id = str(trow["room_id"])
+                bound_proj_id: str | None = trow["project_id"]
+                ask_turn_seq = int(trow["ask_turn_seq"])
+                raw_ask_role = str(trow["ask_role"] or "author").strip().lower()
+                canonical_ask_role = normalize_role(raw_ask_role, "ask_role")
+                target_role_out = "author" if canonical_ask_role == "developer" else "reviewer"
+                expected_pause_ball = own_pause_ball(canonical_ask_role)
+
+                r_row = conn.execute(
+                    "SELECT * FROM rooms WHERE room_id = ?",
+                    (bound_room_id,),
+                ).fetchone()
+                if r_row is None:
+                    _advance_offset_in_tx()
+                    conn.execute("COMMIT")
+                    return {
+                        "status": "stale_question",
+                        "update_id": upd_int,
+                        "ask_turn_seq": ask_turn_seq,
+                        "room_id": bound_room_id,
+                        "project_id": bound_proj_id,
+                        "reply_to_incoming_id": msg_obj.get("message_id"),
+                    }
+
+                eff_proj_id: str | None = r_row["project_id"]
+                p_row: sqlite3.Row | None = None
+                if eff_proj_id:
+                    p_row = conn.execute(
+                        "SELECT * FROM projects WHERE project_id = ?",
+                        (eff_proj_id,),
+                    ).fetchone()
+                    if (
+                        p_row is None
+                        or str(p_row["status"] or "active") == "completed"
+                        or str(p_row["active_room_id"] or "") != bound_room_id
+                    ):
+                        _advance_offset_in_tx()
+                        conn.execute("COMMIT")
+                        return {
+                            "status": "stale_question",
+                            "update_id": upd_int,
+                            "ask_turn_seq": ask_turn_seq,
+                            "room_id": bound_room_id,
+                            "project_id": eff_proj_id,
+                            "reply_to_incoming_id": msg_obj.get("message_id"),
+                        }
+
+                if (
+                    str(r_row["ball"]) != expected_pause_ball
+                    or int(r_row["turn_count"]) != ask_turn_seq
+                ):
+                    _advance_offset_in_tx()
+                    conn.execute("COMMIT")
+                    return {
+                        "status": "stale_question",
+                        "update_id": upd_int,
+                        "ask_turn_seq": ask_turn_seq,
+                        "room_id": bound_room_id,
+                        "project_id": eff_proj_id,
+                        "reply_to_incoming_id": msg_obj.get("message_id"),
+                    }
+
+                saved_options = [str(x) for x in _safe_json_list(trow["options_json"])]
+                resolved_text = trimmed_text
+                selected_option_idx: int | None = None
+                if saved_options:
+                    m_choice = re.match(
+                        r"^(\d{1,2})(?:[).:-](?:\s+(.*))?|\s+(.*)|$)",
+                        trimmed_text,
+                        flags=re.DOTALL,
+                    )
+                    if m_choice is not None:
+                        cand_idx = int(m_choice.group(1))
+                        extra_note = (
+                            m_choice.group(2)
+                            if m_choice.group(2) is not None
+                            else (m_choice.group(3) or "")
+                        ).strip()
+                        if 1 <= cand_idx <= len(saved_options):
+                            selected_option_idx = cand_idx
+                            opt_body = saved_options[cand_idx - 1]
+                            resolved_text = f"Выбран вариант {cand_idx}: {opt_body}"
+                            if extra_note:
+                                resolved_text += f"\nКомментарий оператора: {extra_note}"
+                        elif not extra_note:
+                            _advance_offset_in_tx()
+                            conn.execute("COMMIT")
+                            return {
+                                "status": "invalid_option_index",
+                                "update_id": upd_int,
+                                "max_option": len(saved_options),
+                                "reply_to_incoming_id": msg_obj.get("message_id"),
+                            }
+
+                if len(resolved_text) > MAX_OPERATOR_MSG_CHARS:
+                    resolved_text = resolved_text[:MAX_OPERATOR_MSG_CHARS]
+
+                req_id = f"tg-upd-{clean_bot}-{upd_int}"
+                author_name = "Оператор (Telegram)"
+                p_hash = _payload_digest(
+                    {
+                        "author_name": author_name,
+                        "target_role": target_role_out,
+                        "text": resolved_text,
+                        "room_id": bound_room_id,
+                        "ask_turn_seq": ask_turn_seq,
+                    }
+                )
+                existing_op = conn.execute(
+                    "SELECT message_id FROM operator_messages WHERE room_id = ? AND request_id = ?",
+                    (bound_room_id, req_id),
+                ).fetchone()
+                if existing_op is None:
+                    after_rev_num = int(r_row["review_number"] or (p_row["review_count"] if p_row is not None else 0) or 0)
+                    cur_ins = conn.execute(
+                        """
+                        INSERT INTO operator_messages (
+                            room_id, project_id, after_turn_seq, after_review_number,
+                            author_name, target_role, message_kind, text,
+                            request_id, payload_hash, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, 'operator', ?, ?, ?, ?)
+                        """,
+                        (
+                            bound_room_id,
+                            eff_proj_id,
+                            ask_turn_seq,
+                            after_rev_num,
+                            author_name,
+                            target_role_out,
+                            resolved_text,
+                            req_id,
+                            p_hash,
+                            now,
+                        ),
+                    )
+                    op_msg_id = int(cur_ins.lastrowid)
+                    self._record_event(
+                        conn,
+                        bound_room_id,
+                        "operator_message",
+                        now,
+                        project_id=eff_proj_id,
+                    )
+                    recorded_op = True
+                else:
+                    op_msg_id = int(existing_op["message_id"])
+
+                _advance_offset_in_tx()
+                self._sync_next_timeout_deadline_from_conn(conn)
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
+        if recorded_op:
+            self._refresh_deadline_db_sig()
+            self._bump_write_gen_and_notify()
+
+        return {
+            "status": "accepted",
+            "update_id": upd_int,
+            "operator_message_id": op_msg_id,
+            "room_id": bound_room_id,
+            "project_id": eff_proj_id,
+            "ask_turn_seq": ask_turn_seq,
+            "target_role": target_role_out,
+            "selected_option_index": selected_option_idx,
+            "resolved_text": resolved_text,
+            "reply_to_incoming_id": msg_obj.get("message_id"),
+        }

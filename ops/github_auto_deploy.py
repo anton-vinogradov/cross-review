@@ -6,11 +6,13 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 import fcntl
+import grp
 import json
 import logging
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import time
 from typing import Any, Callable
@@ -18,6 +20,10 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 LOGGER = logging.getLogger("xreview.deploy")
+DEFAULT_TELEGRAM_CLI_REPO_URL = "https://github.com/anton-vinogradov/telegram.sh.git"
+DEFAULT_TELEGRAM_CLI_BRANCH = "master"
+DEFAULT_TELEGRAM_CLI_BIN = Path("/usr/local/bin/telegram")
+DEFAULT_TELEGRAM_CONF_PATH = Path("/etc/cross-review/telegram.conf")
 
 
 class DeployError(RuntimeError):
@@ -334,6 +340,114 @@ def _prune_old_releases(releases_dir: Path, keep_paths: set[Path], keep_recent: 
             shutil.rmtree(item, ignore_errors=True)
 
 
+def ensure_telegram_config_permissions(
+    config_path: Path = DEFAULT_TELEGRAM_CONF_PATH,
+    service_group: str = "xreview",
+) -> None:
+    """Ensure pre-created /etc/cross-review/telegram.conf is readable by the xreview service group (0640)."""
+    if not config_path.exists() or config_path.is_symlink() or not config_path.is_file():
+        return
+    try:
+        st = config_path.lstat()
+        if not stat.S_ISREG(st.st_mode):
+            return
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            try:
+                gid = grp.getgrnam(service_group).gr_gid
+                if st.st_uid != 0 or st.st_gid != gid:
+                    os.chown(config_path, 0, gid)
+            except KeyError:
+                pass
+        cur_perm = stat.S_IMODE(st.st_mode)
+        if cur_perm != 0o640:
+            os.chmod(config_path, 0o640)
+    except OSError as exc:
+        LOGGER.warning("telegram_conf_perm_sync_failed path=%s error=%s", config_path, exc)
+
+
+def ensure_telegram_cli_installed(
+    app_root: Path,
+    *,
+    clone_url: str = DEFAULT_TELEGRAM_CLI_REPO_URL,
+    branch: str = DEFAULT_TELEGRAM_CLI_BRANCH,
+    target_bin: Path = DEFAULT_TELEGRAM_CLI_BIN,
+    ref_resolver: Callable[[str, str], str] = default_resolve_remote_sha,
+) -> str:
+    """Install or update /usr/local/bin/telegram from telegram.sh Git repository atomically."""
+    remote_sha = ref_resolver(clone_url, branch)
+    sha_marker = app_root / ".telegram-cli-sha"
+    installed_sha = (
+        sha_marker.read_text(encoding="utf-8").strip()
+        if sha_marker.is_file()
+        else ""
+    )
+    if (
+        installed_sha == remote_sha
+        and target_bin.is_file()
+        and os.access(target_bin, os.X_OK)
+    ):
+        return remote_sha
+
+    git_cache_dir = app_root / "telegram.sh.git"
+    if not (git_cache_dir / "HEAD").exists() and not (git_cache_dir / ".git").exists():
+        git_cache_dir.parent.mkdir(parents=True, exist_ok=True)
+        proc = subprocess.run(
+            ["git", "clone", "--bare", clone_url, str(git_cache_dir)],
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            err = proc.stderr.decode("utf-8", errors="replace").strip()
+            raise DeployError(f"telegram.sh git clone failed: {err}")
+    else:
+        proc = subprocess.run(
+            [
+                "git",
+                "--git-dir",
+                str(git_cache_dir),
+                "fetch",
+                "--prune",
+                clone_url,
+                f"+refs/heads/{branch}:refs/heads/{branch}",
+            ],
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            err = proc.stderr.decode("utf-8", errors="replace").strip()
+            raise DeployError(f"telegram.sh git fetch failed: {err}")
+
+    show_proc = subprocess.run(
+        ["git", "--git-dir", str(git_cache_dir), "show", f"{remote_sha}:telegram"],
+        capture_output=True,
+        check=False,
+    )
+    if show_proc.returncode != 0 or not show_proc.stdout:
+        err = show_proc.stderr.decode("utf-8", errors="replace").strip()
+        raise DeployError(f"telegram.sh script missing at {remote_sha}: {err}")
+
+    target_bin.parent.mkdir(parents=True, exist_ok=True)
+    tmp_bin = target_bin.parent / f".{target_bin.name}.tmp.{os.getpid()}"
+    try:
+        tmp_bin.write_bytes(show_proc.stdout)
+        syntax_chk = subprocess.run(
+            ["bash", "-n", str(tmp_bin)],
+            capture_output=True,
+            check=False,
+        )
+        if syntax_chk.returncode != 0:
+            err = syntax_chk.stderr.decode("utf-8", errors="replace").strip()
+            raise DeployError(f"telegram.sh bash -n validation failed: {err}")
+        os.chmod(tmp_bin, 0o755)
+        os.replace(tmp_bin, target_bin)
+        sha_marker.write_text(remote_sha + "\n", encoding="utf-8")
+        LOGGER.info("telegram_cli_synced bin=%s sha=%s", target_bin, remote_sha[:12])
+        return remote_sha
+    finally:
+        if tmp_bin.exists():
+            tmp_bin.unlink(missing_ok=True)
+
+
 def run_deploy_cycle(
     app_root: Path,
     github_repo: str,
@@ -351,6 +465,11 @@ def run_deploy_cycle(
     github_fetcher: Callable[[str, str | None], dict[str, Any]] = default_github_json,
     health_fetcher: Callable[[str], str | None] = default_health_version,
     service_restarter: Callable[[str], None] = default_restart_service,
+    sync_telegram_cli: bool = False,
+    telegram_cli_clone_url: str = DEFAULT_TELEGRAM_CLI_REPO_URL,
+    telegram_cli_branch: str = DEFAULT_TELEGRAM_CLI_BRANCH,
+    telegram_cli_bin: Path = DEFAULT_TELEGRAM_CLI_BIN,
+    telegram_conf_path: Path = DEFAULT_TELEGRAM_CONF_PATH,
 ) -> DeployResult:
     app_root = app_root.resolve()
     app_root.mkdir(parents=True, exist_ok=True)
@@ -362,6 +481,19 @@ def run_deploy_cycle(
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise DeployError("another deployment is currently running") from exc
+
+        if sync_telegram_cli:
+            ensure_telegram_config_permissions(telegram_conf_path)
+            try:
+                ensure_telegram_cli_installed(
+                    app_root,
+                    clone_url=telegram_cli_clone_url,
+                    branch=telegram_cli_branch,
+                    target_bin=telegram_cli_bin,
+                    ref_resolver=ref_resolver,
+                )
+            except Exception as tg_exc:
+                LOGGER.warning("telegram_cli_sync_skipped error=%s", tg_exc)
 
         target_sha = ref_resolver(eff_clone_url, branch)
         if not isinstance(target_sha, str) or len(target_sha) != 40:
@@ -570,6 +702,21 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
     token = os.environ.get("XREVIEW_GITHUB_TOKEN") or None
+    tg_conf_env = os.environ.get("XREVIEW_TELEGRAM_CONFIG", "").strip()
+    tg_conf = Path(tg_conf_env) if tg_conf_env else DEFAULT_TELEGRAM_CONF_PATH
+    tg_enabled = os.environ.get("XREVIEW_TELEGRAM_ENABLED", "true").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+    want_tg_sync = tg_enabled and (
+        tg_conf.is_file()
+        or os.environ.get("XREVIEW_SYNC_TELEGRAM_CLI", "").strip().lower()
+        in ("1", "true", "yes", "on")
+    )
+    tg_bin_env = os.environ.get("XREVIEW_TELEGRAM_BIN", "").strip()
+    tg_bin = Path(tg_bin_env) if tg_bin_env else DEFAULT_TELEGRAM_CLI_BIN
     result = run_deploy_cycle(
         app_root=Path(args.app_root),
         github_repo=args.github_repo,
@@ -579,6 +726,15 @@ def main(argv: list[str] | None = None) -> int:
         skip_ci_check=args.skip_ci_check,
         force=args.force,
         github_token=token,
+        sync_telegram_cli=want_tg_sync,
+        telegram_cli_clone_url=os.environ.get(
+            "XREVIEW_TELEGRAM_CLI_REPO_URL", DEFAULT_TELEGRAM_CLI_REPO_URL
+        ),
+        telegram_cli_branch=os.environ.get(
+            "XREVIEW_TELEGRAM_CLI_BRANCH", DEFAULT_TELEGRAM_CLI_BRANCH
+        ),
+        telegram_cli_bin=tg_bin,
+        telegram_conf_path=tg_conf,
     )
     print(json.dumps(result.__dict__, ensure_ascii=False))
     return 0

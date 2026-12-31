@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Optional interactive helper to configure /etc/cross-review/telegram.conf on a fresh server.
+# Note: when /etc/cross-review/telegram.conf already contains TELEGRAM_TOKEN, the standard
+# GitHub auto-deployer installs /usr/local/bin/telegram and fixes permissions automatically.
+set -euo pipefail
+
+[ "$(id -u)" -eq 0 ] || { echo "Run as root (sudo)." >&2; exit 1; }
+
+ETC_DIR="/etc/cross-review"
+CONF_FILE="${XREVIEW_TELEGRAM_CONFIG:-$ETC_DIR/telegram.conf}"
+SERVICE_NAME="${XREVIEW_SERVICE_NAME:-cross-review.service}"
+
+install -d -o root -g root -m 0750 "$ETC_DIR"
+if getent group xreview >/dev/null 2>&1; then
+    chown root:xreview "$ETC_DIR"
+fi
+
+TOKEN_INPUT="${TELEGRAM_TOKEN:-}"
+if [ -z "$TOKEN_INPUT" ]; then
+    read -rsp "Enter Telegram bot token (input hidden): " TOKEN_INPUT
+    echo >&2
+fi
+TOKEN_INPUT="${TOKEN_INPUT//[[:space:]]/}"
+if ! [[ "$TOKEN_INPUT" =~ ^[0-9]{3,20}:[A-Za-z0-9_-]{8,}$ ]]; then
+    echo "Invalid Telegram bot token format." >&2
+    exit 1
+fi
+
+CHAT_INPUT="${TELEGRAM_CHAT:-}"
+if [ -z "$CHAT_INPUT" ] && [ -t 0 ]; then
+    read -rp "Optional Telegram chat/channel ID (leave empty for automatic owner lock): " CHAT_INPUT
+fi
+CHAT_INPUT="${CHAT_INPUT//[[:space:]]/}"
+if [ -n "$CHAT_INPUT" ] && ! [[ "$CHAT_INPUT" =~ ^(@[A-Za-z0-9_]{4,}|-?[0-9]{3,25})$ ]]; then
+    echo "Invalid TELEGRAM_CHAT format: '$CHAT_INPUT'." >&2
+    exit 1
+fi
+
+umask 0077
+TMP_CONF="$(mktemp "$ETC_DIR/.telegram.conf.tmp.XXXXXX")"
+trap 'rm -f "$TMP_CONF"' EXIT
+{
+    echo "# Isolated Telegram bot config for Cross-Review (0640 root:xreview)"
+    printf 'TELEGRAM_TOKEN="%s"\n' "$TOKEN_INPUT"
+    if [ -n "$CHAT_INPUT" ]; then
+        printf 'TELEGRAM_CHAT="%s"\n' "$CHAT_INPUT"
+    fi
+} > "$TMP_CONF"
+
+if getent group xreview >/dev/null 2>&1; then
+    chown root:xreview "$TMP_CONF"
+fi
+chmod 0640 "$TMP_CONF"
+mv -f "$TMP_CONF" "$CONF_FILE"
+trap - EXIT
+
+echo "Saved $CONF_FILE (0640)."
+if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files "$SERVICE_NAME" >/dev/null 2>&1; then
+    systemctl restart "$SERVICE_NAME" || true
+fi

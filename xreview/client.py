@@ -17,7 +17,28 @@ from urllib.request import Request, urlopen
 import uuid
 
 from .server import MAX_BODY_BYTES, ReviewHTTPApp, make_handler_class
-from .store import actionable_balls_for_role, normalize_role
+from .store import actionable_balls_for_role, normalize_role, own_pause_ball
+
+
+def is_room_ready_for_role(room: dict[str, Any], canonical_role: str) -> bool:
+    """Return True when `room` has an actionable turn, closure, or answered operator pause for `canonical_role`."""
+    ball = room.get("ball")
+    if ball == canonical_role or ball == "done":
+        return True
+    if ball == own_pause_ball(canonical_role):
+        return bool(room.get("operator_answered", True))
+    return False
+
+
+def is_project_external_wait_holding(project: dict[str, Any]) -> bool:
+    """Return True when author explicitly parked between reviews (`waiting_external`) and no answer arrived yet."""
+    return bool(
+        project.get("status") != "completed"
+        and project.get("active_room") is None
+        and not project.get("operator_paused")
+        and project.get("dev_work_state") == "waiting_external"
+        and not project.get("external_wait_answered")
+    )
 
 
 class RemoteAPIError(Exception):
@@ -677,6 +698,10 @@ class ReviewClient:
             missing.append("room_findings")
         if "version_binding" in required_features and cand_r and "version_binding" not in cand_r and "version_binding" not in missing:
             missing.append("version_binding")
+        if "telegram_live_status" in required_features:
+            if (pdict and "activity_state" not in pdict) or (cand_r and "activity_state" not in cand_r):
+                if "telegram_live_status" not in missing:
+                    missing.append("telegram_live_status")
         if missing:
             pid = pdict.get("project_id") or rdict.get("project_id")
             rid = (
@@ -779,6 +804,8 @@ class ReviewClient:
         base_commit: str | None = None,
         head_commit: str | None = None,
         verification: str | None = None,
+        options: list[str] | None = None,
+        recommendation: str | None = None,
     ) -> dict[str, Any]:
         req_caps: set[str] = set()
         init_is_dict = isinstance(initial_turn, dict)
@@ -797,6 +824,17 @@ class ReviewClient:
             )
         ):
             req_caps.add("version_binding")
+        if any(
+            val is not None
+            for val in (
+                options,
+                recommendation,
+                initial_turn.get("options") if init_is_dict else None,
+                initial_turn.get("question_options") if init_is_dict else None,
+                initial_turn.get("recommendation") if init_is_dict else None,
+            )
+        ):
+            req_caps.add("telegram_live_status")
         self.ensure_server_supports_features(req_caps)
 
         payload: dict[str, Any] = {
@@ -819,6 +857,10 @@ class ReviewClient:
             payload["head_commit"] = head_commit
         if verification is not None:
             payload["verification"] = verification
+        if options is not None:
+            payload["options"] = options
+        if recommendation is not None:
+            payload["recommendation"] = recommendation
         if request_id is not None:
             payload["request_id"] = request_id
         room = self._request("POST", "/api/rooms", payload=payload)["room"]
@@ -969,6 +1011,8 @@ class ReviewClient:
         head_commit: str | None = None,
         reviewed_commit: str | None = None,
         verification: str | None = None,
+        options: list[str] | None = None,
+        recommendation: str | None = None,
     ) -> dict[str, Any]:
         req_caps: set[str] = set()
         if goal is not None or goal_spec is not None:
@@ -989,6 +1033,8 @@ class ReviewClient:
             for val in (base_commit, head_commit, reviewed_commit, verification)
         ):
             req_caps.add("version_binding")
+        if options is not None or recommendation is not None:
+            req_caps.add("telegram_live_status")
         self.ensure_server_supports_features(req_caps)
 
         payload: dict[str, Any] = {
@@ -1035,6 +1081,10 @@ class ReviewClient:
             payload["reviewed_commit"] = reviewed_commit
         if verification is not None:
             payload["verification"] = verification
+        if options is not None:
+            payload["options"] = options
+        if recommendation is not None:
+            payload["recommendation"] = recommendation
         if done_items is not None:
             payload["done_items"] = done_items
         if remaining_items is not None:
@@ -1098,6 +1148,8 @@ class ReviewClient:
         base_commit: str | None = None,
         head_commit: str | None = None,
         verification: str | None = None,
+        options: list[str] | None = None,
+        recommendation: str | None = None,
     ) -> dict[str, Any]:
         req_caps: set[str] = set()
         init_p_is_dict = isinstance(initial_turn, dict)
@@ -1122,6 +1174,17 @@ class ReviewClient:
             )
         ):
             req_caps.add("version_binding")
+        if any(
+            val is not None
+            for val in (
+                options,
+                recommendation,
+                initial_turn.get("options") if init_p_is_dict else None,
+                initial_turn.get("question_options") if init_p_is_dict else None,
+                initial_turn.get("recommendation") if init_p_is_dict else None,
+            )
+        ):
+            req_caps.add("telegram_live_status")
         self.ensure_server_supports_features(req_caps)
 
         payload: dict[str, Any] = {
@@ -1166,6 +1229,10 @@ class ReviewClient:
             payload["head_commit"] = head_commit
         if verification is not None:
             payload["verification"] = verification
+        if options is not None:
+            payload["options"] = options
+        if recommendation is not None:
+            payload["recommendation"] = recommendation
         if request_id is not None:
             payload["request_id"] = request_id
         proj = self._request("POST", "/api/projects", payload=payload)["project"]
@@ -1219,6 +1286,8 @@ class ReviewClient:
         base_commit: str | None = None,
         head_commit: str | None = None,
         verification: str | None = None,
+        options: list[str] | None = None,
+        recommendation: str | None = None,
     ) -> dict[str, Any]:
         req_caps: set[str] = set()
         if goal is not None or goal_spec is not None:
@@ -1236,6 +1305,8 @@ class ReviewClient:
             req_caps.add("room_findings")
         if any(val is not None for val in (base_commit, head_commit, verification)):
             req_caps.add("version_binding")
+        if options is not None or recommendation is not None:
+            req_caps.add("telegram_live_status")
         self.ensure_server_supports_features(req_caps)
 
         req_id = request_id or f"rev-{uuid.uuid4().hex}"
@@ -1252,6 +1323,10 @@ class ReviewClient:
             init_turn_dict["head_commit"] = head_commit
         if verification is not None:
             init_turn_dict["verification"] = verification
+        if options is not None:
+            init_turn_dict["options"] = options
+        if recommendation is not None:
+            init_turn_dict["recommendation"] = recommendation
         if findings is not None:
             init_turn_dict["findings"] = findings
         payload: dict[str, Any] = {
@@ -1319,6 +1394,7 @@ class ReviewClient:
         step_updates: list[dict[str, Any]] | None = None,
         empty_roadmap: bool = False,
         findings: list[dict[str, Any]] | None = None,
+        wait_external: bool | None = None,
         request_id: str | None = None,
     ) -> dict[str, Any]:
         req_caps: set[str] = set()
@@ -1335,6 +1411,8 @@ class ReviewClient:
             req_caps.add("project_roadmap")
         if findings is not None:
             req_caps.add("room_findings")
+        if wait_external is not None:
+            req_caps.add("telegram_live_status")
         self.ensure_server_supports_features(req_caps, timeout=min(10.0, timeout))
 
         payload: dict[str, Any] = {
@@ -1375,6 +1453,8 @@ class ReviewClient:
             payload["deferred_items"] = deferred_items
         if final_review is not None:
             payload["final_review"] = final_review
+        if wait_external is not None:
+            payload["wait_external"] = wait_external
         if client_name is not None:
             payload["client_name"] = client_name
         if request_id is not None:
@@ -1422,6 +1502,8 @@ class ReviewClient:
         head_commit: str | None = None,
         reviewed_commit: str | None = None,
         verification: str | None = None,
+        options: list[str] | None = None,
+        recommendation: str | None = None,
     ) -> dict[str, Any]:
         req_caps: set[str] = set()
         if goal is not None or goal_spec is not None:
@@ -1442,6 +1524,8 @@ class ReviewClient:
             for val in (base_commit, head_commit, reviewed_commit, verification)
         ):
             req_caps.add("version_binding")
+        if options is not None or recommendation is not None:
+            req_caps.add("telegram_live_status")
         self.ensure_server_supports_features(req_caps)
 
         payload: dict[str, Any] = {
@@ -1489,6 +1573,10 @@ class ReviewClient:
             payload["reviewed_commit"] = reviewed_commit
         if verification is not None:
             payload["verification"] = verification
+        if options is not None:
+            payload["options"] = options
+        if recommendation is not None:
+            payload["recommendation"] = recommendation
         if done_items is not None:
             payload["done_items"] = done_items
         if remaining_items is not None:
@@ -1639,7 +1727,6 @@ class ReviewClient:
         last_seen_room: dict[str, Any] | None = None,
     ) -> tuple[bool, dict[str, Any]]:
         """Fetch authoritative room state under deadline and retry claim if turn_count advanced concurrently."""
-        target_balls = actionable_balls_for_role(canonical_role)
         seen = last_seen_room
         for _ in range(4):
             req_timeout = self._remaining_request_timeout(deadline, last_seen_room=seen)
@@ -1652,7 +1739,7 @@ class ReviewClient:
             seen = fresh
             if deadline is not None and time.monotonic() >= deadline:
                 raise ListenTimeoutError("listen timeout elapsed", room=seen)
-            if fresh.get("ball") not in target_balls:
+            if not is_room_ready_for_role(fresh, canonical_role):
                 return False, fresh
             if not (
                 claim_on_ready
@@ -1694,7 +1781,7 @@ class ReviewClient:
             raise
         if deadline is not None and time.monotonic() >= deadline:
             raise ListenTimeoutError("listen timeout elapsed", room=final_room)
-        return (final_room.get("ball") in target_balls), final_room
+        return is_room_ready_for_role(final_room, canonical_role), final_room
 
     def _await_project_resume_if_linked_room_paused(
         self,
@@ -1753,7 +1840,6 @@ class ReviewClient:
     ) -> dict[str, Any]:
         """Listen on SSE push stream until ball currently belongs to `role`, own operator pause, or `done`."""
         canonical_role = normalize_role(role, "role")
-        target_balls = actionable_balls_for_role(canonical_role)
         last_seq: int | None = after_seq
         last_seen_room: dict[str, Any] | None = None
         need_fresh_probe = False
@@ -1851,7 +1937,7 @@ class ReviewClient:
                         room = ev.data.get("room")
                         if isinstance(room, dict):
                             last_seen_room = room
-                            should_verify_ball = room.get("ball") in target_balls
+                            should_verify_ball = is_room_ready_for_role(room, canonical_role)
                             should_verify_timeout = stop_on_opponent_timeout and (
                                 _extract_opponent_timeout_for_role(
                                     room, canonical_role, ignore_timeout_msg_id
@@ -1941,7 +2027,7 @@ class ReviewClient:
             active = project.get("active_room")
             if not isinstance(active, dict):
                 return False
-            if active.get("ball") in ("reviewer", "operator_rev"):
+            if is_room_ready_for_role(active, "reviewer"):
                 return True
             if stop_on_opponent_timeout and (
                 _extract_opponent_timeout_for_role(active, "reviewer", ignore_timeout_msg_id)
@@ -1956,13 +2042,13 @@ class ReviewClient:
         if watched_room_id is None:
             active = project.get("active_room")
             if active is None:
-                return True
+                return not is_project_external_wait_holding(project)
             watched_room = active
         else:
             watched_room = ReviewClient._find_project_room_view(project, watched_room_id)
             if watched_room is None:
                 return True
-        if watched_room.get("ball") in ("developer", "operator_dev", "done"):
+        if is_room_ready_for_role(watched_room, "developer"):
             return True
         if stop_on_opponent_timeout and (
             _extract_opponent_timeout_for_role(watched_room, "developer", ignore_timeout_msg_id)
@@ -2020,7 +2106,7 @@ class ReviewClient:
                     )
                 if not isinstance(active, dict):
                     return None, fresh_proj, None
-                if active.get("ball") in ("reviewer", "operator_rev"):
+                if is_room_ready_for_role(active, "reviewer"):
                     if (
                         claim_on_ready
                         and active.get("ball") == "reviewer"
@@ -2117,6 +2203,8 @@ class ReviewClient:
                     )
                 active = fresh_proj.get("active_room")
                 if not isinstance(active, dict):
+                    if is_project_external_wait_holding(fresh_proj):
+                        return None, fresh_proj, None
                     return (
                         {
                             "event": "ball_ready",
@@ -2132,7 +2220,7 @@ class ReviewClient:
 
             assert watched is not None
 
-            if watched.get("ball") in ("developer", "operator_dev", "done"):
+            if is_room_ready_for_role(watched, "developer"):
                 if (
                     claim_on_ready
                     and watched.get("ball") == "developer"

@@ -80,6 +80,11 @@ fi
 chown root:xreview "$ETC_DIR/env"
 chmod 0640 "$ETC_DIR/env"
 
+if [ -f "$ETC_DIR/telegram.conf" ] && [ ! -L "$ETC_DIR/telegram.conf" ]; then
+    chown root:xreview "$ETC_DIR/telegram.conf"
+    chmod 0640 "$ETC_DIR/telegram.conf"
+fi
+
 install -o root -g root -m 0755 "$HERE/github_auto_deploy.py" "$APP_ROOT/bin/github_auto_deploy.py"
 
 cat > /etc/systemd/system/cross-review.service <<EOF
@@ -141,7 +146,7 @@ if [ "$SKIP_CI_BOOTSTRAP" = "true" ]; then
 fi
 (
     set -a
-    # shellcheck disable=SC1090
+    # shellcheck disable=SC1090,SC1091
     . "$ETC_DIR/env"
     set +a
     exec /usr/bin/python3 "$APP_ROOT/bin/github_auto_deploy.py" --app-root "$APP_ROOT" "${deploy_flags[@]}"

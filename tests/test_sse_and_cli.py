@@ -590,7 +590,7 @@ class SseAndCliTest(unittest.TestCase):
                 with patch("sys.stdout", out_send1):
                     self.assertEqual(cli.main(["send", "--payload-file", str(send1_pf)]), 0)
 
-                # Reviewer joins and claims Turn #1 (`work_state` -> `in_progress`).
+                # Reviewer joins without auto-claiming (`handed_off` / `waiting_pickup`), then confirms `progress`.
                 join_pf = tmp / "join.json"
                 join_pf.write_text(
                     json.dumps({"room": room_url, "client": "Codex", "role": "reviewer"}),
@@ -598,7 +598,25 @@ class SseAndCliTest(unittest.TestCase):
                 )
                 with patch("sys.stdout", io.StringIO()):
                     self.assertEqual(cli.main(["join", "--payload-file", str(join_pf)]), 0)
+                self.assertEqual(real_client.get_room(room_id)["work_state"], "handed_off")
+                self.assertEqual(real_client.get_room(room_id)["activity_state"], "waiting_pickup")
+
+                prog_pf = tmp / "prog1.json"
+                prog_pf.write_text(
+                    json.dumps(
+                        {
+                            "room": room_url,
+                            "role": "reviewer",
+                            "expected_seq": 1,
+                            "subtask": "Проверяю блокировку закрытия при непрочитанном сообщении",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                with patch("sys.stdout", io.StringIO()):
+                    self.assertEqual(cli.main(["progress", "--payload-file", str(prog_pf)]), 0)
                 self.assertEqual(real_client.get_room(room_id)["work_state"], "in_progress")
+                self.assertEqual(real_client.get_room(room_id)["activity_state"], "working")
 
                 # Operator posts a shared message while Reviewer is working.
                 msg_pf = tmp / "msg.json"
