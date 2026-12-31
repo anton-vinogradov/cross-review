@@ -3461,8 +3461,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     const VALID_PROJECT_DEV_STATES = new Set(["working", "waiting_pickup", "waiting_external"]);
     function resolveEffectiveProjectDevState(proj) {
-      if (!proj || !proj.developer_client) return "waiting_pickup";
+      if (!proj) return "waiting_pickup";
       if (VALID_PROJECT_DEV_STATES.has(proj.dev_work_state)) return proj.dev_work_state;
+      if (!proj.developer_client) return "waiting_pickup";
       return (projectHasPlan(proj) && Number(proj.review_count || 0) > 0) ? "working" : "waiting_pickup";
     }
 
@@ -4167,19 +4168,6 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const sinceDev = proj.last_activity_at || proj.dev_state_updated_at || proj.updated_at;
       const afterLabel = revCount > 0 ? (" · после ревью № " + revCount) : "";
 
-      if (!proj.developer_client) {
-        return {
-          tone: projActSt === "stalled" ? "tone-op" : "tone-wait",
-          hollowDot: projActSt !== "stalled",
-          since: sinceDev,
-          badge: projActSt === "stalled" ? "Не подхвачено · ждёт подключения автора" : "Ждёт подключения автора",
-          bannerTitle: projActSt === "stalled"
-            ? "Проект замер · автор ещё не подключился"
-            : "Проект создан · ждёт подключения автора",
-          hint: "Скопируй запросы ниже в чаты автора и ревьюера — автор подключится по ссылке /p/" + proj.project_id + " и сразу откроет Сессию № 1 для согласования цели, артефактов и этапов."
-        };
-      }
-
       if (devWs === "waiting_external") {
         if (proj.external_wait_answered) {
           return {
@@ -4200,6 +4188,19 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           hint: proj.cli_author_connected
             ? ("Открыто SSE-соединение CLI (" + dev + "). Отправь сообщение оператора, чтобы разбудить автора.")
             : ("Автор (" + dev + ") перевёл проект в ожидание внешнего события между ревью.")
+        };
+      }
+
+      if (!proj.developer_client) {
+        return {
+          tone: projActSt === "stalled" ? "tone-op" : "tone-wait",
+          hollowDot: projActSt !== "stalled",
+          since: sinceDev,
+          badge: projActSt === "stalled" ? "Не подхвачено · ждёт подключения автора" : "Ждёт подключения автора",
+          bannerTitle: projActSt === "stalled"
+            ? "Проект замер · автор ещё не подключился"
+            : "Проект создан · ждёт подключения автора",
+          hint: "Скопируй запросы ниже в чаты автора и ревьюера — автор подключится по ссылке /p/" + proj.project_id + " и сразу откроет Сессию № 1 для согласования цели, артефактов и этапов."
         };
       }
 
@@ -6164,20 +6165,32 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         errCard.append(h, sub);
         return errCard;
       }
-      if (tg.chat_locked && tg.owner_user_id) return null;
+      const fullyBound = Boolean(tg.chat_locked && tg.owner_user_id);
+      if (fullyBound && tg.has_config_chat) return null;
 
-      const card = document.createElement("div");
-      card.id = "telegramPairingBanner";
+      const confirmingOwnerOnly = Boolean(tg.chat_locked && tg.chat_id && !tg.owner_user_id);
+      const card = document.createElement(fullyBound ? "details" : "div");
+      card.id = fullyBound ? "telegramPairingSwitcher" : "telegramPairingBanner";
       card.className = "onboarding-card";
       card.style.marginBottom = "14px";
+      if (fullyBound) {
+        const sumEl = document.createElement("summary");
+        sumEl.className = "onboarding-role-state";
+        sumEl.style.cursor = "pointer";
+        sumEl.textContent = "Telegram подключён (табло: " + tg.chat_id + ") · сменить чат публикации";
+        card.appendChild(sumEl);
+      }
 
       const head = document.createElement("div");
       head.className = "onboarding-head";
+      if (fullyBound) head.style.marginTop = "10px";
       const title = document.createElement("h3");
       title.className = "onboarding-title";
-      title.textContent = tg.chat_locked
-        ? "Подтверди свой аккаунт в Telegram для ответов с телефона"
-        : "Подключи Telegram-чат для живого табло и ответов с телефона";
+      title.textContent = fullyBound
+        ? "Перенести живое табло в другой канал или чат"
+        : (tg.chat_locked
+          ? "Подтверди свой аккаунт в Telegram для ответов с телефона"
+          : "Подключи Telegram-чат для живого табло и ответов с телефона");
       const refreshBtn = document.createElement("button");
       refreshBtn.type = "button";
       refreshBtn.className = "copy-btn";
@@ -6190,9 +6203,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       sub.className = "onboarding-sub";
       sub.style.marginBottom = "10px";
       const bindCmd = "/bind " + String(tg.pair_code || "");
-      sub.textContent = tg.chat_locked
-        ? ("Канал/чат для табло уже задан (" + tg.chat_id + "). Напиши боту в личку команду " + bindCmd + " или подтверди свой аккаунт кнопкой ниже.")
-        : ("Отправь боту в личку, группу или канал одноразовую команду " + bindCmd + " — либо напиши боту любое сообщение и подтверди чат кнопкой ниже.");
+      sub.textContent = fullyBound
+        ? ("Текущее табло: " + tg.chat_id + " (владелец ответов: " + tg.owner_user_id + "). Чтобы явно перенести табло в другой канал или группу, отправь туда " + bindCmd + " либо выбери чат ниже.")
+        : (tg.chat_locked
+          ? ("Канал/чат для табло уже задан (" + tg.chat_id + "). Напиши боту в личку команду " + bindCmd + " или подтверди свой аккаунт кнопкой ниже.")
+          : ("Отправь боту в личку, группу или канал одноразовую команду " + bindCmd + " — либо напиши боту любое сообщение и подтверди чат кнопкой ниже."));
       card.appendChild(sub);
 
       const cmdSlot = document.createElement("div");
@@ -6203,7 +6218,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       cmdLbl.textContent = "Одноразовая команда привязки: " + bindCmd;
       const cmdHint = document.createElement("div");
       cmdHint.className = "onboarding-role-state";
-      cmdHint.textContent = "Никакие данные проектов не отправляются в Telegram до подтверждения владельца.";
+      cmdHint.textContent = fullyBound
+        ? "Изменение прав бота в сторонних группах не меняет адресата без явного выбора или /bind."
+        : (tg.chat_locked
+          ? "Табло уже публикуется в выбранный канал; подтверди личный аккаунт, чтобы отвечать на вопросы с телефона."
+          : "Никакие данные проектов не отправляются в Telegram до выбора чата.");
       cmdLeft.append(cmdLbl, cmdHint);
       const copyCmdBtn = document.createElement("button");
       copyCmdBtn.type = "button";
@@ -6222,6 +6241,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       const cands = Array.isArray(tg.pending_candidates) ? tg.pending_candidates : [];
       cands.forEach((cand, idx) => {
         if (!cand || !cand.chat_id) return;
+        if (fullyBound && String(cand.chat_id) === String(tg.chat_id)) return;
+        if (confirmingOwnerOnly && !cand.from_user_id) return;
         const slot = document.createElement("div");
         slot.className = "onboarding-slot";
         slot.style.marginTop = "8px";
@@ -6232,14 +6253,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         cTitle.textContent = (cand.chat_title || cand.chat_id) + typeLbl + " · chat_id " + cand.chat_id;
         const cSub = document.createElement("div");
         cSub.className = "onboarding-role-state";
-        const targetChatId = tg.chat_locked && tg.chat_id ? tg.chat_id : cand.chat_id;
-        const targetOwnerId = cand.from_user_id || tg.owner_user_id || "";
+        const targetChatId = confirmingOwnerOnly ? tg.chat_id : cand.chat_id;
+        const targetOwnerId = tg.owner_user_id || cand.from_user_id || "";
         cSub.textContent = targetOwnerId
           ? ("Отправитель (владелец ответов): " + (cand.from_label || targetOwnerId))
-          : "Анонимный пост канала без user_id — отправь /bind боту от личного аккаунта, чтобы зафиксировать владельца.";
+          : "Анонимный пост канала без user_id — после выбора канала подтверди владельца командой /bind в личке бота.";
         info.append(cTitle, cSub);
         slot.appendChild(info);
-        if (targetOwnerId) {
+        if (targetChatId || targetOwnerId) {
           const bKey = targetChatId + ":" + targetOwnerId + ":" + idx;
           const bindBtn = document.createElement("button");
           bindBtn.type = "button";
@@ -6247,7 +6268,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           bindBtn.disabled = Boolean(bindingTelegramKey);
           bindBtn.textContent = bindingTelegramKey === bKey
             ? "Привязываем..."
-            : (tg.chat_locked ? "Подтвердить владельца" : "Подтвердить привязку");
+            : (fullyBound
+              ? "Перенести табло сюда"
+              : (confirmingOwnerOnly
+                ? "Подтвердить владельца"
+                : (targetOwnerId ? "Подтвердить привязку" : "Выбрать канал для табло")));
           bindBtn.addEventListener("click", () => submitTelegramBind(targetChatId, targetOwnerId, bKey));
           slot.appendChild(bindBtn);
         }

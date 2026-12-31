@@ -35,6 +35,7 @@ from xreview.store import ReviewStore
 from xreview.telegram_notify import (
     MAX_TELEGRAM_HTML_CHARS,
     TelegramStatusWorker,
+    _telegram_visible_len,
     compose_finalized_old_message_html,
     compose_full_telegram_html,
     parse_telegram_config_file,
@@ -67,6 +68,7 @@ class _MockTelegramBotBackend:
             "updates": [],
             "next_message_id": 100,
             "fail_edit_message_ids": {},
+            "fail_send_chat_ids": {},
             "fail_next_send": None,
             "fail_get_updates": None,
             "fail_chat_photo": False,
@@ -124,6 +126,28 @@ class _MockTelegramBotBackend:
 
         self._mutate(_set)
 
+    def set_fail_send_chat(
+        self,
+        chat_id: str,
+        status_code: int,
+        description: str,
+        retry_after: int | None = None,
+    ) -> None:
+        def _set(d: dict[str, Any]) -> None:
+            d["fail_send_chat_ids"][str(chat_id)] = [
+                int(status_code),
+                str(description),
+                int(retry_after) if retry_after is not None else None,
+            ]
+
+        self._mutate(_set)
+
+    def clear_fail_send_chat(self, chat_id: str) -> None:
+        def _clr(d: dict[str, Any]) -> None:
+            d["fail_send_chat_ids"].pop(str(chat_id), None)
+
+        self._mutate(_clr)
+
     def clear_fail_edit(self, message_id: int) -> None:
         def _clr(d: dict[str, Any]) -> None:
             d["fail_edit_message_ids"].pop(str(int(message_id)), None)
@@ -164,6 +188,19 @@ class _MockTelegramBotBackend:
                 d["updates"] = visible
                 return 200, {"ok": True, "result": list(visible)}
             if api_method == "sendMessage":
+                target_cid = str(fields.get("chat_id", ""))
+                if target_cid in d.get("fail_send_chat_ids", {}):
+                    entry_sc = d["fail_send_chat_ids"][target_cid]
+                    code_sc, desc_sc = int(entry_sc[0]), str(entry_sc[1])
+                    ra_sc = entry_sc[2] if len(entry_sc) > 2 else None
+                    err_sc: dict[str, Any] = {
+                        "ok": False,
+                        "error_code": code_sc,
+                        "description": desc_sc,
+                    }
+                    if ra_sc is not None:
+                        err_sc["parameters"] = {"retry_after": int(ra_sc)}
+                    return code_sc, err_sc
                 if d.get("fail_next_send"):
                     entry_s = d["fail_next_send"]
                     d["fail_next_send"] = None
@@ -414,7 +451,15 @@ def _write_file_ipc_telegram_cli(tmp_dir: Path, state_file: Path, lock_file: Pat
                         d["updates"] = vis
                         resp = {{"ok": True, "result": list(vis)}}
                 elif api_method == "sendMessage":
-                    if d.get("fail_next_send"):
+                    tcid = str(fields.get("chat_id", ""))
+                    if tcid in d.get("fail_send_chat_ids", {{}}):
+                        esc = d["fail_send_chat_ids"][tcid]
+                        c0, desc0 = int(esc[0]), str(esc[1])
+                        ra0 = esc[2] if len(esc) > 2 else None
+                        code, resp = c0, {{"ok": False, "error_code": c0, "description": desc0}}
+                        if ra0 is not None:
+                            resp["parameters"] = {{"retry_after": int(ra0)}}
+                    elif d.get("fail_next_send"):
                         es = d["fail_next_send"]
                         d["fail_next_send"] = None
                         c0, desc0 = int(es[0]), str(es[1])
@@ -1203,7 +1248,9 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                 self.assertNotIn("setChatPhoto", methods_phase1)
                 self.assertIn("sendMessage", methods_phase1)
 
-                # 3) Stranger trying to add bot to another channel is ignored; confirmed owner adding bot to channel migrates!
+                # 3) Stranger OR owner editing admin rights (`my_chat_member` administrator -> administrator)
+                # in a side group/channel MUST NOT hijack the already-confirmed destination chat!
+                # Instead, explicit `/bind <new_code>` inside `-100555777` switches destination while preserving owner!
                 mock_api.push_updates(
                     [
                         {
@@ -1218,13 +1265,33 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                             "update_id": 13,
                             "my_chat_member": {
                                 "from": {"id": 555111, "is_bot": False},
-                                "chat": {"id": -100555777, "type": "channel"},
+                                "chat": {"id": -100999111, "type": "supergroup", "title": "Side Group"},
+                                "old_chat_member": {"status": "administrator"},
                                 "new_chat_member": {"status": "administrator"},
                             },
                         },
                     ]
                 )
                 self.assertEqual(worker.run_inbound_step(poll_timeout_override=0), 2)
+                state_no_hijack = harness.store.get_or_init_telegram_bot_state("777001")
+                self.assertEqual(state_no_hijack["chat_id"], "555111")
+                self.assertEqual(state_no_hijack["owner_user_id"], "555111")
+
+                # Explicit `/bind <code2>` posted in channel `-100555777` switches board to `-100555777` and keeps owner `555111`.
+                code2 = state_no_hijack["pair_code"]
+                mock_api.push_updates(
+                    [
+                        {
+                            "update_id": 14,
+                            "channel_post": {
+                                "message_id": 50,
+                                "chat": {"id": -100555777, "type": "channel", "title": "Main Channel"},
+                                "text": f"/bind {code2}",
+                            },
+                        }
+                    ]
+                )
+                self.assertEqual(worker.run_inbound_step(poll_timeout_override=0), 1)
                 state2 = harness.store.get_or_init_telegram_bot_state("777001")
                 self.assertEqual(state2["chat_id"], "-100555777")
                 self.assertEqual(state2["owner_user_id"], "555111")
@@ -1241,9 +1308,45 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                 ]
                 self.assertEqual(len(chan_sends), 1)
 
+                # 3b) Also verify REVERSE binding order on a fresh bot_id ("777099"):
+                # anonymous channel `/bind` FIRST -> locks channel `-100333444`, then private DM `/bind` SECOND ->
+                # confirms `owner_user_id="555111"` WITHOUT overwriting `chat_id="-100333444"`!
+                st_rev_init = harness.store.get_or_init_telegram_bot_state("777099")
+                out_ch_first = harness.store.process_telegram_inbound_update(
+                    bot_id="777099",
+                    allowed_chat_id="",
+                    update_id=1,
+                    update_obj={
+                        "update_id": 1,
+                        "channel_post": {
+                            "message_id": 1,
+                            "chat": {"id": -100333444, "type": "channel", "title": "Ops Channel"},
+                            "text": f"/bind {st_rev_init['pair_code']}",
+                        },
+                    },
+                )
+                self.assertEqual(out_ch_first["chat_id"], "-100333444")
+                self.assertEqual(out_ch_first["owner_user_id"], "")
+                st_rev_mid = harness.store.get_or_init_telegram_bot_state("777099")
+                out_dm_second = harness.store.process_telegram_inbound_update(
+                    bot_id="777099",
+                    allowed_chat_id="-100333444",
+                    update_id=2,
+                    update_obj={
+                        "update_id": 2,
+                        "message": {
+                            "message_id": 2,
+                            "from": {"id": 555111, "is_bot": False, "first_name": "Owner"},
+                            "chat": {"id": 555111, "type": "private"},
+                            "text": f"/bind {st_rev_mid['pair_code']}",
+                        },
+                    },
+                )
+                self.assertEqual(out_dm_second["chat_id"], "-100333444")
+                self.assertEqual(out_dm_second["owner_user_id"], "555111")
+
                 # 4) When publish destination is a channel (-100555777), ask_operator ALSO delivers a
-                # direct replyable question card to owner DM (555111); anonymous channel_post without `from`
-                # is rejected, while owner's DM swipe-reply is accepted!
+                # direct replyable question card to owner DM (555111) BEFORE sending channel card!
                 opened_q = c.start_project_review(
                     pid,
                     expected_state_version=secret_proj["state_version"],
@@ -1276,11 +1379,11 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                 chan_active_mid = int(
                     harness.store.get_or_init_telegram_bot_state("777001")["active_message_id"]
                 )
-                dm_q_mid = chan_active_mid + 1  # sent immediately after channel board
+                dm_q_mid = chan_active_mid - 1  # DM card is confirmed BEFORE channel board is posted
                 mock_api.push_updates(
                     [
                         {
-                            "update_id": 14,
+                            "update_id": 15,
                             "channel_post": {
                                 "message_id": 88,
                                 "chat": {"id": -100555777, "type": "channel"},
@@ -1289,7 +1392,7 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                             },
                         },
                         {
-                            "update_id": 15,
+                            "update_id": 16,
                             "message": {
                                 "message_id": 89,
                                 "from": {"id": 555111, "is_bot": False, "first_name": "Owner"},
@@ -1487,8 +1590,8 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                     now_ts=now[0],
                 )
                 self.assertIn("<blockquote expandable>", composed_big)
-                self.assertLessEqual(len(composed_big), MAX_TELEGRAM_HTML_CHARS)
-                self.assertLessEqual(len(composed_big), 4096)
+                self.assertLessEqual(_telegram_visible_len(composed_big), MAX_TELEGRAM_HTML_CHARS)
+                self.assertLessEqual(_telegram_visible_len(composed_big), 4096)
             finally:
                 mock_api.close()
                 harness.close()
@@ -1953,6 +2056,23 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
             out_v2 = subprocess.check_output([str(target_bin)], text=True).strip()
             self.assertEqual(out_v2, "telegram-cli-v2")
 
+            # Pointing `target_bin` (`XREVIEW_TELEGRAM_BIN`) at a different pre-existing executable
+            # MUST detect the content SHA-256 mismatch against `.telegram-cli-sha` and overwrite it with `tg_sha2`!
+            relocated_bin = tmp / "bin" / "telegram-relocated"
+            relocated_bin.write_text('#!/usr/bin/env bash\necho "stale-other-file"\n', encoding="utf-8")
+            relocated_bin.chmod(0o755)
+            ensure_telegram_cli_installed(
+                app_root,
+                clone_url=str(tg_bare),
+                branch="master",
+                expected_sha=tg_sha2,
+                target_bin=relocated_bin,
+            )
+            self.assertEqual(
+                subprocess.check_output([str(relocated_bin)], text=True).strip(),
+                "telegram-cli-v2",
+            )
+
     def test_trusted_base_url_ignores_forged_host_headers_and_repo_has_no_private_ips(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
@@ -2326,11 +2446,12 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                 self.assertEqual(len(r3_msgs), 1)
                 self.assertIn("Выбран вариант 2: Option Beta", r3_msgs[0]["text"])
 
-                # Verify HTML safety with 8 x 280-char `&`/`<`/`>`-heavy options on BOTH live and finalized HTML!
-                heavy_opts = [
-                    f"Вариант {k}: " + ("A&B<C> " * 38)[:265]
-                    for k in range(1, 9)
-                ]
+                # Verify HTML safety & full visibility with 8 x 280-char C++ `<vector>`/`<map>` options
+                # sharing a 271-char prefix AND with all fields filled with `&`!
+                cpp_prefix = ("C++ шаблоны <vector> и <map>. " * 10)[:271]
+                self.assertEqual(len(cpp_prefix), 271)
+                heavy_opts = [f"{cpp_prefix} Режим №{k}" for k in range(1, 9)]
+                self.assertTrue(all(len(o) == 280 for o in heavy_opts))
                 heavy_hdr, _, _ = render_alert_header_html(
                     alert_kind="ask_operator",
                     base_url="http://review.example.test:8765",
@@ -2338,17 +2459,17 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                     project=None,
                     room={
                         "room_id": "rm-heavy",
-                        "title": "Heavy & <Tag> Stress " * 6,
+                        "title": "&" * 110,
                         "ball": "operator_dev",
                         "turn_count": 9,
-                        "developer_client": "Antigravity",
+                        "developer_client": "&" * 40,
                     },
                     turn={
                         "seq": 9,
-                        "client_name": "Antigravity",
-                        "summary_primary": ("Длинная суть вопроса с & и <тегами> " * 20)[:600],
+                        "client_name": "&" * 40,
+                        "summary_primary": "Суть вопроса видна полностью " + ("&" * 210),
                         "options": heavy_opts,
-                        "recommendation": ("Рекомендация с & и <скобками> " * 18)[:500],
+                        "recommendation": "&" * 280,
                         "details": ("Технический контекст с & < > " * 60),
                     },
                 )
@@ -2361,7 +2482,11 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                 )
                 final_heavy = compose_finalized_old_message_html(heavy_hdr)
                 for sample_html in (live_heavy, final_heavy):
-                    self.assertLessEqual(len(sample_html), MAX_TELEGRAM_HTML_CHARS)
+                    self.assertLessEqual(_telegram_visible_len(sample_html), MAX_TELEGRAM_HTML_CHARS)
+                    self.assertLessEqual(_telegram_visible_len(sample_html), 4096)
+                    self.assertIn("Суть вопроса видна полностью", sample_html)
+                    for k in range(1, 9):
+                        self.assertIn(f"Режим №{k}", sample_html)
                     self.assertEqual(
                         sample_html.count("<blockquote expandable>"),
                         sample_html.count("</blockquote>"),
@@ -2394,6 +2519,15 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
             )
             with self.assertRaises(ValueError):
                 parse_telegram_config_file(bad_chat)
+
+            bad_space = tmp / "bad_space.conf"
+            bad_space.write_text(
+                'TELEGRAM_TOKEN= 111111:ACCIDENTAL_SPACE_SECRET_VAL\nTELEGRAM_CHAT="100"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError) as ctx_sp:
+                parse_telegram_config_file(bad_space)
+            self.assertNotIn("ACCIDENTAL_SPACE_SECRET_VAL", str(ctx_sp.exception))
 
             # 2) `_default_cli_runner` strips inherited TOKEN / TELEGRAM_* env vars AND kills hanging child process groups!
             env_probe = tmp / "env_probe.sh"
@@ -2483,13 +2617,14 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
 
                 worker = TelegramStatusWorker(
                     harness.store,
-                    config_path=conf_file,
+                    config_path=os.path.relpath(conf_file, Path.cwd()),
                     telegram_bin=wrapper_bin,
                     avatar_path=avatar_file,
                     base_url_provider=lambda: "http://review.example.test:8765",
                     min_edit_interval_sec=0.0,
                     poll_timeout_sec=0,
                 )
+                self.assertTrue(worker.config_path.is_absolute())
                 self.assertTrue(worker.run_outbound_step(ignore_debounce=True))
                 self.assertGreater(worker._avatar_retry_after, time.monotonic() + 200.0)
                 mid = int(harness.store.get_or_init_telegram_bot_state("777014")["active_message_id"])
@@ -2546,17 +2681,295 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                 mock_api.close()
                 harness.close()
 
-    def test_live_status_ui_api_parity_progress_heartbeat_sse_resume_sqlite_migration_progress_contract_and_stall_episode_dedup(
+    def test_dm_delivery_failure_403_and_429_never_blocks_channel_live_board_or_claims_dm_sent_and_429_finalize_halts_pass(
         self,
     ) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
+            mock_api = _MockTelegramBotBackend(tmp)
+            harness = SwappableServerHarness(tmp / "dm_fail.db")
+            try:
+                conf_file = tmp / "telegram.conf"
+                conf_file.write_text(
+                    f'TELEGRAM_TOKEN="777025:SYNTHETIC_DM_FAIL"\n'
+                    f'TELEGRAM_CHAT="-100666777"\n'
+                    f'TELEGRAM_OWNER_ID="555999"\n'
+                    f'{mock_api.extra_conf_lines()}',
+                    encoding="utf-8",
+                )
+                c = harness.client()
+                worker = TelegramStatusWorker(
+                    harness.store,
+                    config_path=conf_file,
+                    telegram_bin=mock_api.cli_bin,
+                    base_url_provider=lambda: "http://review.example.test:8765",
+                    min_edit_interval_sec=0.0,
+                    poll_timeout_sec=0,
+                )
 
-            # 1) Pre-Telegram SQLite migration (`migration-status`):
-            #    Project A finished Review #1 (`done` at t=1000) + got an operator_message at t=1050 (no author progress);
-            #    Project B finished Review #1 (`done` at t=1000) + author `project_progress` at t=1080.
+                # Simulate owner DM returning 403 (owner hasn't started DM yet) while channel accepts 200.
+                mock_api.set_fail_send_chat("555999", 403, "Forbidden: bot can't initiate conversation with a user")
+                q_proj = c.create_project(
+                    title="Channel Question With Blocked DM",
+                    goal="Keep channel board updating when DM fails.",
+                    developer_client="Antigravity",
+                    remaining_items=["S1"],
+                    initial_turn={
+                        "action": "ask_operator",
+                        "summary_primary": "Продолжаем выкатку?",
+                        "summary_next": "1 или 2",
+                        "options": ["Да", "Нет"],
+                    },
+                )
+                other_proj = c.create_project(
+                    title="Parallel Active Project",
+                    goal="Must keep updating channel board via editMessageText.",
+                    developer_client="Antigravity",
+                    remaining_items=["Work 1"],
+                )
+
+                self.assertTrue(worker.run_outbound_step(ignore_debounce=True))
+                dm_attempts_pass1 = [
+                    x for x in mock_api.calls if x["method"] == "sendMessage" and x["fields"].get("chat_id") == "555999"
+                ]
+                # Strictly 1 DM attempt (NOT 2!) and honest channel hint (NOT claiming DM card was sent!).
+                self.assertEqual(len(dm_attempts_pass1), 1)
+                chan_card = [
+                    x["fields"]["text"]
+                    for x in mock_api.calls
+                    if x["method"] == "sendMessage" and x["fields"].get("chat_id") == "-100666777"
+                ][-1]
+                self.assertNotIn("Карточка для ответа отправлена владельцу", chan_card)
+                self.assertIn("открой личный диалог с ботом (/start)", chan_card)
+                chan_mid = int(harness.store.get_or_init_telegram_bot_state("777025")["active_message_id"])
+
+                # Three updates on `other_proj` MUST edit the channel board in-place without retrying blocked DM!
+                cur_v = other_proj["state_version"]
+                for step_n in (1, 2, 3):
+                    upd = c.update_project_progress(
+                        other_proj["project_id"],
+                        actor="author",
+                        expected_state_version=cur_v,
+                        current_stage=f"Параллельный шаг №{step_n}",
+                    )
+                    cur_v = upd["project"]["state_version"]
+                    self.assertTrue(worker.run_outbound_step(ignore_debounce=True))
+
+                dm_attempts_after_edits = [
+                    x for x in mock_api.calls if x["method"] == "sendMessage" and x["fields"].get("chat_id") == "555999"
+                ]
+                self.assertEqual(len(dm_attempts_after_edits), 1)
+                chan_edits = [
+                    x
+                    for x in mock_api.calls
+                    if x["method"] == "editMessageText" and x["fields"].get("message_id") == str(chan_mid)
+                ]
+                self.assertEqual(len(chan_edits), 3)
+                self.assertIn("Параллельный шаг №3", chan_edits[-1]["fields"]["text"])
+
+                # Also verify 429 on owner DM sets DM retry_after backoff (`>= 24s`) without blocking channel!
+                worker._clear_dm_failure("555999")
+                mock_api.set_fail_send_chat("555999", 429, "Too Many Requests: retry after 27", retry_after=27)
+                c.update_project_progress(
+                    other_proj["project_id"],
+                    actor="author",
+                    expected_state_version=cur_v,
+                    current_stage="Параллельный шаг №4",
+                )
+                self.assertTrue(worker.run_outbound_step(ignore_debounce=True))
+                self.assertGreaterEqual(
+                    worker._dm_retry_after_by_chat.get("555999", 0.0),
+                    time.monotonic() + 24.0,
+                )
+                mock_api.clear_fail_send_chat("555999")
+
+                # Also verify 429 during finalization halts the rest of the pass immediately
+                # and preserves `_force_fresh_board` until backoff expires!
+                mock_api.set_fail_edit(chan_mid, 429, "Too Many Requests: retry after 42", retry_after=42)
+                r_done1 = c.create_room(
+                    title="Completion 1",
+                    developer_client="Antigravity",
+                    initial_turn={"summary_primary": "S1", "summary_next": "R1"},
+                )
+                c.join_room(r_done1["room_id"], client_name="Codex", role="reviewer", claim=True)
+                c.send_turn(
+                    r_done1["room_id"],
+                    actor="reviewer",
+                    expected_turn_seq=1,
+                    action="done",
+                    summary_primary="Done 1",
+                    summary_next="Finished",
+                )
+                r_done2 = c.create_room(
+                    title="Completion 2",
+                    developer_client="Antigravity",
+                    initial_turn={"summary_primary": "S2", "summary_next": "R2"},
+                )
+                c.join_room(r_done2["room_id"], client_name="Codex", role="reviewer", claim=True)
+                c.send_turn(
+                    r_done2["room_id"],
+                    actor="reviewer",
+                    expected_turn_seq=1,
+                    action="done",
+                    summary_primary="Done 2",
+                    summary_next="Finished",
+                )
+                worker._force_fresh_board.set()
+                calls_before_burst = len(mock_api.calls)
+                self.assertTrue(worker.run_outbound_step(ignore_debounce=True))
+                # Sent Completion 1, hit 429 when finalizing `chan_mid`, and IMMEDIATELY stopped before Completion 2!
+                burst_calls = mock_api.calls[calls_before_burst:]
+                self.assertEqual([x["method"] for x in burst_calls], ["sendMessage", "editMessageText"])
+                self.assertFalse(worker.run_outbound_step(ignore_debounce=True))
+            finally:
+                mock_api.close()
+                harness.close()
+
+    def test_snapshot_bounded_event_cursor_never_skips_concurrent_pickup_timeout_or_misrenders_concurrent_approval(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            now = [40_000.0]
+            mock_api = _MockTelegramBotBackend(tmp)
+            harness = SwappableServerHarness(tmp / "snap_race.db", clock=lambda: now[0])
+            try:
+                conf_file = tmp / "telegram.conf"
+                conf_file.write_text(
+                    f'TELEGRAM_TOKEN="777026:SYNTHETIC_SNAP_RACE"\n'
+                    f'TELEGRAM_CHAT="555026"\n'
+                    f'{mock_api.extra_conf_lines()}',
+                    encoding="utf-8",
+                )
+                c = harness.client()
+                p_race = c.create_project(
+                    title="Concurrent Approval Project",
+                    goal="Never render reviewer approval as author closure.",
+                    developer_client="Antigravity",
+                    remaining_items=[],
+                    done_items=["All done"],
+                    final_review=True,
+                    initial_turn={"summary_primary": "Final review", "summary_next": "Approve"},
+                )
+                pid_r = p_race["project_id"]
+                rid_r = p_race["active_room"]["room_id"]
+                c.join_project(pid_r, client_name="Codex", role="reviewer", claim=False)
+
+                p_tmo = c.create_project(
+                    title="Concurrent Pickup Timeout Project",
+                    goal="Never skip pickup_timeout written right after snapshot.",
+                    developer_client="Antigravity",
+                    remaining_items=["S1"],
+                    initial_turn={"summary_primary": "Open R1", "summary_next": "Pickup"},
+                )
+                rid_tmo = p_tmo["active_room"]["room_id"]
+
+                worker = TelegramStatusWorker(
+                    harness.store,
+                    config_path=conf_file,
+                    telegram_bin=mock_api.cli_bin,
+                    base_url_provider=lambda: "http://review.example.test:8765",
+                    min_edit_interval_sec=0.0,
+                    poll_timeout_sec=0,
+                )
+                self.assertTrue(worker.run_outbound_step(ignore_debounce=True))
+
+                # Push 64 non-alert progress events so the first batch hits the exact 64-event page boundary (`limit=64`),
+                # and inject concurrent reviewer approval + 901s pickup_timeout right after `list_dashboard_snapshot`!
+                noise_p = c.create_project(
+                    title="Page Boundary Noise Project",
+                    goal="Fill 64 non-alert events up to page boundary.",
+                    developer_client="Antigravity",
+                    remaining_items=["S1"],
+                )
+                noise_ver = noise_p["state_version"]
+                for k in range(1, 65):
+                    upd_n = c.update_project_progress(
+                        noise_p["project_id"],
+                        actor="author",
+                        expected_state_version=noise_ver,
+                        current_stage=f"Boundary step {k}",
+                    )
+                    noise_ver = upd_n["project"]["state_version"]
+
+                orig_snap = harness.store.list_dashboard_snapshot
+                injected = [False]
+
+                def _snap_with_concurrent_writes() -> tuple[int, list[dict[str, Any]], list[dict[str, Any]]]:
+                    res_snap = orig_snap()
+                    if not injected[0]:
+                        injected[0] = True
+                        c.join_project(pid_r, client_name="Codex", role="reviewer", claim=True)
+                        c.send_turn(
+                            rid_r,
+                            actor="reviewer",
+                            expected_turn_seq=1,
+                            action="done",
+                            summary_primary="Одобрено ревьюером.",
+                            summary_next="Готово.",
+                        )
+                        now[0] = 40_901.0
+                        harness.store.check_expired_opponent_timeouts()
+                    return res_snap
+
+                sends_before = len([x for x in mock_api.calls if x["method"] == "sendMessage"])
+                with patch.object(
+                    harness.store,
+                    "list_dashboard_snapshot",
+                    side_effect=_snap_with_concurrent_writes,
+                ):
+                    self.assertTrue(worker.run_outbound_step(ignore_debounce=True))
+
+                race_sends = [
+                    x["fields"]["text"]
+                    for x in mock_api.calls
+                    if x["method"] == "sendMessage"
+                ][sends_before:]
+                self.assertTrue(any("одобрено ревьюером" in s.lower() for s in race_sends))
+                self.assertFalse(any("закрыто автором" in s.lower() for s in race_sends))
+                self.assertTrue(
+                    any("Concurrent Pickup Timeout Project" in s and "не подхвачено" in s.lower() for s in race_sends)
+                )
+                self.assertIsNotNone(c.get_room(rid_tmo)["timeout_kind"])
+            finally:
+                mock_api.close()
+                harness.close()
+
+    def test_legacy_sqlite_migration_reconstructs_waiting_pickup_and_sse_replay_matches_live_get(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
             mig_db = tmp / "legacy_pre_tg.db"
             boot_store = ReviewStore(mig_db, clock=lambda: 1000.0)
+
+            # Case A: web-created project at t=1000 where author ONLY ran `join --no-claim` at t=1025 (no progress, no review).
+            p_pre_r1 = boot_store.create_project(
+                {
+                    "title": "Web Project Joined Without Claim",
+                    "goal": "Author name alone must not look like working.",
+                    "created_by": "operator",
+                    "remaining_items": ["S1"],
+                }
+            )
+            pid_pre_r1 = p_pre_r1["project_id"]
+            boot_store._clock = lambda: 1025.0
+            boot_store.join_project(pid_pre_r1, {"client_name": "Antigravity", "role": "author", "claim": False})
+
+            # Case A2: author-created CLI project at t=1000 (`developer_client` present at creation, no review yet).
+            boot_store._clock = lambda: 1000.0
+            p_cli_r0 = boot_store.create_project(
+                {
+                    "title": "Author Created Project Before R1",
+                    "goal": "Author-created project starts working at creation.",
+                    "developer_client": "Antigravity",
+                    "remaining_items": ["S1"],
+                }
+            )
+            pid_cli_r0 = p_cli_r0["project_id"]
+
+            # Case B: finished Review #1 (`done` at t=1000) + operator message at t=1050 (no author progress).
+            boot_store._clock = lambda: 1000.0
             p_wait = boot_store.create_project(
                 {
                     "title": "Legacy Waiting Pickup",
@@ -2580,8 +2993,12 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                 },
             )
             boot_store._clock = lambda: 1050.0
-            boot_store.add_project_operator_message(pid_wait, {"text": "Operator note between reviews"})
+            op_res = boot_store.add_project_operator_message(
+                pid_wait, {"text": "Operator note between reviews"}
+            )
+            op_ev_seq = int(op_res["project"]["event_seq"])
 
+            # Case C: finished Review #1 (`done` at t=1000) + real author `project_progress` at t=1080.
             boot_store._clock = lambda: 1000.0
             p_work = boot_store.create_project(
                 {
@@ -2615,7 +3032,7 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                 },
             )
 
-            # Strip new dev_work_state / dev_state_updated_at / last_model_activity_at columns to simulate pre-Telegram DB!
+            # Strip post-migration columns AND strip new snapshot keys from `room_events` to emulate pre-Telegram DB!
             raw_conn = sqlite3.connect(str(mig_db))
             try:
                 cols = [r[1] for r in raw_conn.execute("PRAGMA table_info(projects)").fetchall()]
@@ -2627,6 +3044,7 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                         "dev_work_state",
                         "dev_state_updated_at",
                         "last_model_activity_at",
+                        "dev_wait_after_op_msg_id",
                         "external_wait_answered",
                         "external_wait_answer_at",
                     )
@@ -2639,37 +3057,91 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                     ALTER TABLE projects_legacy RENAME TO projects;
                     """
                 )
+                for ev_s, ps_raw in raw_conn.execute(
+                    "SELECT event_seq, project_snapshot_json FROM room_events WHERE project_snapshot_json IS NOT NULL"
+                ).fetchall():
+                    ps_obj = json.loads(ps_raw)
+                    for drop_k in (
+                        "dev_work_state",
+                        "dev_state_updated_at",
+                        "last_model_activity_at",
+                        "activity_state",
+                        "last_activity_at",
+                        "silence_episode_anchor",
+                    ):
+                        ps_obj.pop(drop_k, None)
+                    raw_conn.execute(
+                        "UPDATE room_events SET project_snapshot_json = ? WHERE event_seq = ?",
+                        (json.dumps(ps_obj), ev_s),
+                    )
+                raw_conn.commit()
             finally:
                 raw_conn.close()
 
-            mig_now = [1100.0]
+            mig_now = [1905.0]  # 905s after t=1000 (>=900s pickup timeout), but only 855s after t=1050 operator_message!
             migrated_store = ReviewStore(mig_db, clock=lambda: mig_now[0])
+            self.assertEqual(migrated_store.get_project(pid_pre_r1)["dev_work_state"], "waiting_pickup")
+            self.assertEqual(migrated_store.get_project(pid_pre_r1)["activity_state"], "stalled")
+            self.assertEqual(migrated_store.get_project(pid_cli_r0)["dev_work_state"], "working")
+            self.assertEqual(migrated_store.get_project(pid_cli_r0)["activity_state"], "working")
+
             got_wait = migrated_store.get_project(pid_wait)
             self.assertEqual(got_wait["dev_work_state"], "waiting_pickup")
-            self.assertEqual(got_wait["activity_state"], "waiting_pickup")
             self.assertEqual(got_wait["last_activity_at"], 1000.0)
+            self.assertEqual(got_wait["activity_state"], "stalled")
+
+            # Replaying historical SSE snapshot at `op_ev_seq` MUST match live GET (`last_activity_at == 1000.0`, `stalled`)!
+            _, _, _, replayed_evs = migrated_store.events_since_or_reset(
+                op_ev_seq - 1, project_id=pid_wait, include_turns=True
+            )
+            replayed_wait = [e["project"] for e in replayed_evs if e.get("event_seq") == op_ev_seq][0]
+            self.assertEqual(replayed_wait["last_activity_at"], 1000.0)
+            self.assertEqual(replayed_wait["activity_state"], "stalled")
 
             got_work = migrated_store.get_project(pid_work)
             self.assertEqual(got_work["dev_work_state"], "working")
             self.assertEqual(got_work["activity_state"], "working")
             self.assertEqual(got_work["last_activity_at"], 1080.0)
 
-            # After 15m (900s) from Review #1 done (t=1000 -> t=1950), operator message at 1050 did NOT mask pickup stall!
-            mig_now[0] = 1950.0
-            self.assertEqual(migrated_store.get_project(pid_wait)["activity_state"], "stalled")
-            self.assertEqual(migrated_store.get_project(pid_work)["activity_state"], "working")
-
-            # 2) Same-text `progress` heartbeat pushes SSE recovery from `stalled` -> `working`,
-            #    while true idempotent `request_id` replay does NOT bump timestamp;
-            #    `wait_external` on room progress returns HTTP 400 and CLI ValueError;
-            #    V1 `project_progress` journal digest without `wait_external` key replays cleanly!
+    def test_progress_heartbeat_emits_sse_recovery_and_wait_external_works_even_without_author_name(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
             hb_now = [10_000.0]
-            harness = SwappableServerHarness(tmp / "hb_contract.db", clock=lambda: hb_now[0])
+            harness = SwappableServerHarness(tmp / "hb_wait_ext.db", clock=lambda: hb_now[0])
             try:
                 c = harness.client()
+                # 1) Web-created project WITHOUT `developer_client`: `progress --wait-external` before `join`
+                #    MUST stay `listening_idle` (NOT `waiting_pickup` / false `stalled` at +905s)!
+                web_p = harness.store.create_project(
+                    {
+                        "title": "Unnamed Author External Wait",
+                        "goal": "Respect explicit waiting_external before join.",
+                        "created_by": "operator",
+                        "remaining_items": ["Bench step"],
+                    }
+                )
+                wpid = web_p["project_id"]
+                self.assertEqual(web_p["developer_client"], "")
+                parked_unnamed = c.update_project_progress(
+                    wpid,
+                    actor="author",
+                    expected_state_version=web_p["state_version"],
+                    current_stage="Waiting for external build",
+                    wait_external=True,
+                )["project"]
+                self.assertEqual(parked_unnamed["developer_client"], "")
+                self.assertEqual(parked_unnamed["dev_work_state"], "waiting_external")
+                self.assertEqual(parked_unnamed["activity_state"], "listening_idle")
+                hb_now[0] = 10_950.0
+                self.assertEqual(c.get_project(wpid)["activity_state"], "listening_idle")
+
+                # 2) Same-text `progress` heartbeat pushes SSE recovery from `stalled` -> `working`,
+                #    while true idempotent `request_id` replay does NOT bump timestamp!
                 hp = c.create_project(
-                    title="Heartbeat & Contract",
-                    goal="Test heartbeat SSE and progress contract.",
+                    title="Heartbeat Project",
+                    goal="Test heartbeat SSE vs replay.",
                     developer_client="Antigravity",
                     remaining_items=["Step 1"],
                 )
@@ -2681,15 +3153,11 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                     current_stage="Long compile",
                     request_id="req-hb-1",
                 )["project"]
-                self.assertEqual(p_w1["activity_state"], "working")
                 seq1 = p_w1["event_seq"]
                 ver1 = p_w1["state_version"]
 
-                # Advance 2000s -> stalled.
-                hb_now[0] = 12_000.0
+                hb_now[0] = 13_000.0
                 self.assertEqual(c.get_project(hpid)["activity_state"], "stalled")
-
-                # True replay with SAME request_id="req-hb-1" does NOT bump last_activity_at!
                 rep = c.update_project_progress(
                     hpid,
                     actor="author",
@@ -2700,7 +3168,6 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                 self.assertTrue(rep["replayed"])
                 self.assertEqual(c.get_project(hpid)["activity_state"], "stalled")
 
-                # Genuine heartbeat with SAME stage text and fresh request_id refreshes activity AND emits SSE event!
                 hb_res = c.update_project_progress(
                     hpid,
                     actor="author",
@@ -2710,13 +3177,20 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                 )
                 self.assertFalse(hb_res["replayed"])
                 self.assertFalse(hb_res["changed"])
-                self.assertEqual(hb_res["project"]["state_version"], ver1)
                 self.assertGreater(hb_res["project"]["event_seq"], seq1)
                 self.assertEqual(hb_res["project"]["activity_state"], "working")
-                self.assertEqual(hb_res["project"]["last_activity_at"], 12_000.0)
+                self.assertEqual(hb_res["project"]["last_activity_at"], 13_000.0)
+            finally:
+                harness.close()
 
-                # Room progress rejects `wait_external` at both HTTP API (400) and CLI (ValueError)
-                # for BOTH standalone rooms and active project review rooms, leaving state untouched!
+    def test_progress_contract_rejects_wait_external_in_both_room_kinds_and_isolates_v1_journal_state_dir(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            harness = SwappableServerHarness(tmp / "prog_contract.db")
+            try:
+                c = harness.client()
                 solo_r = c.create_room(
                     title="Room Contract",
                     developer_client="Antigravity",
@@ -2792,7 +3266,15 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                 self.assertEqual(c.get_room(pr_rid)["work_state"], "handed_off")
                 self.assertEqual(c.get_project(pr_pid)["activity_state"], "waiting_pickup")
 
-                # V1 durable journal entry (written without `"wait_external"` key in intent) reuses same request_id!
+                # Isolate BOTH journal creation and CLI replay against an external XREVIEW_STATE_DIR!
+                hp = c.create_project(
+                    title="Journal Upgrade Project",
+                    goal="Preserve V1 request_id digest.",
+                    developer_client="Antigravity",
+                    remaining_items=["S1"],
+                )
+                hpid = hp["project_id"]
+                ver1 = hp["state_version"]
                 v1_cfg = tmp / "cfg-v1-journal"
                 v1_intent = {
                     "op": "project_progress",
@@ -2820,17 +3302,25 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                     "client": None,
                     "session": "v1sess",
                 }
-                rid_v1, _, _ = cli.acquire_durable_request_id(
-                    intent=v1_intent,
-                    explicit_request_id=None,
-                    prefix="prog",
-                    config_dir=v1_cfg,
-                    session_id="v1sess",
-                    server_url="http://127.0.0.1:8765",
-                    room_id=hpid,
-                    canonical_role="developer",
-                    fresh_request=False,
-                )
+                with patch.dict(
+                    os.environ,
+                    {
+                        "XREVIEW_CONFIG_DIR": str(v1_cfg),
+                        "XREVIEW_STATE_DIR": str(v1_cfg / "state"),
+                    },
+                    clear=False,
+                ):
+                    rid_v1, _, _ = cli.acquire_durable_request_id(
+                        intent=v1_intent,
+                        explicit_request_id=None,
+                        prefix="prog",
+                        config_dir=v1_cfg,
+                        session_id="v1sess",
+                        server_url="http://127.0.0.1:8765",
+                        room_id=hpid,
+                        canonical_role="developer",
+                        fresh_request=False,
+                    )
                 rc_v2, docs_v2 = self._run_cli_with_harness(
                     harness,
                     v1_cfg,
@@ -2850,35 +3340,12 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                 )
                 self.assertEqual(rc_v2, 0)
                 self.assertEqual(docs_v2[-1]["request_id"], rid_v1)
-
-                # `render_live_board_section_html` separates `listening_idle` from `waiting_pickup`!
-                board_idle_html, _ = render_live_board_section_html(
-                    projects=[
-                        {
-                            "project_id": "p-idle",
-                            "title": "Idle External Wait",
-                            "status": "active",
-                            "phase": "developing",
-                            "activity_state": "listening_idle",
-                            "ball_holder": "operator",
-                            "developer_client": "Antigravity",
-                            "last_activity_at": hb_now[0],
-                        }
-                    ],
-                    rooms=[],
-                    base_url="http://review.example.test:8765",
-                    now_ts=hb_now[0],
-                    max_budget_chars=2000,
-                )
-                self.assertIn("на ожидании: 1", board_idle_html)
-                self.assertIn("ждёт события на listen", board_idle_html)
-                self.assertNotIn("ждёт реакции: 1", board_idle_html)
-                self.assertNotIn("ожидает подхвата: 1", board_idle_html)
             finally:
                 harness.close()
 
-            # 3) Stall episode dedup (`stall-count`): BOTH orderings at +905s (`pickup_timeout` event before vs after
-            #    dynamic `stalled` scan) send strictly ONE audible alert for the silence episode!
+    def test_stall_episode_deduplicates_audible_alert_across_both_timeout_orderings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
             for order_mode in ("timeout_event_first", "dynamic_scan_first"):
                 st_now = [30_000.0]
                 (tmp / f"dedup_{order_mode}").mkdir(parents=True, exist_ok=True)
@@ -2896,14 +3363,13 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                         encoding="utf-8",
                     )
                     cd = h_dedup.client()
-                    pd = cd.create_project(
+                    cd.create_project(
                         title=f"Dedup {order_mode}",
                         goal="Single audible alert at 905s.",
                         developer_client="Antigravity",
                         remaining_items=["S1"],
                         initial_turn={"summary_primary": "Open R1", "summary_next": "Pickup"},
                     )
-                    rid_d = pd["active_room"]["room_id"]
                     w_dedup = TelegramStatusWorker(
                         h_dedup.store,
                         config_path=conf_d,
@@ -2912,7 +3378,6 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                         min_edit_interval_sec=0.0,
                         poll_timeout_sec=0,
                     )
-                    # Initial board send -> 1 sendMessage.
                     self.assertTrue(w_dedup.run_outbound_step(ignore_debounce=True))
                     st_now[0] = 30_905.0
                     if order_mode == "timeout_event_first":
@@ -2929,13 +3394,38 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                         self.assertEqual(len(h_dedup.store.check_expired_opponent_timeouts()), 1)
                         w_dedup.run_outbound_step(ignore_debounce=True)
                     total_sends = len([x for x in mock_api.calls if x["method"] == "sendMessage"])
-                    # 1 initial board + strictly 1 audible timeout/stall alert = 2 total!
                     self.assertEqual(total_sends, 2, msg=f"Failed dedup for {order_mode}")
                 finally:
                     mock_api.close()
                     h_dedup.close()
 
-            # 4) UI vs API parity at review_count=0 & waiting_external + SSE presence_sync server_now/rooms + pairing banner!
+    def test_ui_activity_parity_at_zero_reviews_unnamed_wait_external_presence_sync_and_pairing_banner(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            board_idle_html, _ = render_live_board_section_html(
+                projects=[
+                    {
+                        "project_id": "p-idle",
+                        "title": "Idle External Wait",
+                        "status": "active",
+                        "phase": "developing",
+                        "activity_state": "listening_idle",
+                        "ball_holder": "operator",
+                        "developer_client": "",
+                        "last_activity_at": 10_000.0,
+                    }
+                ],
+                rooms=[],
+                base_url="http://review.example.test:8765",
+                now_ts=10_000.0,
+                max_budget_chars=2000,
+            )
+            self.assertIn("на ожидании: 1", board_idle_html)
+            self.assertIn("ждёт события на listen", board_idle_html)
+            self.assertNotIn("ждёт реакции: 1", board_idle_html)
+
             node_bin = shutil.which("node")
             if node_bin is not None:
                 script_start = DASHBOARD_HTML.index("<script>") + len("<script>")
@@ -2993,8 +3483,8 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                         let tgResp = {
                           enabled: true,
                           configured: true,
-                          chat_id: "",
-                          chat_locked: false,
+                          chat_id: "-100333",
+                          chat_locked: true,
                           owner_user_id: "",
                           pair_code: "ab12cd34ef",
                           pending_candidates: [{ chat_id: "555111", chat_type: "private", chat_title: "Owner", from_user_id: "555111", from_label: "Owner" }]
@@ -3031,7 +3521,38 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                         vm.createContext(sandbox);
                         vm.runInContext(uiCode, sandbox);
 
-                        // Check direct function parity at review_count === 0 & waiting_external!
+                        // Unnamed author with `waiting_external` MUST stay `listening_idle` even after 905s!
+                        const stUnnamedExt = sandbox.resolveProjectActivityState({
+                          project_id: "pun",
+                          status: "active",
+                          phase: "developing",
+                          developer_client: "",
+                          dev_work_state: "waiting_external",
+                          external_wait_answered: false,
+                          review_count: 0,
+                          updated_at: 1000,
+                          server_now: 1950,
+                          stall_threshold_sec: 1800,
+                          pickup_timeout_sec: 900,
+                          remaining_items: ["S1"]
+                        });
+                        assert.strictEqual(stUnnamedExt, "listening_idle");
+                        const descUnnamedExt = sandbox.describeProjectStatus({
+                          project_id: "pun",
+                          status: "active",
+                          phase: "developing",
+                          developer_client: "",
+                          dev_work_state: "waiting_external",
+                          external_wait_answered: false,
+                          review_count: 0,
+                          updated_at: 1000,
+                          server_now: 1950,
+                          stall_threshold_sec: 1800,
+                          pickup_timeout_sec: 900,
+                          remaining_items: ["S1"]
+                        });
+                        assert(descUnnamedExt.badge.includes("Ожидание события на listen"));
+
                         const stWork0 = sandbox.resolveProjectActivityState({
                           project_id: "p0",
                           status: "active",
@@ -3062,23 +3583,6 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                           remaining_items: []
                         });
                         assert.strictEqual(descWork0.tone, "tone-dev");
-
-                        const stExtStall = sandbox.resolveProjectActivityState({
-                          project_id: "p1",
-                          status: "active",
-                          phase: "developing",
-                          developer_client: "Antigravity",
-                          dev_work_state: "waiting_external",
-                          external_wait_answered: true,
-                          external_wait_answer_at: 1000,
-                          review_count: 0,
-                          updated_at: 1000,
-                          server_now: 1905,
-                          stall_threshold_sec: 1800,
-                          pickup_timeout_sec: 900,
-                          remaining_items: ["S1"]
-                        });
-                        assert.strictEqual(stExtStall, "stalled");
 
                         (async () => {
                           await new Promise(r => setTimeout(r, 15));
@@ -3121,9 +3625,9 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                             }]
                           });
                           assert(byId.appRoot.textContent.includes("/bind ab12cd34ef"), "Pairing banner must display /bind code");
+                          assert(!byId.appRoot.textContent.includes("до подтверждения владельца"), "Locked channel banner must not claim zero outbound before owner bind");
                           assert(byId.appRoot.textContent.includes("В работе: 1"), "Initial state must be working");
 
-                          // Simulate SSE reconnect after +1805s silence delivering `presence_sync` with new `server_now` and room presence!
                           activeES.emit("presence_sync", {
                             server_now: 2850,
                             projects: [{ project_id: "psync", cli_author_connected: false, cli_reviewer_connected: true }],

@@ -7,6 +7,7 @@ import argparse
 from dataclasses import dataclass
 import fcntl
 import grp
+import hashlib
 import json
 import logging
 import os
@@ -22,7 +23,7 @@ from urllib.request import Request, urlopen
 LOGGER = logging.getLogger("xreview.deploy")
 DEFAULT_TELEGRAM_CLI_REPO_URL = "https://github.com/anton-vinogradov/telegram.sh.git"
 DEFAULT_TELEGRAM_CLI_BRANCH = "master"
-DEFAULT_TELEGRAM_CLI_SHA = "aa548a58860353a358b05821d30ba5d58ecf6fa6"
+DEFAULT_TELEGRAM_CLI_SHA = "659a29148a9800916d0de8c63a0cefa943ff8498"
 DEFAULT_TELEGRAM_CLI_BIN = Path("/usr/local/bin/telegram")
 DEFAULT_TELEGRAM_CONF_PATH = Path("/etc/cross-review/telegram.conf")
 
@@ -377,11 +378,13 @@ def ensure_telegram_cli_installed(
 ) -> str:
     """Install or update /usr/local/bin/telegram from a pinned telegram.sh commit atomically."""
     sha_marker = app_root / ".telegram-cli-sha"
-    installed_sha = (
-        sha_marker.read_text(encoding="utf-8").strip().lower()
+    marker_parts = (
+        sha_marker.read_text(encoding="utf-8").strip().split()
         if sha_marker.is_file()
-        else ""
+        else []
     )
+    installed_sha = marker_parts[0].lower() if marker_parts else ""
+    installed_bin_digest = marker_parts[1].lower() if len(marker_parts) > 1 else ""
     if expected_sha is not None and expected_sha.strip():
         pin_sha = expected_sha.strip().lower()
         if len(pin_sha) != 40 or any(c not in "0123456789abcdef" for c in pin_sha):
@@ -394,8 +397,10 @@ def ensure_telegram_cli_installed(
 
     if (
         installed_sha == target_sha
+        and bool(installed_bin_digest)
         and target_bin.is_file()
         and os.access(target_bin, os.X_OK)
+        and hashlib.sha256(target_bin.read_bytes()).hexdigest() == installed_bin_digest
     ):
         return target_sha
 
@@ -468,9 +473,10 @@ def ensure_telegram_cli_installed(
         if syntax_chk.returncode != 0:
             err = syntax_chk.stderr.decode("utf-8", errors="replace").strip()
             raise DeployError(f"telegram.sh bash -n validation failed: {err}")
+        bin_digest = hashlib.sha256(show_proc.stdout).hexdigest()
         os.chmod(tmp_bin, 0o755)
         os.replace(tmp_bin, target_bin)
-        sha_marker.write_text(target_sha + "\n", encoding="utf-8")
+        sha_marker.write_text(f"{target_sha} {bin_digest}\n", encoding="utf-8")
         LOGGER.info("telegram_cli_synced bin=%s sha=%s", target_bin, target_sha[:12])
         return target_sha
     finally:

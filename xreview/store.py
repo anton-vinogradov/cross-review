@@ -2433,8 +2433,6 @@ def _compute_project_activity_meta(
 
     pickup_limit = pickup_timeout_sec if pickup_timeout_sec > 0 else stall_threshold_sec
     eff_dev_state = dev_work_state if dev_work_state in DEV_WORK_STATES else "waiting_pickup"
-    if not developer_client:
-        eff_dev_state = "waiting_pickup"
 
     if eff_dev_state == "waiting_external":
         if external_wait_answered:
@@ -3894,68 +3892,28 @@ class ReviewStore:
                 conn.execute("ALTER TABLE projects ADD COLUMN last_model_activity_at REAL")
 
             if not had_dev_ws or "last_model_activity_at" not in proj_cols:
-                # Reconstruct post-done / post-resume pickup vs real author progress without counting operator_messages.
+                # Reconstruct pickup vs real author progress strictly from project_progress events (never operator_messages or join --no-claim).
                 p_mig_rows = conn.execute(
-                    "SELECT project_id, status, active_room_id, review_count, developer_client, operator_paused, created_at FROM projects"
+                    "SELECT project_id, status, active_room_id, developer_client, created_at FROM projects"
                 ).fetchall()
                 for pm in p_mig_rows:
                     pm_id = str(pm["project_id"])
                     pm_created = float(pm["created_at"])
                     pm_dev = str(pm["developer_client"] or "").strip()
-                    last_done_r = conn.execute(
-                        "SELECT MAX(ball_updated_at) AS m FROM rooms WHERE project_id = ? AND ball = 'done'",
-                        (pm_id,),
-                    ).fetchone()
-                    last_done_ts = (
-                        float(last_done_r["m"])
-                        if last_done_r is not None and last_done_r["m"] is not None
-                        else 0.0
-                    )
-                    last_res_r = conn.execute(
-                        "SELECT MAX(created_at) AS m FROM room_events WHERE project_id = ? AND event_type = 'project_resumed'",
-                        (pm_id,),
-                    ).fetchone()
-                    last_res_ts = (
-                        float(last_res_r["m"])
-                        if last_res_r is not None and last_res_r["m"] is not None
-                        else 0.0
-                    )
-                    boundary_ts = max(last_done_ts, last_res_ts)
-                    post_prog_r = conn.execute(
-                        """
-                        SELECT MAX(created_at) AS m
-                        FROM room_events
-                        WHERE project_id = ?
-                          AND event_type = 'project_progress'
-                          AND created_at > ?
-                        """,
-                        (pm_id, boundary_ts),
-                    ).fetchone()
-                    post_prog_ts = (
-                        float(post_prog_r["m"])
-                        if post_prog_r is not None and post_prog_r["m"] is not None
-                        else None
+                    rec_ws, rec_st_at, rec_act_at = self._reconstruct_project_dev_activity_from_events(
+                        conn,
+                        pm_id,
+                        pm_created,
+                        max_event_seq=None,
                     )
                     if str(pm["status"] or "") == "completed" or pm["active_room_id"]:
                         eff_ws = "working" if pm_dev else "waiting_pickup"
-                        eff_st_at = post_prog_ts or (boundary_ts if boundary_ts > 0 else pm_created)
-                        eff_act_at: float | None = eff_st_at if pm_dev else None
-                    elif not pm_dev:
-                        eff_ws = "waiting_pickup"
-                        eff_st_at = pm_created
-                        eff_act_at = None
-                    elif post_prog_ts is not None:
-                        eff_ws = "working"
-                        eff_st_at = post_prog_ts
-                        eff_act_at = post_prog_ts
-                    elif boundary_ts > 0 or int(pm["review_count"] or 0) > 0:
-                        eff_ws = "waiting_pickup"
-                        eff_st_at = boundary_ts if boundary_ts > 0 else pm_created
-                        eff_act_at = eff_st_at
+                        eff_st_at = rec_st_at
+                        eff_act_at: float | None = rec_act_at if pm_dev else None
                     else:
-                        eff_ws = "working"
-                        eff_st_at = pm_created
-                        eff_act_at = pm_created
+                        eff_ws = rec_ws
+                        eff_st_at = rec_st_at
+                        eff_act_at = rec_act_at
                     conn.execute(
                         """
                         UPDATE projects
@@ -5700,6 +5658,8 @@ class ReviewStore:
             "status": status,
             "phase": phase,
             "dev_work_state": dev_work_state,
+            "dev_state_updated_at": dev_state_updated_at,
+            "last_model_activity_at": last_model_activity_at,
             "dev_wait_after_op_msg_id": dev_wait_after_op_msg_id,
             "external_wait_answered": external_wait_answered,
             "external_wait_answer_at": external_wait_answer_at,
@@ -5959,6 +5919,108 @@ class ReviewStore:
         )
         return room_snap
 
+    @staticmethod
+    def _reconstruct_project_dev_activity_from_events(
+        conn: sqlite3.Connection,
+        project_id: str,
+        created_at: float,
+        *,
+        max_event_seq: int | None = None,
+    ) -> tuple[str, float, float | None]:
+        """Reconstruct `(dev_work_state, dev_state_updated_at, last_model_activity_at)` strictly from author progress events."""
+        if max_event_seq is not None:
+            b_ev = conn.execute(
+                """
+                SELECT MAX(created_at) AS m
+                FROM room_events
+                WHERE project_id = ?
+                  AND event_type IN ('turn_done', 'project_resumed')
+                  AND event_seq <= ?
+                """,
+                (project_id, int(max_event_seq)),
+            ).fetchone()
+            boundary_ts = (
+                float(b_ev["m"])
+                if b_ev is not None and b_ev["m"] is not None
+                else 0.0
+            )
+            p_ev = conn.execute(
+                """
+                SELECT MAX(created_at) AS m
+                FROM room_events
+                WHERE project_id = ?
+                  AND event_type = 'project_progress'
+                  AND created_at > ?
+                  AND event_seq <= ?
+                """,
+                (project_id, boundary_ts, int(max_event_seq)),
+            ).fetchone()
+        else:
+            last_done_r = conn.execute(
+                "SELECT MAX(ball_updated_at) AS m FROM rooms WHERE project_id = ? AND ball = 'done'",
+                (project_id,),
+            ).fetchone()
+            last_done_ts = (
+                float(last_done_r["m"])
+                if last_done_r is not None and last_done_r["m"] is not None
+                else 0.0
+            )
+            b_ev = conn.execute(
+                """
+                SELECT MAX(created_at) AS m
+                FROM room_events
+                WHERE project_id = ?
+                  AND event_type IN ('turn_done', 'project_resumed')
+                """,
+                (project_id,),
+            ).fetchone()
+            ev_bound_ts = (
+                float(b_ev["m"])
+                if b_ev is not None and b_ev["m"] is not None
+                else 0.0
+            )
+            boundary_ts = max(last_done_ts, ev_bound_ts)
+            p_ev = conn.execute(
+                """
+                SELECT MAX(created_at) AS m
+                FROM room_events
+                WHERE project_id = ?
+                  AND event_type = 'project_progress'
+                  AND created_at > ?
+                """,
+                (project_id, boundary_ts),
+            ).fetchone()
+
+        post_prog_ts = (
+            float(p_ev["m"])
+            if p_ev is not None and p_ev["m"] is not None
+            else None
+        )
+        if post_prog_ts is not None:
+            return "working", post_prog_ts, post_prog_ts
+        if boundary_ts <= 0:
+            # At review_count == 0, distinguish author-created projects (`project_created` already recorded
+            # non-empty `developer_client`) from web-created projects (`project_created` had empty
+            # `developer_client`, even if author later ran `join --no-claim`).
+            cr_ev = conn.execute(
+                """
+                SELECT project_snapshot_json
+                FROM room_events
+                WHERE project_id = ? AND event_type = 'project_created'
+                ORDER BY event_seq ASC LIMIT 1
+                """,
+                (project_id,),
+            ).fetchone()
+            if cr_ev is not None and cr_ev["project_snapshot_json"]:
+                try:
+                    cr_snap = json.loads(cr_ev["project_snapshot_json"])
+                    if isinstance(cr_snap, dict) and str(cr_snap.get("developer_client") or "").strip():
+                        return "working", created_at, created_at
+                except Exception:
+                    pass
+        anchor = boundary_ts if boundary_ts > 0 else created_at
+        return "waiting_pickup", anchor, (boundary_ts if boundary_ts > 0 else None)
+
     def _refresh_replayed_project_live_meta(self, proj_snap: dict[str, Any]) -> dict[str, Any]:
         now_replay = self._clock()
         proj_snap["server_now"] = now_replay
@@ -5967,7 +6029,22 @@ class ReviewStore:
         ar_view = proj_snap.get("active_room")
         eff_ar = ar_view if isinstance(ar_view, dict) else None
         phase = str(proj_snap.get("phase") or "developing")
-        last_act_raw = proj_snap.get("last_activity_at") or proj_snap.get("updated_at") or now_replay
+        fallback_ts = float(
+            proj_snap.get("last_activity_at")
+            or proj_snap.get("created_at")
+            or proj_snap.get("updated_at")
+            or now_replay
+        )
+        dev_st_at = (
+            float(proj_snap["dev_state_updated_at"])
+            if proj_snap.get("dev_state_updated_at") is not None
+            else fallback_ts
+        )
+        last_mod_at = (
+            float(proj_snap["last_model_activity_at"])
+            if proj_snap.get("last_model_activity_at") is not None
+            else None
+        )
         proj_snap.update(
             _compute_project_activity_meta(
                 phase=phase,
@@ -5985,8 +6062,8 @@ class ReviewStore:
                     if proj_snap.get("paused_at") is not None
                     else None
                 ),
-                dev_state_updated_at=float(last_act_raw),
-                last_model_activity_at=float(last_act_raw),
+                dev_state_updated_at=dev_st_at,
+                last_model_activity_at=last_mod_at,
                 external_wait_answered=bool(proj_snap.get("external_wait_answered")),
                 external_wait_answer_at=(
                     float(proj_snap["external_wait_answer_at"])
@@ -6017,6 +6094,17 @@ class ReviewStore:
         hydrated.setdefault("pause_reason", "")
         hydrated.setdefault("paused_at", None)
         project_id = str(hydrated["project_id"])
+        if "dev_work_state" not in hydrated or "dev_state_updated_at" not in hydrated:
+            hist_seq_raw = int(hydrated.get("event_seq") or 0)
+            rec_ws, rec_st_at, rec_act_at = self._reconstruct_project_dev_activity_from_events(
+                conn,
+                project_id,
+                float(hydrated.get("created_at") or hydrated.get("updated_at") or 0.0),
+                max_event_seq=hist_seq_raw if hist_seq_raw > 0 else None,
+            )
+            hydrated.setdefault("dev_work_state", rec_ws)
+            hydrated.setdefault("dev_state_updated_at", rec_st_at)
+            hydrated.setdefault("last_model_activity_at", rec_act_at)
         active_rid = hydrated.get("active_room_id")
         eff_active_rid = active_rid if isinstance(active_rid, str) and active_rid else None
         is_comp_snap = str(hydrated.get("status", "active")) == "completed"
@@ -11673,19 +11761,33 @@ class ReviewStore:
         self,
         after_seq: int,
         limit: int = 64,
+        max_seq: int | None = None,
     ) -> list[dict[str, Any]]:
         with self._read_tx() as conn:
-            rows = conn.execute(
-                """
-                SELECT event_seq, room_id, project_id, event_type, turn_seq,
-                       snapshot_json, project_snapshot_json, created_at
-                FROM room_events
-                WHERE event_seq > ?
-                ORDER BY event_seq ASC
-                LIMIT ?
-                """,
-                (int(after_seq), max(1, int(limit))),
-            ).fetchall()
+            if max_seq is not None:
+                rows = conn.execute(
+                    """
+                    SELECT event_seq, room_id, project_id, event_type, turn_seq,
+                           snapshot_json, project_snapshot_json, created_at
+                    FROM room_events
+                    WHERE event_seq > ? AND event_seq <= ?
+                    ORDER BY event_seq ASC
+                    LIMIT ?
+                    """,
+                    (int(after_seq), int(max_seq), max(1, int(limit))),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT event_seq, room_id, project_id, event_type, turn_seq,
+                           snapshot_json, project_snapshot_json, created_at
+                    FROM room_events
+                    WHERE event_seq > ?
+                    ORDER BY event_seq ASC
+                    LIMIT ?
+                    """,
+                    (int(after_seq), max(1, int(limit))),
+                ).fetchall()
             out: list[dict[str, Any]] = []
             for r in rows:
                 room_snap: dict[str, Any] | None = None
@@ -12407,43 +12509,17 @@ class ReviewStore:
                             if isinstance(m_new, Mapping)
                             else ""
                         )
-                        if (
-                            cur_locked
-                            and not has_configured_chat
-                            and cur_owner
-                            and m_uid == cur_owner
-                            and m_cid
-                            and m_ctype in ("channel", "supergroup", "group")
-                            and m_status == "administrator"
-                        ):
-                            conn.execute(
-                                """
-                                UPDATE telegram_bot_state
-                                SET chat_id = ?,
-                                    chat_locked = 1,
-                                    active_message_id = NULL,
-                                    pending_finalize_message_id = NULL,
-                                    last_rendered_hash = '',
-                                    next_update_id = MAX(next_update_id, ?),
-                                    updated_at = ?
-                                WHERE bot_id = ?
-                                """,
-                                (m_cid, upd_int + 1, now, clean_bot),
-                            )
-                            conn.execute("COMMIT")
-                            return {
-                                "status": "migrated_to_channel",
-                                "chat_id": m_cid,
-                                "owner_user_id": cur_owner,
-                                "update_id": upd_int,
-                            }
-                        if not cur_locked and m_cid:
+                        # Never silently redirect an already-confirmed destination chat on my_chat_member
+                        # (e.g. admin permission edits in another group); record candidates only for explicit selection.
+                        if m_cid and not has_configured_chat and m_cid != cur_chat:
                             if m_status in ("left", "kicked"):
                                 conn.execute(
                                     "DELETE FROM telegram_pending_candidates WHERE bot_id = ? AND chat_id = ?",
                                     (clean_bot, m_cid),
                                 )
-                            elif m_status in ("administrator", "member"):
+                            elif m_status in ("administrator", "member") and (
+                                not cur_owner or not m_uid or m_uid == cur_owner
+                            ):
                                 conn.execute(
                                     """
                                     INSERT OR REPLACE INTO telegram_pending_candidates (
@@ -12486,12 +12562,22 @@ class ReviewStore:
                 if m_bind is not None and cur_pair_code:
                     submitted_code = m_bind.group(1).strip()
                     if secrets.compare_digest(submitted_code.lower(), cur_pair_code.lower()):
-                        next_chat_b = cur_chat if has_configured_chat else incoming_chat_id
+                        if cur_owner and sender_uid and sender_uid != cur_owner:
+                            _advance_offset_in_tx()
+                            conn.execute("COMMIT")
+                            return {"status": "ignored_unauthorized", "update_id": upd_int}
+                        if has_configured_chat:
+                            next_chat_b = cur_chat
+                        elif cur_locked and cur_chat and not cur_owner and incoming_chat_type == "private":
+                            # Completing owner confirmation in DM after binding an anonymous channel preserves the channel!
+                            next_chat_b = cur_chat
+                        else:
+                            next_chat_b = incoming_chat_id
                         next_owner_b = (
                             clean_cfg_owner
+                            or cur_owner
                             or sender_uid
                             or (incoming_chat_id if incoming_chat_type == "private" and incoming_chat_id.isdigit() else "")
-                            or cur_owner
                         )
                         changed_b = next_chat_b != cur_chat
                         rotated_pair = secrets.token_hex(5)

@@ -1657,6 +1657,8 @@ _COMPACT_ROOM_OMIT_KEYS = frozenset(
         "silence_episode_anchor",
         "cli_author_connected",
         "cli_reviewer_connected",
+        "ball_claimed_at",
+        "ball_activity_at",
     }
 )
 
@@ -1665,11 +1667,14 @@ def _strip_unused_room_pause_fields(out: dict[str, Any]) -> None:
     if not out.get("operator_answered"):
         out.pop("operator_answer_msg_id", None)
         out.pop("operator_answer_at", None)
+        if out.get("ball") not in ("operator_dev", "operator_rev"):
+            out.pop("operator_answered", None)
     if not out.get("opponent_timed_out"):
         out.pop("timeout_kind", None)
         out.pop("timeout_waiting_role", None)
         out.pop("timeout_message_id", None)
         out.pop("timeout_message", None)
+        out.pop("opponent_timed_out", None)
 
 
 def _compact_room_summary(room: Any) -> dict[str, Any] | None:
@@ -1747,8 +1752,23 @@ def _compact_project_view(project: dict[str, Any]) -> dict[str, Any]:
             "silence_episode_anchor",
             "cli_author_connected",
             "cli_reviewer_connected",
+            "dev_state_updated_at",
+            "last_model_activity_at",
+            "dev_wait_after_op_msg_id",
         )
     }
+    if not out.get("external_wait_answered"):
+        out.pop("external_wait_answer_at", None)
+        if out.get("dev_work_state") != "waiting_external":
+            out.pop("external_wait_answered", None)
+    if not out.get("operator_paused"):
+        out.pop("pause_reason", None)
+        out.pop("paused_at", None)
+    if out.get("status") != "completed":
+        out.pop("completed_by", None)
+        out.pop("approved_by_reviewer", None)
+        out.pop("completion_summary", None)
+        out.pop("completed_at", None)
     out["active_room"] = _compact_room_summary(project.get("active_room"))
     out["latest_room"] = _compact_room_summary(project.get("latest_room"))
     if isinstance(project.get("reviews"), list):
@@ -1759,7 +1779,11 @@ def _compact_project_view(project: dict[str, Any]) -> dict[str, Any]:
         slim_arts: list[dict[str, Any]] = []
         for art in project["artifacts"]:
             if isinstance(art, dict):
-                a_slim = {k: v for k, v in art.items() if k != "content"}
+                a_slim = {
+                    k: v
+                    for k, v in art.items()
+                    if k not in ("content", "content_sha256")
+                }
                 a_slim["has_content"] = bool(art.get("has_content") or art.get("content"))
                 slim_arts.append(a_slim)
         out["artifacts"] = slim_arts

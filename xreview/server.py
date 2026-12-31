@@ -245,11 +245,7 @@ class ReviewHTTPApp:
             configured_chat_id=meta.configured_chat_id,
             configured_owner_user_id=meta.configured_owner_user_id,
         )
-        candidates = (
-            []
-            if (st["chat_locked"] and st["owner_user_id"])
-            else self.store.list_telegram_pending_candidates(meta.bot_id)
-        )
+        candidates = self.store.list_telegram_pending_candidates(meta.bot_id)
         return {
             "enabled": True,
             "configured": True,

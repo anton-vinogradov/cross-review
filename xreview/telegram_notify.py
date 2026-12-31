@@ -29,6 +29,10 @@ DEFAULT_TELEGRAM_MIN_EDIT_INTERVAL_SEC = 3.0
 DEFAULT_TELEGRAM_POLL_TIMEOUT_SEC = 15
 MAX_TELEGRAM_HTML_CHARS = 3950
 MAX_HEADER_HTML_CHARS = 3300
+HTML_TAG_STRIP_RE = re.compile(r"<[^>]+>")
+ASSIGN_LEADING_SPACE_RE = re.compile(
+    r"^\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*=\s+\S"
+)
 
 MSGID_LINE_RE = re.compile(r"^msgid\s+(\S+)\s+(\d+)\s*$", re.MULTILINE)
 RETRY_AFTER_RE = re.compile(r"retry[_ ]after[:=\s]+(\d+)", re.IGNORECASE)
@@ -57,8 +61,10 @@ class CliCallResult:
 
 def parse_telegram_config_file(config_path: str | Path) -> TelegramConfigMeta:
     """Extract non-secret `bot_id` and optional `configured_chat_id` / `configured_owner_user_id` unambiguously."""
-    path = Path(config_path)
-    if not str(config_path).strip() or not path.is_file() or not os.access(path, os.R_OK):
+    if not str(config_path).strip():
+        raise ValueError("Telegram config file path is empty")
+    path = Path(config_path).expanduser().resolve()
+    if not path.is_file() or not os.access(path, os.R_OK):
         raise ValueError(f"Telegram config file is not readable: {path}")
     raw = path.read_text(encoding="utf-8", errors="replace")
     token_direct = ""
@@ -67,7 +73,11 @@ def parse_telegram_config_file(config_path: str | Path) -> TelegramConfigMeta:
     chats_tg: list[str] = []
     owner_uid = ""
 
-    for raw_line in raw.splitlines():
+    for lineno, raw_line in enumerate(raw.splitlines(), start=1):
+        if ASSIGN_LEADING_SPACE_RE.match(raw_line):
+            raise ValueError(
+                f"Invalid assignment whitespace after '=' in {path} (line {lineno})"
+            )
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
@@ -159,11 +169,29 @@ def _esc(value: Any) -> str:
     return html.escape(str(value or ""), quote=True)
 
 
+def _telegram_visible_len(html_text: str) -> int:
+    """Return Telegram Bot API visible message length in UTF-16 code units after stripping tags and unescaping entities."""
+    plain = html.unescape(HTML_TAG_STRIP_RE.sub("", html_text or ""))
+    return sum(2 if ord(ch) > 0xFFFF else 1 for ch in plain)
+
+
 def _trim_plain(value: Any, max_chars: int) -> str:
     collapsed = " ".join(str(value or "").strip().split())
     if len(collapsed) <= max_chars:
         return collapsed
     return collapsed[: max(1, max_chars - 1)].rstrip() + "…"
+
+
+def _trim_middle_plain(value: Any, max_chars: int) -> str:
+    """Preserve both prefix and distinguishing suffix when shortening an option line."""
+    collapsed = " ".join(str(value or "").strip().split())
+    if len(collapsed) <= max_chars:
+        return collapsed
+    if max_chars <= 5:
+        return _trim_plain(collapsed, max_chars)
+    tail_len = min(48, max(2, (max_chars - 1) // 2))
+    head_len = max(1, max_chars - tail_len - 1)
+    return f"{collapsed[:head_len].rstrip()}…{collapsed[-tail_len:].lstrip()}"
 
 
 def _trim_multiline(value: Any, max_chars: int) -> str:
@@ -237,9 +265,9 @@ def _build_ask_header_within_budget(
     full_options: list[str],
     raw_details: str,
     after_answer_hint: str,
-    max_html_chars: int = MAX_HEADER_HTML_CHARS,
+    max_visible_chars: int = MAX_HEADER_HTML_CHARS,
 ) -> str:
-    """Assemble balanced HTML blocks without ever slicing already-escaped HTML or losing option differences."""
+    """Assemble balanced HTML blocks budgeted by Telegram visible UTF-16 length without losing option differences."""
     outer_html = "\n".join(outer_lines)
 
     def _render_with(opt_char_cap: int | None, details_char_cap: int) -> str:
@@ -247,7 +275,7 @@ def _build_ask_header_within_budget(
         if full_options:
             opt_lines = ["<b>Варианты решения:</b>"]
             for idx, opt in enumerate(full_options, start=1):
-                disp_opt = opt if opt_char_cap is None else _trim_plain(opt, opt_char_cap)
+                disp_opt = opt if opt_char_cap is None else _trim_middle_plain(opt, opt_char_cap)
                 opt_lines.append(f"{idx}) {_esc(disp_opt)}")
             expand_parts.append("\n".join(opt_lines))
         if details_char_cap > 0 and raw_details:
@@ -261,35 +289,34 @@ def _build_ask_header_within_budget(
         inner = "\n\n".join(expand_parts)
         return f"{outer_html}\n<blockquote expandable>{inner}</blockquote>"
 
-    # First try full un-truncated options + up to 950 chars of details.
+    # Measure visible UTF-16 length (what Telegram enforces for its 4096-character HTML message limit).
     init_det_cap = min(len(raw_details), 950) if raw_details else (1 if after_answer_hint else 0)
     cand = _render_with(None, init_det_cap)
-    if len(cand) <= max_html_chars:
+    if _telegram_visible_len(cand) <= max_visible_chars:
         return cand
 
     # Trim context details BEFORE touching options so all full 280-char options remain 100% distinct.
     lo, hi = 0, init_det_cap
     best = _render_with(None, 0)
-    if len(best) <= max_html_chars:
+    if _telegram_visible_len(best) <= max_visible_chars:
         while lo <= hi:
             mid = (lo + hi) // 2
             attempt = _render_with(None, mid)
-            if len(attempt) <= max_html_chars:
+            if _telegram_visible_len(attempt) <= max_visible_chars:
                 best = attempt
                 lo = mid + 1
             else:
                 hi = mid - 1
         return best
 
-    # Pathological entity expansion (e.g. 8x280 '&' chars -> 11,200 '&amp;' chars):
-    # binary-search plain-text option display cap BEFORE HTML escaping so tags and entities never break.
+    # Fallback if visible option text ever exceeds budget: middle-ellipsis preserves distinguishing tails!
     max_opt_len = max((len(o) for o in full_options), default=0)
-    lo_o, hi_o = 16, max_opt_len
-    best_o = _render_with(16, 0)
+    lo_o, hi_o = 24, max_opt_len
+    best_o = _render_with(24, 0)
     while lo_o <= hi_o:
         mid_o = (lo_o + hi_o) // 2
         attempt_o = _render_with(mid_o, 0)
-        if len(attempt_o) <= max_html_chars:
+        if _telegram_visible_len(attempt_o) <= max_visible_chars:
             best_o = attempt_o
             lo_o = mid_o + 1
         else:
@@ -306,6 +333,7 @@ def render_alert_header_html(
     room: Mapping[str, Any] | None = None,
     turn: Mapping[str, Any] | None = None,
     reply_via_owner_dm: bool = False,
+    owner_dm_unavailable: bool = False,
 ) -> tuple[str, list[str], str]:
     """Render permanent event header HTML (<= MAX_HEADER_HTML_CHARS, balanced tags) + full un-truncated options."""
     proj_id = (
@@ -372,6 +400,10 @@ def render_alert_header_html(
             outer_lines.append(
                 "↩️ <i>Карточка для ответа отправлена владельцу в личный диалог с ботом.</i>"
             )
+        elif owner_dm_unavailable:
+            outer_lines.append(
+                "↩️ <i>Чтобы отвечать с телефона, открой личный диалог с ботом (/start) — либо ответь в веб-панели.</i>"
+            )
         elif full_options:
             outer_lines.append(
                 f"↩️ <i>Ответь реплаем (Reply) на это сообщение номером 1–{len(full_options)} или своим текстом.</i>"
@@ -384,7 +416,7 @@ def render_alert_header_html(
             full_options=full_options,
             raw_details=raw_details,
             after_answer_hint=(next_hint if recommendation and not raw_details else ""),
-            max_html_chars=MAX_HEADER_HTML_CHARS,
+            max_visible_chars=MAX_HEADER_HTML_CHARS,
         )
         return header_out, full_options, recommendation
 
@@ -698,7 +730,7 @@ def render_live_board_section_html(
         for e in rest_entries
     ]
     candidate = _assemble(primary_lines, sec_lines, 0)
-    if len(candidate) + len(footer_line) > max_budget_chars:
+    if _telegram_visible_len(candidate + footer_line) > max_budget_chars:
         primary_lines = [
             _describe_task_line(e[3], is_project=e[2], base_url=base_url, now_ts=now_ts, compact=True)[1]
             for e in decorated_full[:primary_limit]
@@ -707,13 +739,13 @@ def render_live_board_section_html(
         for idx_s, s_line in enumerate(sec_lines):
             rem_after = len(sec_lines) - (idx_s + 1)
             test_out = _assemble(primary_lines, kept_sec + [s_line], rem_after)
-            if len(test_out) + len(footer_line) <= max_budget_chars:
+            if _telegram_visible_len(test_out + footer_line) <= max_budget_chars:
                 kept_sec.append(s_line)
             else:
                 break
         omitted_sec = len(sec_lines) - len(kept_sec)
         candidate = _assemble(primary_lines, kept_sec, omitted_sec)
-        while len(candidate) + len(footer_line) > max_budget_chars and len(primary_lines) > 1:
+        while _telegram_visible_len(candidate + footer_line) > max_budget_chars and len(primary_lines) > 1:
             primary_lines.pop()
             omitted_all = len(decorated_full) - len(primary_lines)
             candidate = _assemble(primary_lines, [], omitted_all)
@@ -730,7 +762,7 @@ def compose_full_telegram_html(
     base_url: str,
     now_ts: float,
 ) -> tuple[str, str]:
-    budget = max(550, MAX_TELEGRAM_HTML_CHARS - len(header_html) - 4)
+    budget = max(550, MAX_TELEGRAM_HTML_CHARS - _telegram_visible_len(header_html) - 4)
     board_html, sem_board_hash = render_live_board_section_html(
         projects=projects,
         rooms=rooms,
@@ -747,15 +779,22 @@ def compose_full_telegram_html(
 
 
 def compose_finalized_old_message_html(header_html: str) -> str:
-    """Attach moved-board footer without ever slicing HTML tags or entities (`header_html <= MAX_HEADER_HTML_CHARS`)."""
+    """Attach moved-board footer budgeted by Telegram visible UTF-16 length without ever slicing tags or dropping the question."""
     clean_head = (header_html or "📡 <b>Cross-Review</b>").strip()
-    if len(clean_head) + len(FINALIZED_OLD_BOARD_FOOTER) + 2 <= MAX_TELEGRAM_HTML_CHARS:
+    footer_vis = _telegram_visible_len(FINALIZED_OLD_BOARD_FOOTER) + 2
+    if _telegram_visible_len(clean_head) + footer_vis <= MAX_TELEGRAM_HTML_CHARS:
         return f"{clean_head}\n\n{FINALIZED_OLD_BOARD_FOOTER}"
-    # Fallback only for legacy oversized headers: keep first line intact without partial HTML tags.
-    first_line = clean_head.splitlines()[0] if clean_head else "📡 <b>Cross-Review</b>"
-    if "<blockquote" in first_line:
-        first_line = "📡 <b>Cross-Review</b>"
-    return f"{first_line}\n\n{FINALIZED_OLD_BOARD_FOOTER}"
+    # Fallback only if legacy raw header exceeded visible limit: keep outer question lines intact outside <blockquote.
+    outer_part = clean_head.split("<blockquote", 1)[0].rstrip()
+    kept_lines: list[str] = []
+    for ln in outer_part.splitlines():
+        cand_outer = "\n".join(kept_lines + [ln])
+        if _telegram_visible_len(cand_outer) + footer_vis <= MAX_TELEGRAM_HTML_CHARS:
+            kept_lines.append(ln)
+        else:
+            break
+    safe_head = "\n".join(kept_lines) if kept_lines else "📡 <b>Cross-Review</b>"
+    return f"{safe_head}\n\n{FINALIZED_OLD_BOARD_FOOTER}"
 
 
 def _is_message_gone_error(stderr_text: str) -> bool:
@@ -839,9 +878,13 @@ class TelegramStatusWorker:
         cli_runner: Callable[[list[str], str | None, float], CliCallResult] | None = None,
     ) -> None:
         self.store = store
-        self.config_path = Path(config_path)
-        self.telegram_bin = Path(telegram_bin)
-        self.avatar_path = Path(avatar_path) if avatar_path is not None else None
+        self.config_path = (
+            Path(config_path).expanduser().resolve()
+            if str(config_path).strip()
+            else Path(config_path)
+        )
+        self.telegram_bin = Path(telegram_bin).expanduser()
+        self.avatar_path = Path(avatar_path).expanduser() if avatar_path is not None else None
         self._base_url_provider = base_url_provider or (lambda: store.public_base_url)
         self.refresh_interval_sec = max(0.05, float(refresh_interval_sec))
         self.min_edit_interval_sec = max(0.0, float(min_edit_interval_sec))
@@ -858,6 +901,7 @@ class TelegramStatusWorker:
         self._outbound_failures = 0
         self._inbound_backoff_until = 0.0
         self._inbound_failures = 0
+        self._dm_retry_after_by_chat: dict[str, float] = {}
         self._debounce_retry_until = 0.0
         self._avatar_retry_after = 0.0
         self._has_locked_chat = False
@@ -996,6 +1040,7 @@ class TelegramStatusWorker:
             return
 
         synced_complete = False
+        avatar_retry_delay = 300.0
         try:
             bot_already_done = cur_sig.startswith(f"{av_sha}:bot")
             bot_ok = bot_already_done
@@ -1007,6 +1052,7 @@ class TelegramStatusWorker:
                 )
                 bot_ok = bot_res.returncode == 0
                 if not bot_ok:
+                    avatar_retry_delay = max(avatar_retry_delay, _extract_retry_after_sec(bot_res.stderr))
                     LOGGER.warning(
                         "telegram_bot_avatar_failed bot_id=%s %s",
                         meta.bot_id,
@@ -1031,6 +1077,7 @@ class TelegramStatusWorker:
                 )
                 chat_ok = ch_res.returncode == 0
                 if not chat_ok:
+                    avatar_retry_delay = max(avatar_retry_delay, _extract_retry_after_sec(ch_res.stderr))
                     LOGGER.info(
                         "telegram_channel_avatar_skipped chat_id=%s %s",
                         chat_id,
@@ -1048,7 +1095,7 @@ class TelegramStatusWorker:
             elif bot_ok and not bot_already_done:
                 self.store.record_telegram_avatar_hash(meta.bot_id, f"{av_sha}:bot")
         finally:
-            self._avatar_retry_after = 0.0 if synced_complete else (time.monotonic() + 300.0)
+            self._avatar_retry_after = 0.0 if synced_complete else (time.monotonic() + avatar_retry_delay)
 
     def _send_new_html_message(
         self,
@@ -1133,7 +1180,13 @@ class TelegramStatusWorker:
                     prev_mid,
                     _format_cli_error_diag(res),
                 )
-                if _extract_retry_after_sec(res.stderr) > 0:
+                err_low = (res.stderr or "").lower()
+                if (
+                    _extract_retry_after_sec(res.stderr) > 0
+                    or "telegram error 429" in err_low
+                    or "http 429" in err_low
+                    or "too many requests" in err_low
+                ):
                     self._record_outbound_failure(res.stderr)
                     break
 
@@ -1210,6 +1263,32 @@ class TelegramStatusWorker:
 
         return True
 
+    def _record_dm_failure(self, dm_chat_id: str, stderr_text: str) -> None:
+        clean_dm = str(dm_chat_id or "").strip()
+        if not clean_dm:
+            return
+        ra = _extract_retry_after_sec(stderr_text)
+        low = (stderr_text or "").lower()
+        is_perm_or_unstarted = any(
+            tok in low
+            for tok in (
+                "telegram error 403",
+                "forbidden",
+                "can't initiate",
+                "bot was blocked",
+                "chat not found",
+            )
+        )
+        delay = max(ra, 300.0 if is_perm_or_unstarted else 15.0)
+        self._dm_retry_after_by_chat[clean_dm] = time.monotonic() + delay
+
+    def _clear_dm_failure(self, dm_chat_id: str) -> None:
+        self._dm_retry_after_by_chat.pop(str(dm_chat_id or "").strip(), None)
+
+    def _is_dm_backed_off(self, dm_chat_id: str) -> bool:
+        until = self._dm_retry_after_by_chat.get(str(dm_chat_id or "").strip(), 0.0)
+        return until > 0.0 and time.monotonic() < until
+
     def _deliver_owner_dm_question_card_if_needed(
         self,
         *,
@@ -1224,9 +1303,13 @@ class TelegramStatusWorker:
         ask_turn_seq: int,
         ask_role: str,
         cursor_seq: int,
-    ) -> None:
+    ) -> tuple[bool, bool]:
+        """Ensure owner DM has a direct question card when publish board is a channel/group.
+
+        Returns `(has_dm_card_now, newly_sent_now)`. Failures record per-DM backoff without blocking channel edits.
+        """
         if not owner_user_id or owner_user_id == publish_chat_id:
-            return
+            return False, False
         q_rid = str(room_ctx["room_id"])
         if self.store.has_telegram_question_target(
             meta.bot_id,
@@ -1235,7 +1318,9 @@ class TelegramStatusWorker:
             ask_turn_seq,
             ask_role,
         ):
-            return
+            return True, False
+        if self._is_dm_backed_off(owner_user_id):
+            return False, False
         dm_header, q_opts, q_rec = render_alert_header_html(
             alert_kind="ask_operator",
             base_url=base_url,
@@ -1252,7 +1337,9 @@ class TelegramStatusWorker:
                 owner_user_id,
                 _format_cli_error_diag(dm_res),
             )
-            return
+            self._record_dm_failure(owner_user_id, dm_res.stderr)
+            return False, False
+        self._clear_dm_failure(owner_user_id)
         ev_pid = (
             str(project_ctx["project_id"])
             if isinstance(project_ctx, Mapping) and project_ctx.get("project_id")
@@ -1274,10 +1361,16 @@ class TelegramStatusWorker:
             recommendation=q_rec,
             make_active_board=False,
         )
+        return True, True
 
-    def run_outbound_step(self, *, ignore_debounce: bool = False) -> bool:
+    def run_outbound_step(
+        self,
+        *,
+        ignore_debounce: bool = False,
+        ignore_backoff: bool = False,
+    ) -> bool:
         """Execute one outbound synchronization pass; returns True if an API send/edit succeeded."""
-        if not ignore_debounce and time.monotonic() < self._outbound_backoff_until:
+        if not ignore_backoff and time.monotonic() < self._outbound_backoff_until:
             return False
 
         loaded = self._load_bot_meta_and_state()
@@ -1300,6 +1393,8 @@ class TelegramStatusWorker:
             chat_id,
             state.get("active_message_id"),
         )
+        if not ignore_backoff and time.monotonic() < self._outbound_backoff_until:
+            return False
         state = self.store.get_or_init_telegram_bot_state(
             meta.bot_id,
             configured_chat_id=meta.configured_chat_id,
@@ -1307,7 +1402,7 @@ class TelegramStatusWorker:
         )
 
         base_url = (self._base_url_provider() or "").strip()
-        _, rooms, projects = self.store.list_dashboard_snapshot()
+        snap_seq, rooms, projects = self.store.list_dashboard_snapshot()
         now_ts = self.store._clock()
         proj_by_id = {str(p["project_id"]): p for p in projects}
         room_by_id = {str(r["room_id"]): r for r in rooms}
@@ -1315,166 +1410,184 @@ class TelegramStatusWorker:
         did_work = False
         cursor_seq = int(state.get("last_event_seq") or 0)
 
-        # Drain ALL pending event pages in strict event_seq order without ever jumping cursor_seq to snap_seq.
-        while True:
-            events = self.store.list_telegram_events_since(cursor_seq, limit=64)
-            if not events:
-                break
-            for ev in events:
-                ev_seq = int(ev["event_seq"])
-                alert_kind = classify_telegram_alert_event(ev)
-                if alert_kind is None:
-                    cursor_seq = ev_seq
-                    continue
+        # Drain event pages strictly up to `snap_seq` so no event is ever evaluated against an older snapshot;
+        # if concurrent writes append newer events during the pass, take a fresh snapshot before draining them.
+        for _snap_round in range(4):
+            while True:
+                events = self.store.list_telegram_events_since(
+                    cursor_seq,
+                    limit=64,
+                    max_seq=snap_seq,
+                )
+                if not events:
+                    break
+                for ev in events:
+                    ev_seq = int(ev["event_seq"])
+                    alert_kind = classify_telegram_alert_event(ev)
+                    if alert_kind is None:
+                        cursor_seq = ev_seq
+                        continue
 
-                ev_pid = str(ev["project_id"]) if ev.get("project_id") else None
-                ev_rid = str(ev["room_id"]) if ev.get("room_id") else None
-                live_proj = proj_by_id.get(ev_pid) if ev_pid else None
-                live_room = room_by_id.get(ev_rid) if ev_rid else None
-                if not self._is_alert_event_still_current(alert_kind, ev, live_room, live_proj):
-                    cursor_seq = ev_seq
-                    self.store.advance_telegram_event_seq(meta.bot_id, cursor_seq)
-                    continue
-
-                proj_ctx = (
-                    live_proj
-                    if live_proj is not None
-                    else (ev.get("project") if isinstance(ev.get("project"), dict) else None)
-                )
-                room_ctx = (
-                    live_room
-                    if live_room is not None
-                    else (ev.get("room") if isinstance(ev.get("room"), dict) else None)
-                )
-                turn_ctx = ev.get("turn") if isinstance(ev.get("turn"), dict) else None
-
-                stall_ep_for_pickup: tuple[str, float] | None = None
-                if alert_kind == "pickup_timeout" and isinstance(room_ctx, Mapping):
-                    t_key_pk = f"p:{ev_pid}" if ev_pid else f"r:{ev_rid}"
-                    pk_anchor = float(
-                        room_ctx.get("ball_updated_at")
-                        or room_ctx.get("last_activity_at")
-                        or 0.0
-                    )
-                    if pk_anchor > 0:
-                        if self.store.is_telegram_stall_episode_alerted(
-                            meta.bot_id, t_key_pk, pk_anchor
-                        ):
-                            cursor_seq = ev_seq
-                            self.store.advance_telegram_event_seq(meta.bot_id, cursor_seq)
-                            continue
-                        stall_ep_for_pickup = (t_key_pk, pk_anchor)
-
-                via_dm = bool(
-                    alert_kind == "ask_operator"
-                    and is_non_private_board
-                    and owner_uid
-                    and owner_uid != chat_id
-                )
-                header_html, q_opts, q_rec = render_alert_header_html(
-                    alert_kind=alert_kind,
-                    base_url=base_url,
-                    now_ts=now_ts,
-                    project=proj_ctx,
-                    room=room_ctx,
-                    turn=turn_ctx,
-                    reply_via_owner_dm=via_dm,
-                )
-                full_html, sem_hash = compose_full_telegram_html(
-                    header_html=header_html,
-                    projects=projects,
-                    rooms=rooms,
-                    base_url=base_url,
-                    now_ts=now_ts,
-                )
-                sent_mid, send_res = self._send_new_html_message(chat_id, full_html)
-                if sent_mid is None:
-                    LOGGER.warning(
-                        "telegram_alert_send_failed event_seq=%d kind=%s %s",
-                        ev_seq,
-                        alert_kind,
-                        _format_cli_error_diag(send_res),
-                    )
-                    if cursor_seq > int(state.get("last_event_seq") or 0):
+                    ev_pid = str(ev["project_id"]) if ev.get("project_id") else None
+                    ev_rid = str(ev["room_id"]) if ev.get("room_id") else None
+                    live_proj = proj_by_id.get(ev_pid) if ev_pid else None
+                    live_room = room_by_id.get(ev_rid) if ev_rid else None
+                    if not self._is_alert_event_still_current(alert_kind, ev, live_room, live_proj):
+                        cursor_seq = ev_seq
                         self.store.advance_telegram_event_seq(meta.bot_id, cursor_seq)
-                    self._record_outbound_failure(send_res.stderr)
-                    return did_work
+                        continue
 
-                self._clear_outbound_failure()
-                ask_seq: int | None = None
-                ask_role: str | None = None
-                target_kind = "alert"
-                if alert_kind == "ask_operator":
-                    target_kind = "ask_operator"
-                    ask_seq = (
-                        int(turn_ctx["seq"])
-                        if turn_ctx is not None and turn_ctx.get("seq") is not None
-                        else (int(room_ctx.get("turn_count") or 1) if room_ctx else 1)
+                    proj_ctx = (
+                        live_proj
+                        if live_proj is not None
+                        else (ev.get("project") if isinstance(ev.get("project"), dict) else None)
                     )
-                    ev_ball = str(
-                        (room_ctx or {}).get("ball")
-                        or (ev.get("room") or {}).get("ball")
-                        or "operator_dev"
+                    room_ctx = (
+                        live_room
+                        if live_room is not None
+                        else (ev.get("room") if isinstance(ev.get("room"), dict) else None)
                     )
-                    ask_role = "author" if ev_ball == "operator_dev" else "reviewer"
+                    turn_ctx = ev.get("turn") if isinstance(ev.get("turn"), dict) else None
 
-                state = self.store.record_telegram_sent_message(
-                    bot_id=meta.bot_id,
-                    chat_id=chat_id,
-                    message_id=sent_mid,
-                    target_kind=target_kind,
-                    rendered_hash=sem_hash,
-                    last_event_seq=ev_seq,
-                    header_html=header_html,
-                    project_id=ev_pid,
-                    room_id=ev_rid,
-                    ask_turn_seq=ask_seq,
-                    ask_role=ask_role,
-                    options=q_opts,
-                    recommendation=q_rec,
-                    stall_episode=stall_ep_for_pickup,
-                    make_active_board=True,
-                )
-                cursor_seq = ev_seq
-                self._finalize_previous_boards_if_needed(
-                    meta,
-                    chat_id,
-                    state.get("active_message_id"),
-                )
-                if (
-                    alert_kind == "ask_operator"
-                    and isinstance(room_ctx, Mapping)
-                    and ask_seq is not None
-                    and ask_role is not None
-                ):
-                    self._deliver_owner_dm_question_card_if_needed(
-                        meta=meta,
-                        publish_chat_id=chat_id,
-                        owner_user_id=owner_uid,
+                    stall_ep_for_pickup: tuple[str, float] | None = None
+                    if alert_kind == "pickup_timeout" and isinstance(room_ctx, Mapping):
+                        t_key_pk = f"p:{ev_pid}" if ev_pid else f"r:{ev_rid}"
+                        pk_anchor = float(
+                            room_ctx.get("ball_updated_at")
+                            or room_ctx.get("last_activity_at")
+                            or 0.0
+                        )
+                        if pk_anchor > 0:
+                            if self.store.is_telegram_stall_episode_alerted(
+                                meta.bot_id, t_key_pk, pk_anchor
+                            ):
+                                cursor_seq = ev_seq
+                                self.store.advance_telegram_event_seq(meta.bot_id, cursor_seq)
+                                continue
+                            stall_ep_for_pickup = (t_key_pk, pk_anchor)
+
+                    ask_seq: int | None = None
+                    ask_role: str | None = None
+                    target_kind = "alert"
+                    dm_ready = False
+                    dm_unavailable = False
+                    if alert_kind == "ask_operator":
+                        target_kind = "ask_operator"
+                        ask_seq = (
+                            int(turn_ctx["seq"])
+                            if turn_ctx is not None and turn_ctx.get("seq") is not None
+                            else (int(room_ctx.get("turn_count") or 1) if room_ctx else 1)
+                        )
+                        ev_ball = str(
+                            (room_ctx or {}).get("ball")
+                            or (ev.get("room") or {}).get("ball")
+                            or "operator_dev"
+                        )
+                        ask_role = "author" if ev_ball == "operator_dev" else "reviewer"
+                        if (
+                            is_non_private_board
+                            and isinstance(room_ctx, Mapping)
+                            and owner_uid
+                            and owner_uid != chat_id
+                        ):
+                            dm_ready, _ = self._deliver_owner_dm_question_card_if_needed(
+                                meta=meta,
+                                publish_chat_id=chat_id,
+                                owner_user_id=owner_uid,
+                                base_url=base_url,
+                                now_ts=now_ts,
+                                project_ctx=proj_ctx,
+                                room_ctx=room_ctx,
+                                turn_ctx=turn_ctx,
+                                ask_turn_seq=ask_seq,
+                                ask_role=ask_role,
+                                cursor_seq=ev_seq,
+                            )
+                            dm_unavailable = not dm_ready
+                        elif is_non_private_board and not owner_uid:
+                            dm_unavailable = True
+
+                    header_html, q_opts, q_rec = render_alert_header_html(
+                        alert_kind=alert_kind,
                         base_url=base_url,
                         now_ts=now_ts,
-                        project_ctx=proj_ctx,
-                        room_ctx=room_ctx,
-                        turn_ctx=turn_ctx,
+                        project=proj_ctx,
+                        room=room_ctx,
+                        turn=turn_ctx,
+                        reply_via_owner_dm=dm_ready,
+                        owner_dm_unavailable=dm_unavailable,
+                    )
+                    full_html, sem_hash = compose_full_telegram_html(
+                        header_html=header_html,
+                        projects=projects,
+                        rooms=rooms,
+                        base_url=base_url,
+                        now_ts=now_ts,
+                    )
+                    sent_mid, send_res = self._send_new_html_message(chat_id, full_html)
+                    if sent_mid is None:
+                        LOGGER.warning(
+                            "telegram_alert_send_failed event_seq=%d kind=%s %s",
+                            ev_seq,
+                            alert_kind,
+                            _format_cli_error_diag(send_res),
+                        )
+                        if cursor_seq > int(state.get("last_event_seq") or 0):
+                            self.store.advance_telegram_event_seq(meta.bot_id, cursor_seq)
+                        self._record_outbound_failure(send_res.stderr)
+                        return did_work
+
+                    self._clear_outbound_failure()
+                    state = self.store.record_telegram_sent_message(
+                        bot_id=meta.bot_id,
+                        chat_id=chat_id,
+                        message_id=sent_mid,
+                        target_kind=target_kind,
+                        rendered_hash=sem_hash,
+                        last_event_seq=ev_seq,
+                        header_html=header_html,
+                        project_id=ev_pid,
+                        room_id=ev_rid,
                         ask_turn_seq=ask_seq,
                         ask_role=ask_role,
-                        cursor_seq=cursor_seq,
+                        options=q_opts,
+                        recommendation=q_rec,
+                        stall_episode=stall_ep_for_pickup,
+                        make_active_board=True,
                     )
-                did_work = True
+                    cursor_seq = ev_seq
+                    did_work = True
+                    self._finalize_previous_boards_if_needed(
+                        meta,
+                        chat_id,
+                        state.get("active_message_id"),
+                    )
+                    if not ignore_backoff and time.monotonic() < self._outbound_backoff_until:
+                        return did_work
 
-            if cursor_seq > int(state.get("last_event_seq") or 0):
-                self.store.advance_telegram_event_seq(meta.bot_id, cursor_seq)
-                state = self.store.get_or_init_telegram_bot_state(
-                    meta.bot_id,
-                    configured_chat_id=meta.configured_chat_id,
-                    configured_owner_user_id=meta.configured_owner_user_id,
-                )
-            if len(events) < 64:
+                if cursor_seq > int(state.get("last_event_seq") or 0):
+                    self.store.advance_telegram_event_seq(meta.bot_id, cursor_seq)
+                    state = self.store.get_or_init_telegram_bot_state(
+                        meta.bot_id,
+                        configured_chat_id=meta.configured_chat_id,
+                        configured_owner_user_id=meta.configured_owner_user_id,
+                    )
+                if len(events) < 64:
+                    break
+
+            if not self.store.list_telegram_events_since(snap_seq, limit=1):
                 break
+            if _snap_round >= 3:
+                self.wake()
+                break
+            snap_seq, rooms, projects = self.store.list_dashboard_snapshot()
+            now_ts = self.store._clock()
+            proj_by_id = {str(p["project_id"]): p for p in projects}
+            room_by_id = {str(r["room_id"]): r for r in rooms}
 
         def _ensure_open_questions_restored() -> bool:
             nonlocal state, did_work
-            restored_any = False
+            restored_board = False
             for is_p_q, obj_q in [(True, p) for p in projects if p.get("status") != "completed"] + [
                 (False, r) for r in rooms if not r.get("project_id") and r.get("ball") != "done"
             ]:
@@ -1499,7 +1612,8 @@ class TelegramStatusWorker:
                     q_role,
                 )
                 need_dm_q = bool(
-                    owner_uid
+                    is_non_private_board
+                    and owner_uid
                     and owner_uid != chat_id
                     and not self.store.has_telegram_question_target(
                         meta.bot_id,
@@ -1508,6 +1622,7 @@ class TelegramStatusWorker:
                         q_seq,
                         q_role,
                     )
+                    and not self._is_dm_backed_off(owner_uid)
                 )
                 if not need_board_q and not need_dm_q:
                     continue
@@ -1517,8 +1632,35 @@ class TelegramStatusWorker:
                     if isinstance(full_q_room.get("latest_turn"), dict)
                     else None
                 )
+                dm_ready_q = bool(
+                    is_non_private_board
+                    and owner_uid
+                    and owner_uid != chat_id
+                    and self.store.has_telegram_question_target(
+                        meta.bot_id,
+                        owner_uid,
+                        q_rid,
+                        q_seq,
+                        q_role,
+                    )
+                )
+                dm_newly_sent = False
+                if need_dm_q:
+                    dm_ready_q, dm_newly_sent = self._deliver_owner_dm_question_card_if_needed(
+                        meta=meta,
+                        publish_chat_id=chat_id,
+                        owner_user_id=owner_uid,
+                        base_url=base_url,
+                        now_ts=now_ts,
+                        project_ctx=obj_q if is_p_q else None,
+                        room_ctx=full_q_room,
+                        turn_ctx=q_turn,
+                        ask_turn_seq=q_seq,
+                        ask_role=q_role,
+                        cursor_seq=cursor_seq,
+                    )
                 if need_board_q:
-                    via_dm_q = bool(is_non_private_board and owner_uid and owner_uid != chat_id)
+                    dm_unavail_q = bool(is_non_private_board and not dm_ready_q)
                     header_html_q, q_opts_q, q_rec_q = render_alert_header_html(
                         alert_kind="ask_operator",
                         base_url=base_url,
@@ -1526,7 +1668,8 @@ class TelegramStatusWorker:
                         project=obj_q if is_p_q else None,
                         room=full_q_room,
                         turn=q_turn,
-                        reply_via_owner_dm=via_dm_q,
+                        reply_via_owner_dm=dm_ready_q,
+                        owner_dm_unavailable=dm_unavail_q,
                     )
                     full_html_q, sem_hash_q = compose_full_telegram_html(
                         header_html=header_html_q,
@@ -1538,7 +1681,7 @@ class TelegramStatusWorker:
                     sent_mid_q, send_res_q = self._send_new_html_message(chat_id, full_html_q)
                     if sent_mid_q is None:
                         self._record_outbound_failure(send_res_q.stderr)
-                        return restored_any
+                        return restored_board
                     self._clear_outbound_failure()
                     state = self.store.record_telegram_sent_message(
                         bot_id=meta.bot_id,
@@ -1556,32 +1699,56 @@ class TelegramStatusWorker:
                         recommendation=q_rec_q,
                         make_active_board=True,
                     )
+                    did_work = True
+                    restored_board = True
                     self._finalize_previous_boards_if_needed(
                         meta,
                         chat_id,
                         state.get("active_message_id"),
                     )
-                    did_work = True
-                    restored_any = True
-                if need_dm_q:
-                    self._deliver_owner_dm_question_card_if_needed(
-                        meta=meta,
-                        publish_chat_id=chat_id,
-                        owner_user_id=owner_uid,
-                        base_url=base_url,
-                        now_ts=now_ts,
-                        project_ctx=obj_q if is_p_q else None,
-                        room_ctx=full_q_room,
-                        turn_ctx=q_turn,
-                        ask_turn_seq=q_seq,
-                        ask_role=q_role,
-                        cursor_seq=cursor_seq,
-                    )
-                    did_work = True
-                    restored_any = True
-            return restored_any
+                    if not ignore_backoff and time.monotonic() < self._outbound_backoff_until:
+                        return restored_board
+                elif dm_newly_sent and state.get("active_message_id") is not None:
+                    # Update stored channel question header so next board edit reflects confirmed DM card delivery!
+                    cur_act_mid = int(state["active_message_id"])
+                    cur_tgt = self.store.get_telegram_message_target(meta.bot_id, chat_id, cur_act_mid)
+                    if (
+                        cur_tgt is not None
+                        and cur_tgt.get("target_kind") == "ask_operator"
+                        and str(cur_tgt.get("room_id") or "") == q_rid
+                        and int(cur_tgt.get("ask_turn_seq") or 0) == q_seq
+                    ):
+                        upd_hdr, upd_opts, upd_rec = render_alert_header_html(
+                            alert_kind="ask_operator",
+                            base_url=base_url,
+                            now_ts=now_ts,
+                            project=obj_q if is_p_q else None,
+                            room=full_q_room,
+                            turn=q_turn,
+                            reply_via_owner_dm=True,
+                            owner_dm_unavailable=False,
+                        )
+                        state = self.store.record_telegram_sent_message(
+                            bot_id=meta.bot_id,
+                            chat_id=chat_id,
+                            message_id=cur_act_mid,
+                            target_kind="ask_operator",
+                            rendered_hash="",
+                            last_event_seq=cursor_seq,
+                            header_html=upd_hdr,
+                            project_id=str(obj_q["project_id"]) if is_p_q else None,
+                            room_id=q_rid,
+                            ask_turn_seq=q_seq,
+                            ask_role=q_role,
+                            options=upd_opts,
+                            recommendation=upd_rec,
+                            make_active_board=True,
+                        )
+            return restored_board
 
         _ensure_open_questions_restored()
+        if not ignore_backoff and time.monotonic() < self._outbound_backoff_until:
+            return did_work
 
         # Scan active projects & standalone rooms for newly crossed stall episodes (at most 1 alert per episode).
         for is_p, obj in [(True, p) for p in projects if p.get("status") != "completed"] + [
@@ -1645,15 +1812,17 @@ class TelegramStatusWorker:
                 stall_episode=(t_key, float(ep_anchor)),
                 make_active_board=True,
             )
+            did_work = True
             self._finalize_previous_boards_if_needed(
                 meta,
                 chat_id,
                 state.get("active_message_id"),
             )
-            did_work = True
+            if not ignore_backoff and time.monotonic() < self._outbound_backoff_until:
+                return did_work
 
         force_fresh = self._force_fresh_board.is_set()
-        if force_fresh:
+        if did_work and force_fresh:
             self._force_fresh_board.clear()
         if (force_fresh or state.get("active_message_id") is None) and not did_work:
             header_html, _, _ = render_alert_header_html(
@@ -1677,6 +1846,8 @@ class TelegramStatusWorker:
                 self._record_outbound_failure(send_res.stderr)
                 return did_work
             self._clear_outbound_failure()
+            if force_fresh:
+                self._force_fresh_board.clear()
             state = self.store.record_telegram_sent_message(
                 bot_id=meta.bot_id,
                 chat_id=chat_id,
@@ -1759,6 +1930,27 @@ class TelegramStatusWorker:
         self._record_outbound_failure(edit_res.stderr)
         return False
 
+    def _send_inbound_feedback(
+        self,
+        reply_chat: str,
+        allowed_chat: str,
+        html_body: str,
+    ) -> None:
+        clean_target = str(reply_chat or "").strip()
+        if not clean_target:
+            return
+        if clean_target == allowed_chat and time.monotonic() < self._outbound_backoff_until:
+            return
+        if self._is_dm_backed_off(clean_target):
+            return
+        mid, fb_res = self._send_new_html_message(clean_target, html_body, silent=True)
+        if mid is None:
+            if clean_target == allowed_chat:
+                self._record_outbound_failure(fb_res.stderr)
+            self._record_dm_failure(clean_target, fb_res.stderr)
+        else:
+            self._clear_dm_failure(clean_target)
+
     def run_inbound_step(
         self,
         *,
@@ -1805,6 +1997,17 @@ class TelegramStatusWorker:
         for upd in valid_updates:
             if self._stop.is_set():
                 break
+            msg_in = upd.get("message") if isinstance(upd.get("message"), Mapping) else None
+            if msg_in is not None:
+                c_in = msg_in.get("chat")
+                if isinstance(c_in, Mapping) and str(c_in.get("type") or "") == "private" and c_in.get("id") is not None:
+                    # User initiated/messaged the bot in private DM -> clear any prior 403 unstarted-DM cooldown!
+                    dm_cid = str(c_in["id"]).strip()
+                    if not self._is_dm_backed_off(dm_cid) or (
+                        self._dm_retry_after_by_chat.get(dm_cid, 0.0) - time.monotonic() > 60.0
+                    ):
+                        self._clear_dm_failure(dm_cid)
+
             outcome = self.store.process_telegram_inbound_update(
                 bot_id=meta.bot_id,
                 allowed_chat_id=allowed_chat,
@@ -1824,10 +2027,10 @@ class TelegramStatusWorker:
                 self._force_fresh_board.set()
                 self.wake()
                 if st == "bound_via_code" and reply_chat:
-                    self._send_new_html_message(
+                    self._send_inbound_feedback(
                         reply_chat,
+                        allowed_chat,
                         _esc("✅ Чат владельца подтверждён — подключаю живое табло Cross-Review."),
-                        silent=True,
                     )
             elif st == "accepted" and reply_chat:
                 self.wake()
@@ -1836,31 +2039,31 @@ class TelegramStatusWorker:
                 ack = (
                     f"✅ Ответ записан для {role_lbl} (ход №{t_seq}) — модель уже получает сигнал продолжения."
                 )
-                self._send_new_html_message(reply_chat, _esc(ack), silent=True)
+                self._send_inbound_feedback(reply_chat, allowed_chat, _esc(ack))
             elif st == "stale_question" and reply_chat:
                 t_seq = outcome.get("ask_turn_seq")
                 msg = (
                     f"ℹ️ Вопрос хода №{t_seq} уже закрыт или ушёл вперёд — ответ не записан, чтобы не задеть другой шаг."
                 )
-                self._send_new_html_message(reply_chat, _esc(msg), silent=True)
+                self._send_inbound_feedback(reply_chat, allowed_chat, _esc(msg))
             elif st == "invalid_option_index" and reply_chat:
                 max_opt = outcome.get("max_option")
                 msg = (
                     f"ℹ️ В этом вопросе варианты 1–{max_opt}. Ответь реплаем на сообщение вопроса номером от 1 до {max_opt} или своим текстом."
                 )
-                self._send_new_html_message(reply_chat, _esc(msg), silent=True)
+                self._send_inbound_feedback(reply_chat, allowed_chat, _esc(msg))
             elif st == "not_a_question" and reply_chat:
                 msg = "ℹ️ Это сообщение не ждёт решения. Смахни (Reply) карточку открытого вопроса или отправь /status."
-                self._send_new_html_message(reply_chat, _esc(msg), silent=True)
+                self._send_inbound_feedback(reply_chat, allowed_chat, _esc(msg))
             elif st == "hint_need_reply" and reply_chat:
                 msg = "↩️ Чтобы ответить модели, смахни нужное сообщение с вопросом (Reply). Для свежего табло отправь /status."
-                self._send_new_html_message(reply_chat, _esc(msg), silent=True)
+                self._send_inbound_feedback(reply_chat, allowed_chat, _esc(msg))
             elif st == "owner_not_bound" and reply_chat:
                 msg = "🔒 Для ответов с телефона привяжи личный аккаунт владельца командой /bind <КОД> из веб-панели или укажи TELEGRAM_OWNER_ID."
-                self._send_new_html_message(reply_chat, _esc(msg), silent=True)
+                self._send_inbound_feedback(reply_chat, allowed_chat, _esc(msg))
             elif st == "anonymous_sender_rejected" and reply_chat:
                 msg = "🔒 Анонимный пост канала не может принять решение за оператора — ответь реплаем в личном диалоге с ботом (или включи подпись автора поста)."
-                self._send_new_html_message(reply_chat, _esc(msg), silent=True)
+                self._send_inbound_feedback(reply_chat, allowed_chat, _esc(msg))
         return processed
 
     def _outbound_loop(self) -> None:
@@ -1876,13 +2079,18 @@ class TelegramStatusWorker:
             with self._out_cond:
                 if self._stop.is_set():
                     break
-                if self._wake_gen == seen_gen and not self._force_fresh_board.is_set():
-                    now_mono = time.monotonic()
+                now_mono = time.monotonic()
+                if self._outbound_backoff_until > now_mono:
+                    # Always sleep through rate-limit backoff even when _force_fresh_board or _wake_gen is pending!
+                    wait_backoff = min(
+                        self.refresh_interval_sec,
+                        max(0.2, self._outbound_backoff_until - now_mono),
+                    )
+                    self._out_cond.wait(timeout=wait_backoff)
+                elif self._wake_gen == seen_gen and not self._force_fresh_board.is_set():
                     wait_sec = self.refresh_interval_sec
                     if not self._is_cli_ready():
                         wait_sec = min(wait_sec, 10.0)
-                    elif self._outbound_backoff_until > now_mono:
-                        wait_sec = min(wait_sec, max(0.2, self._outbound_backoff_until - now_mono))
                     elif self._debounce_retry_until > now_mono:
                         wait_sec = min(wait_sec, max(0.05, self._debounce_retry_until - now_mono))
                     self._out_cond.wait(timeout=wait_sec)
