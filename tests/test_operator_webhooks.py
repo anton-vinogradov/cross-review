@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import io
 import json
@@ -44,7 +45,8 @@ class OperatorWebhookNotificationsTest(unittest.TestCase):
             received.append((url, dict(headers), json.loads(body.decode("utf-8"))))
             return 204, ""
 
-        with tempfile.TemporaryDirectory() as tmp_str:
+        with contextlib.ExitStack() as stack:
+            tmp_str = stack.enter_context(tempfile.TemporaryDirectory())
             harness = SwappableServerHarness(
                 Path(tmp_str) / "wh_filter.db",
                 require_write_auth=True,
@@ -52,7 +54,7 @@ class OperatorWebhookNotificationsTest(unittest.TestCase):
                 public_base_url="http://review.example.test:8765/",
                 webhook_sender=fake_sender,
             )
-            self.addCleanup(harness.close)
+            stack.callback(harness.close)
             c = harness.client(harness.admin_token)
 
             # 1. Non-alert events: normal standalone room, progress, operator message, return, and standalone `done` -> 0 alerts!
@@ -257,7 +259,8 @@ class OperatorWebhookNotificationsTest(unittest.TestCase):
             received.append(payload)
             return 200, "ok"
 
-        with tempfile.TemporaryDirectory() as tmp_str:
+        with contextlib.ExitStack() as stack:
+            tmp_str = stack.enter_context(tempfile.TemporaryDirectory())
             harness = SwappableServerHarness(
                 Path(tmp_str) / "wh_timeouts.db",
                 clock=lambda: now_box[0],
@@ -266,7 +269,7 @@ class OperatorWebhookNotificationsTest(unittest.TestCase):
                 notify_webhook_url="http://127.0.0.1:9999/hook",
                 webhook_sender=fake_sender,
             )
-            self.addCleanup(harness.close)
+            stack.callback(harness.close)
             c = harness.client(harness.admin_token)
 
             c.create_project(
@@ -316,13 +319,14 @@ class OperatorWebhookNotificationsTest(unittest.TestCase):
             received.append(json.loads(body.decode("utf-8")))
             return 200, "ok"
 
-        with tempfile.TemporaryDirectory() as tmp_str:
+        with contextlib.ExitStack() as stack:
+            tmp_str = stack.enter_context(tempfile.TemporaryDirectory())
             harness = SwappableServerHarness(
                 Path(tmp_str) / "wh_complete.db",
                 notify_webhook_url="http://127.0.0.1:9999/hook",
                 webhook_sender=fake_sender,
             )
-            self.addCleanup(harness.close)
+            stack.callback(harness.close)
             c = harness.client(harness.admin_token)
 
             sha_a = "aaaa111122223333444455556666777788889999"
