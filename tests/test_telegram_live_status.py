@@ -2629,6 +2629,31 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                 self.assertGreater(worker._avatar_retry_after, time.monotonic() + 200.0)
                 mid = int(harness.store.get_or_init_telegram_bot_state("777014")["active_message_id"])
 
+                # `/status` for the SAME chat MUST preserve `_avatar_retry_after` (e.g. after timeout or 429 retry_after=600)
+                # without re-uploading the avatar on the next outbound pass!
+                worker._avatar_rate_limit_until = time.monotonic() + 600.0
+                worker._avatar_retry_after = worker._avatar_rate_limit_until
+                mock_api.push_updates(
+                    [
+                        {
+                            "update_id": 899,
+                            "message": {
+                                "message_id": 899,
+                                "from": {"id": 555777, "is_bot": False},
+                                "chat": {"id": 555777, "type": "private"},
+                                "text": "/status",
+                            },
+                        }
+                    ]
+                )
+                self.assertEqual(worker.run_inbound_step(poll_timeout_override=0), 1)
+                self.assertGreater(worker._avatar_retry_after, time.monotonic() + 550.0)
+                av_calls_before = len([x for x in mock_api.calls if x["method"] == "setMyProfilePhoto"])
+                self.assertTrue(worker.run_outbound_step(ignore_debounce=True))
+                av_calls_after = len([x for x in mock_api.calls if x["method"] == "setMyProfilePhoto"])
+                self.assertEqual(av_calls_after, av_calls_before)
+                mid = int(harness.store.get_or_init_telegram_bot_state("777014")["active_message_id"])
+
                 # Trigger 429 with retry_after=9 on getUpdates and editMessageText; capture logs!
                 log_stream = io.StringIO()
                 handler = logging.StreamHandler(log_stream)

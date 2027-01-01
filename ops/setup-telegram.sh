@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Optional interactive helper to configure /etc/cross-review/telegram.conf on a fresh server.
-# Note: when /etc/cross-review/telegram.conf already contains TELEGRAM_TOKEN, the standard
-# GitHub auto-deployer installs /usr/local/bin/telegram and fixes permissions automatically.
+# Configure /etc/cross-review/telegram.conf with root:xreview 0640 permissions.
+# When /etc/cross-review/telegram.conf already contains TELEGRAM_TOKEN, the standard
+# GitHub auto-deployer installs /usr/local/bin/telegram and normalizes permissions automatically.
 set -euo pipefail
 
 [ "$(id -u)" -eq 0 ] || { echo "Run as root (sudo)." >&2; exit 1; }
@@ -28,11 +28,21 @@ fi
 
 CHAT_INPUT="${TELEGRAM_CHAT:-}"
 if [ -z "$CHAT_INPUT" ] && [ -t 0 ]; then
-    read -rp "Optional Telegram chat/channel ID (leave empty for automatic owner lock): " CHAT_INPUT
+    read -rp "Optional destination chat/channel ID (leave empty to confirm later via /bind <code> or Web UI): " CHAT_INPUT
 fi
 CHAT_INPUT="${CHAT_INPUT//[[:space:]]/}"
 if [ -n "$CHAT_INPUT" ] && ! [[ "$CHAT_INPUT" =~ ^(@[A-Za-z0-9_]{4,}|-?[0-9]{3,25})$ ]]; then
     echo "Invalid TELEGRAM_CHAT format: '$CHAT_INPUT'." >&2
+    exit 1
+fi
+
+OWNER_INPUT="${TELEGRAM_OWNER_ID:-}"
+if [ -z "$OWNER_INPUT" ] && [ -t 0 ] && [[ "$CHAT_INPUT" =~ ^(@|-).* ]]; then
+    read -rp "Optional owner Telegram user ID for phone replies (leave empty to confirm via /bind <code> in DM): " OWNER_INPUT
+fi
+OWNER_INPUT="${OWNER_INPUT//[[:space:]]/}"
+if [ -n "$OWNER_INPUT" ] && ! [[ "$OWNER_INPUT" =~ ^[0-9]{3,25}$ ]]; then
+    echo "Invalid TELEGRAM_OWNER_ID format (expected positive numeric user ID): '$OWNER_INPUT'." >&2
     exit 1
 fi
 
@@ -45,6 +55,9 @@ trap 'rm -f "$TMP_CONF"' EXIT
     if [ -n "$CHAT_INPUT" ]; then
         printf 'TELEGRAM_CHAT="%s"\n' "$CHAT_INPUT"
     fi
+    if [ -n "$OWNER_INPUT" ]; then
+        printf 'TELEGRAM_OWNER_ID="%s"\n' "$OWNER_INPUT"
+    fi
 } > "$TMP_CONF"
 
 if getent group xreview >/dev/null 2>&1; then
@@ -55,6 +68,13 @@ mv -f "$TMP_CONF" "$CONF_FILE"
 trap - EXIT
 
 echo "Saved $CONF_FILE (0640)."
+if [ -z "$CHAT_INPUT" ]; then
+    echo "No TELEGRAM_CHAT pinned: zero project data is sent until you confirm destination and owner via /bind <pair_code> or the Web UI banner."
+elif [[ "$CHAT_INPUT" =~ ^(@|-).* ]] && [ -z "$OWNER_INPUT" ]; then
+    echo "Channel/group pinned: open the Web UI banner and send /bind <pair_code> to the bot in private DM to enable phone replies."
+fi
+echo "Note: in trusted LAN mode without --require-auth / --require-read-auth, Web UI access grants /api/telegram/bind confirmation."
+
 if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files "$SERVICE_NAME" >/dev/null 2>&1; then
     systemctl restart "$SERVICE_NAME" || true
 fi

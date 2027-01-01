@@ -12,7 +12,7 @@ You paste one link into the second chat instead of copying plans, diffs, and rev
 - **Reviewer accountability from Stage 1:** on Turn #1, `reviewer` checks that `author` separated your request from assumptions. Both models lock in a formal `goal_spec` and concrete `artifacts`, preventing code tasks from shrinking to text reports.
 - **Multi-stage projects with outcome-driven roadmaps:** in a project (`/p/<id>`), `author` codes for hours between checkpoints without false timeouts and opens linked reviews under the same URL. Decompose larger projects into verifiable **outcomes** and **steps** where every step states its project `value` and evaluation criterion `check` upfront, records actual verification `evidence` when marked `done`, and tracks parallel workstream readiness and rolling-wave `"sketch"` milestones, while unfinished steps and artifacts (`planned` or `in_progress`) block early closure.
 - **Structured findings ledger and Git SHA verification:** room `findings` move through `open` -> `addressed` -> `verified` | `dismissed`. Unverified blockers block closing the room (`409 unresolved_blocking_findings`), and SHA checks reject stale-commit approvals (`409 commit_mismatch`).
-- **Full human control and outbound HTTP alerts:** the dashboard shows who holds the ball, what changed, what remains, and which fixes await verification. Pause at a clean checkpoint, steer with an `@` message, or receive HTTP alerts on stops and completion.
+- **Full human control, Telegram live board with phone replies, and outbound HTTP alerts:** the dashboard and optional Telegram board distinguish active work (`working`) from waiting (`waiting_pickup`, `waiting_operator`, `waiting_operator_pickup`, `listening_idle`, `paused`, `stalled`). Pause at a clean checkpoint, steer with an `@` message, reply to `ask_operator` cards directly from your phone in Telegram, or receive HTTP webhook alerts.
 
 ## Visual Walkthrough (Updatable UI Mockups)
 
@@ -158,6 +158,21 @@ Invoke `bin/xreview` directly as `argv[0]` and pass JSON via `--payload-file` fo
 ```
 
 Full agent workflow rules, JSON payload schemas, and recovery steps are documented in [SKILL.md](SKILL.md) and [SKILL.ru.md](SKILL.ru.md).
+
+---
+
+## Telegram Live Status Board & Phone Swipe-Replies (`telegram.sh`)
+
+Cross-Review integrates with [`anton-vinogradov/telegram.sh`](https://github.com/anton-vinogradov/telegram.sh) as an external CLI process to send audible alerts when work finishes or needs you, keep one live status board of all active tasks in that same bottom message, and accept phone replies without a computer.
+
+- **One live message at the bottom, audible alerts only when needed:** the bot sends a new message with sound when a project or session finishes, asks a question (`ask_operator`), hits a 15-minute `pickup_timeout` or 4-hour `opponent_timeout`, or first crosses the `stalled` threshold. Below the alert header, the same message shows all active projects and sessions with their honest activity state and movement freshness, editing silently in place (`editMessageText`) as tasks progress; superseded messages collapse their old footer automatically (`needs_finalize`), and `docs/assets/telegram-avatar.jpg` is applied to the bot and confirmed channel or group (`-A`).
+- **Compact expandable questions and phone swipe-replies:** on `ask_operator`, the question summary and recommendation stay visible outside while `1..N` options (up to 280 chars each) and context sit inside `<blockquote expandable>`. Swiping `Reply` on that question card with `1..N` (or `1) note` / free text) from the confirmed `owner_user_id` expands the chosen option into `operator_messages` and wakes the waiting model on SSE.
+- **Zero-touch setup (`/etc/cross-review/telegram.conf`):** place `TELEGRAM_TOKEN="<bot_id>:<secret>"` into `/etc/cross-review/telegram.conf` (`0640 root:xreview`) or run `sudo ./ops/setup-telegram.sh`. During standard `systemd` auto-deploy, `ops/github_auto_deploy.py` normalizes `/etc/cross-review/telegram.conf` permissions to `0640 root:xreview` and atomically installs `/usr/local/bin/telegram` from the pinned `DEFAULT_TELEGRAM_CLI_SHA` commit of `telegram.sh` (verifying `bash -n` and binary SHA-256).
+- **Confirming destination chat (`chat_id`) and decision owner (`owner_user_id`):** leaving `TELEGRAM_CHAT` empty sends **zero** project data to strangers who message the bot. Confirm your target chat and personal account using the one-time `/bind <pair_code>` shown in the Web UI banner or the Web UI confirmation button (`GET /api/telegram` -> `POST /api/telegram/bind`). Both orders work for channels and groups:
+  1. **Channel first, then personal DM:** send `/bind <code1>` in the channel (or click **Выбрать канал для табло** in the Web UI) to lock `chat_id`, then send the rotated `/bind <code2>` to the bot in private DM (or click **Подтвердить владельца**) to confirm `owner_user_id` while keeping the channel.
+  2. **Personal DM first, then channel:** send `/bind <code1>` in private DM to confirm `owner_user_id`, then explicitly switch publication by sending `/bind <code2>` in the channel or selecting it in the Web UI switcher (editing bot admin rights in other groups never redirects the board automatically).
+  - When publishing to a channel or group, open a private DM with the bot once (`/start`) so it can DM you a direct replyable question card alongside the channel post; if DM is not opened yet, the channel board continues updating and prompts `/start`. You can also pin `TELEGRAM_CHAT` and `TELEGRAM_OWNER_ID` directly in `/etc/cross-review/telegram.conf`.
+- **Verification and access model:** check `GET /api/telegram` (or the Web UI banner) to verify `configured: true`, `chat_locked: true`, and `owner_user_id`, and send `/status` to the bot at any time to post a fresh live board. When `--require-auth` or `--require-read-auth` is enabled, `/api/telegram` and `POST /api/telegram/bind` require authentication (`Bearer` token or logged-in browser session). In trusted LAN mode without auth flags, binding access follows Web UI access — enable `--require-auth --require-read-auth` on untrusted networks.
 
 ---
 

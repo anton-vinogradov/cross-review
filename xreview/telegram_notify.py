@@ -1032,6 +1032,8 @@ class TelegramStatusWorker:
         self._dm_backoff_reason_by_chat: dict[str, str] = {}
         self._debounce_retry_until = 0.0
         self._avatar_retry_after = 0.0
+        self._avatar_retry_chat_id = ""
+        self._avatar_rate_limit_until = 0.0
         self._has_locked_chat = False
 
         self._outbound_thread: threading.Thread | None = None
@@ -1114,11 +1116,12 @@ class TelegramStatusWorker:
             self._wake_gen += 1
             self._out_cond.notify_all()
 
-    def request_fresh_board(self) -> None:
+    def request_fresh_board(self, *, destination_changed: bool = False) -> None:
         with self._out_cond:
             self._fresh_board_gen += 1
             self._force_fresh_board.set()
-            self._avatar_retry_after = 0.0
+            if destination_changed and time.monotonic() >= self._avatar_rate_limit_until:
+                self._avatar_retry_after = 0.0
             self._wake_gen += 1
             self._out_cond.notify_all()
 
@@ -1170,14 +1173,17 @@ class TelegramStatusWorker:
             return
         if not state.get("chat_locked") or not state.get("chat_id"):
             return
-        if time.monotonic() < self._avatar_retry_after:
+        chat_id = str(state.get("chat_id") or "")
+        now_av = time.monotonic()
+        if now_av < self._avatar_rate_limit_until:
+            return
+        if now_av < self._avatar_retry_after and self._avatar_retry_chat_id in ("", chat_id):
             return
         try:
             av_sha = hashlib.sha256(self.avatar_path.read_bytes()).hexdigest()
         except OSError:
             return
 
-        chat_id = str(state.get("chat_id") or "")
         wants_chat_photo = chat_id.startswith("-") or chat_id.startswith("@")
         target_sig = f"{av_sha}:bot+chat:{chat_id}" if wants_chat_photo else f"{av_sha}:bot"
         cur_sig = str(state.get("avatar_hash") or "")
@@ -1186,6 +1192,7 @@ class TelegramStatusWorker:
 
         synced_complete = False
         avatar_retry_delay = 300.0
+        hit_avatar_429 = False
         try:
             bot_already_done = cur_sig.startswith(f"{av_sha}:bot")
             bot_ok = bot_already_done
@@ -1197,7 +1204,11 @@ class TelegramStatusWorker:
                 )
                 bot_ok = bot_res.returncode == 0
                 if not bot_ok:
-                    avatar_retry_delay = max(avatar_retry_delay, _extract_retry_after_sec(bot_res.stderr))
+                    ra_b = _extract_retry_after_sec(bot_res.stderr)
+                    low_b = (bot_res.stderr or "").lower()
+                    if ra_b > 0 or "telegram error 429" in low_b or "http 429" in low_b or "too many requests" in low_b:
+                        hit_avatar_429 = True
+                    avatar_retry_delay = max(avatar_retry_delay, ra_b)
                     LOGGER.warning(
                         "telegram_bot_avatar_failed bot_id=%s %s",
                         meta.bot_id,
@@ -1222,7 +1233,11 @@ class TelegramStatusWorker:
                 )
                 chat_ok = ch_res.returncode == 0
                 if not chat_ok:
-                    avatar_retry_delay = max(avatar_retry_delay, _extract_retry_after_sec(ch_res.stderr))
+                    ra_c = _extract_retry_after_sec(ch_res.stderr)
+                    low_c = (ch_res.stderr or "").lower()
+                    if ra_c > 0 or "telegram error 429" in low_c or "http 429" in low_c or "too many requests" in low_c:
+                        hit_avatar_429 = True
+                    avatar_retry_delay = max(avatar_retry_delay, ra_c)
                     LOGGER.info(
                         "telegram_channel_avatar_skipped chat_id=%s %s",
                         chat_id,
@@ -1240,7 +1255,15 @@ class TelegramStatusWorker:
             elif bot_ok and not bot_already_done:
                 self.store.record_telegram_avatar_hash(meta.bot_id, f"{av_sha}:bot")
         finally:
-            self._avatar_retry_after = 0.0 if synced_complete else (time.monotonic() + avatar_retry_delay)
+            if synced_complete:
+                self._avatar_retry_after = 0.0
+                self._avatar_retry_chat_id = ""
+            else:
+                until_av = time.monotonic() + avatar_retry_delay
+                self._avatar_retry_after = until_av
+                self._avatar_retry_chat_id = chat_id
+                if hit_avatar_429:
+                    self._avatar_rate_limit_until = max(self._avatar_rate_limit_until, until_av)
 
     def _send_new_html_message(
         self,
@@ -2304,11 +2327,13 @@ class TelegramStatusWorker:
             st = outcome.get("status")
             reply_chat = str(outcome.get("reply_chat_id") or allowed_chat or "")
             if st in ("send_fresh_board", "migrated_to_channel", "bound_via_code"):
+                dest_switched = False
                 if outcome.get("chat_id"):
-                    allowed_chat = str(outcome["chat_id"])
+                    new_cid = str(outcome["chat_id"])
+                    dest_switched = new_cid != allowed_chat
+                    allowed_chat = new_cid
                     self._has_locked_chat = True
-                    self._avatar_retry_after = 0.0
-                self.request_fresh_board()
+                self.request_fresh_board(destination_changed=dest_switched)
                 if st == "bound_via_code" and reply_chat:
                     self._send_inbound_feedback(
                         reply_chat,
