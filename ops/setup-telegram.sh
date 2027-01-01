@@ -69,9 +69,9 @@ trap - EXIT
 
 echo "Saved $CONF_FILE (0640)."
 if [ -z "$CHAT_INPUT" ]; then
-    echo "No TELEGRAM_CHAT pinned: zero project data is sent until you confirm destination and owner via /bind <pair_code> or the Web UI banner."
+    echo "No TELEGRAM_CHAT pinned: nothing is published until you confirm the destination chat via /bind <pair_code> or the Web UI banner (confirming the chat starts the live board immediately; confirming owner_user_id enables phone replies)."
 elif [[ "$CHAT_INPUT" =~ ^(@|-).* ]] && [ -z "$OWNER_INPUT" ]; then
-    echo "Channel/group pinned: open the Web UI banner and send /bind <pair_code> to the bot in private DM to enable phone replies."
+    echo "Channel/group pinned: live board publication starts immediately; send /bind <pair_code> from the Web UI banner to the bot in private DM to confirm owner_user_id for phone replies."
 fi
 echo "Note: in trusted LAN mode without --require-auth / --require-read-auth, Web UI access grants /api/telegram/bind confirmation."
 
