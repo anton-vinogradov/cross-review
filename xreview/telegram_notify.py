@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 import hashlib
@@ -42,7 +43,7 @@ CURL_EXIT_RE = re.compile(r"curl error\s*\(exit\s+(\d+)\)", re.IGNORECASE)
 BOT_ID_FROM_TOKEN_RE = re.compile(r"^([0-9]{3,20}):[A-Za-z0-9_-]{8,}$")
 CHAT_ID_TOKEN_RE = re.compile(r"^(?:@[A-Za-z0-9_]{4,}|-?[0-9]{3,25})$")
 OWNER_ID_TOKEN_RE = re.compile(r"^[0-9]{3,25}$")
-FINALIZED_OLD_BOARD_FOOTER = "━━━━━━━━━━━━━━\n⤵ <i>Живой статус переехал в новое сообщение ниже.</i>"
+STATUS_HEADER = "📡 <b>Живое табло Cross-Review</b>"
 
 
 @dataclass(frozen=True)
@@ -352,6 +353,13 @@ def _link_html(base_url: str, path: str, label: str | None = None) -> str:
     return f'<a href="{href}">{disp}</a>'
 
 
+def _short_title(title: str, limit: int) -> str:
+    name = re.split(r" [·—] ", " ".join(title.split()), maxsplit=1)[0]
+    if len(name) > limit:
+        name = name.partition(" (")[0]
+    return _trim_plain(name, limit)
+
+
 def _holder_client_name(item: Mapping[str, Any], role_key: str | None) -> str:
     if role_key == "author":
         return str(item.get("developer_client") or "Автор")
@@ -370,11 +378,11 @@ def _build_ask_header_within_budget(
 ) -> str:
     """Assemble balanced HTML blocks budgeted by Telegram visible UTF-16 length without losing option differences."""
     ambiguous_reply_hint = (
-        "↩️ <i>Варианты длинные — проверь полный список по ссылке выше и ответь реплаем своим текстом.</i>"
+        "↩️ <i>Сверь полные варианты в веб-панели и ответь на это сообщение своим текстом.</i>"
     )
 
     def _render_with(opt_char_cap: int | None, details_char_cap: int) -> tuple[str, bool]:
-        expand_parts: list[str] = []
+        lines = list(outer_lines)
         opts_distinct = True
         if full_options:
             disp_list = (
@@ -383,24 +391,20 @@ def _build_ask_header_within_budget(
                 else _shorten_options_preserving_differences(full_options, opt_char_cap)
             )
             opts_distinct = _rendered_options_preserve_uniqueness(full_options, disp_list)
-            opt_lines = ["<b>Варианты решения:</b>"]
-            for idx, disp_opt in enumerate(disp_list, start=1):
-                opt_lines.append(f"{idx}) {_esc(disp_opt)}")
-            expand_parts.append("\n".join(opt_lines))
-        eff_outer_lines = list(outer_lines)
+            choices = "\n".join(f"{i}) {_esc(opt)}" for i, opt in enumerate(disp_list, 1))
+            # Keep short choices visible even when the question has a long explanation.
+            short = len(disp_list) <= 4 and _telegram_visible_len(choices) <= 180
+            tag = "blockquote" if short else "blockquote expandable"
+            lines.append(f"<{tag}>{choices}</blockquote>")
         if numeric_reply_hint:
-            eff_outer_lines.append(numeric_reply_hint if opts_distinct else ambiguous_reply_hint)
-        outer_html = "\n".join(eff_outer_lines)
+            lines.append(numeric_reply_hint if opts_distinct else ambiguous_reply_hint)
         if details_char_cap > 0 and raw_details:
             trimmed_det = _trim_multiline(raw_details, details_char_cap)
             if trimmed_det:
-                expand_parts.append(f"<b>Контекст:</b>\n{_esc(trimmed_det)}")
+                lines.append(f"<blockquote expandable><b>Подробности</b>\n{_esc(trimmed_det)}</blockquote>")
         elif after_answer_hint and details_char_cap > 0:
-            expand_parts.append(f"<b>После ответа:</b> {_esc(after_answer_hint)}")
-        if not expand_parts:
-            return outer_html, opts_distinct
-        inner = "\n\n".join(expand_parts)
-        return f"{outer_html}\n<blockquote expandable>{inner}</blockquote>", opts_distinct
+            lines.append(f"<blockquote expandable><b>После ответа</b>\n{_esc(after_answer_hint)}</blockquote>")
+        return "\n".join(lines), opts_distinct
 
     # Measure visible UTF-16 length (what Telegram enforces for its 4096-character HTML message limit).
     init_det_cap = min(len(raw_details), 950) if raw_details else (1 if after_answer_hint else 0)
@@ -503,15 +507,14 @@ def render_alert_header_html(
         raw_details = str((t_obj.get("details") if isinstance(t_obj, Mapping) else "") or "").strip()
 
         outer_lines = [
-            f"🙋 <b>Нужен твой ответ</b> · {link_tag}",
-            f"<b>Задача:</b> {_esc(title)}",
-            f"<b>Ждёт:</b> {_esc(who_name)} (ход №{turn_seq})",
-            f"<b>Суть:</b> {_esc(q_summary)}",
+            f"🙋 <b>Нужен ответ · {_esc(_short_title(title, 40))}</b>",
+            f"{_esc(who_name)} · {link_tag} · ход №{turn_seq}\n",
+            f"<b>{_esc(q_summary)}</b>",
         ]
         if recommendation:
-            outer_lines.append(f"⭐ <b>Рекомендация:</b> {_esc(recommendation)}")
-        elif next_hint:
-            outer_lines.append(f"<b>Что решить:</b> {_esc(next_hint)}")
+            outer_lines.append(f"⭐ <b>Рекомендация</b> · {_esc(recommendation)}")
+        elif next_hint and next_hint != q_summary:
+            outer_lines.append(_esc(next_hint))
 
         numeric_hint_line = ""
         if reply_via_owner_dm:
@@ -523,22 +526,22 @@ def render_alert_header_html(
                 "↩️ <i>Чтобы отвечать с телефона, открой личный диалог с ботом (/start) — либо ответь в веб-панели.</i>"
             )
         elif full_options:
-            numeric_hint_line = (
-                f"↩️ <i>Ответь реплаем (Reply) на это сообщение номером 1–{len(full_options)} или своим текстом.</i>"
-            )
+            numbers = f"1–{len(full_options)}" if len(full_options) > 1 else "1"
+            numeric_hint_line = f"↩️ <i>Смахни это сообщение и ответь номером {numbers} или своим текстом.</i>"
         else:
-            outer_lines.append("↩️ <i>Ответь реплаем (Reply) на это сообщение своим решением.</i>")
+            outer_lines.append("↩️ <i>Смахни это сообщение и напиши ответ.</i>")
 
         header_out = _build_ask_header_within_budget(
             outer_lines=outer_lines,
             full_options=full_options,
             raw_details=raw_details,
-            after_answer_hint=(next_hint if recommendation and not raw_details else ""),
+            after_answer_hint=(next_hint if recommendation and next_hint not in (q_summary, recommendation) else ""),
             max_visible_chars=MAX_HEADER_HTML_CHARS,
             numeric_reply_hint=numeric_hint_line,
         )
         return header_out, full_options, recommendation
 
+    subject = f"<b>{_esc(_short_title(title, 40))}</b>" if title != target_path else link_tag
     if alert_kind == "project_completed":
         approved = bool(project and project.get("approved_by_reviewer"))
         comp_sum = _trim_plain(
@@ -551,12 +554,11 @@ def render_alert_header_html(
             260,
         )
         verdict = "одобрено ревьюером" if approved else "закрыто автором"
-        lines = [
-            f"✅ <b>Проект завершён</b> · {link_tag}",
-            f"<b>{_esc(title)}</b> ({_esc(verdict)})",
-        ]
+        lines = [f"✅ {subject}", f"Проект завершён · {verdict}"]
         if comp_sum:
-            lines.append(f"<b>Итог:</b> {_esc(comp_sum)}")
+            lines.append(f"<blockquote>{_esc(comp_sum)}</blockquote>")
+        if title != target_path:
+            lines.append(link_tag)
         return "\n".join(lines), [], ""
 
     if alert_kind == "room_completed":
@@ -564,12 +566,11 @@ def render_alert_header_html(
         approved_r = bool(isinstance(lt, Mapping) and lt.get("actor") == "reviewer" and lt.get("action") == "done")
         sum_r = _trim_plain(lt.get("summary_primary") if isinstance(lt, Mapping) else "", 240)
         verdict_r = "одобрено ревьюером" if approved_r else "сессия закрыта"
-        lines = [
-            f"✅ <b>Сессия ревью завершена</b> · {link_tag}",
-            f"<b>{_esc(title)}</b> ({_esc(verdict_r)})",
-        ]
+        lines = [f"✅ {subject}", f"Ревью завершено · {verdict_r}"]
         if sum_r:
-            lines.append(f"<b>Итог:</b> {_esc(sum_r)}")
+            lines.append(f"<blockquote>{_esc(sum_r)}</blockquote>")
+        if title != target_path:
+            lines.append(link_tag)
         return "\n".join(lines), [], ""
 
     if alert_kind in ("pickup_timeout", "opponent_timeout", "stalled"):
@@ -577,7 +578,7 @@ def render_alert_header_html(
         holder_role = str(src.get("ball_holder") or "")
         if not holder_role and isinstance(room, Mapping):
             holder_role = "reviewer" if room.get("ball") == "reviewer" else "author"
-        who_silent = _holder_client_name(room or project or {}, holder_role or "author")
+        who_silent = _esc(_holder_client_name(room or project or {}, holder_role or "author"))
         last_act = (
             src.get("last_activity_at")
             or (room.get("ball_activity_at") if isinstance(room, Mapping) else None)
@@ -585,122 +586,60 @@ def render_alert_header_html(
         )
         silent_for = format_silence_duration_ru(float(last_act) if last_act else None, now_ts)
         if alert_kind == "pickup_timeout":
-            head_lbl = "⏳ <b>Задание не подхвачено</b>"
-            reason_line = f"Нет подтверждения <code>progress</code> от <b>{_esc(who_silent)}</b> ({silent_for})."
+            icon = "⏳"
+            reason_line = f"{who_silent} не подтвердил начало работы за {silent_for}."
         elif alert_kind == "opponent_timeout":
-            head_lbl = "⚠️ <b>Тайм-аут ожидания ответа</b>"
-            reason_line = f"Молчит <b>{_esc(who_silent)}</b> уже {silent_for}."
+            icon = "⚠️"
+            reason_line = f"{who_silent} не отвечает {silent_for}."
         else:
-            head_lbl = "🥶 <b>Задача замерла без движения</b>"
-            reason_line = f"Мяч у <b>{_esc(who_silent)}</b> · нет движения {silent_for} (с {format_clock_ru(float(last_act)) if last_act else '—'})."
-        return (
-            "\n".join(
-                [
-                    f"{head_lbl} · {link_tag}",
-                    f"<b>{_esc(title)}</b>",
-                    reason_line,
-                ]
-            ),
-            [],
-            "",
-        )
+            icon = "🟠"
+            reason_line = f"{who_silent} · без движения {silent_for}."
+        if title != target_path:
+            subject += f" · {link_tag}"
+        return f"{icon} {subject}\n{reason_line}", [], ""
 
-    return "📡 <b>Живое табло Cross-Review</b>", [], ""
+    return STATUS_HEADER, [], ""
 
 
-def _describe_task_line(
+# The order here is also the priority when a long question leaves little room for the board.
+BOARD_GROUPS = {
+    "waiting_operator": "🙋 Нужен ответ",
+    "stalled": "🟠 Без движения",
+    "working": "🟢 В работе",
+    "waiting_operator_pickup": "📨 Ответ получен",
+    "waiting_pickup": "⏳ Ждут начала работы",
+    "listening_idle": "🕓 Ждут события",
+    "paused": "⏸ На паузе",
+}
+
+
+def _task_row(
     item: Mapping[str, Any],
-    *,
-    is_project: bool,
-    base_url: str,
+    state: str,
+    label: str,
     now_ts: float,
-    compact: bool = False,
-) -> tuple[int, str]:
-    act = str(item.get("activity_state") or "working")
+) -> str:
+    room = item.get("active_room") or item
     holder = str(item.get("ball_holder") or "author")
-    ar = item.get("active_room") if is_project and isinstance(item.get("active_room"), Mapping) else None
-    who = _holder_client_name(ar or item, holder)
     last_act = float(item.get("last_activity_at") or item.get("updated_at") or now_ts)
-    path = f"/p/{item['project_id']}" if is_project else f"/r/{item['room_id']}"
-    title_str = _trim_plain(item.get("title") or path, 56 if compact else 72)
-    title_link = _link_html(base_url, path, title_str)
-
-    sse_a = "✓" if item.get("cli_author_connected") else "✕"
-    sse_r = "✓" if item.get("cli_reviewer_connected") else "✕"
-
-    if act == "waiting_operator":
-        prio = 0
-        icon = "🙋"
-        ask_who = _holder_client_name(
-            ar or item,
-            "author" if (ar or item).get("ball") == "operator_dev" else "reviewer",
-        )
-        state_txt = f"ждёт твоего ответа ({_esc(ask_who)}) · {format_silence_duration_ru(last_act, now_ts)}"
-    elif act == "stalled":
-        prio = 1
-        icon = "🥶"
-        state_txt = f"замерло {format_silence_duration_ru(last_act, now_ts)} · мяч у {_esc(who)}"
-    elif act == "working":
-        prio = 2
-        icon = "🟢"
-        phase_lbl = "в разработке у " if (is_project and ar is None) else "в работе у "
-        state_txt = f"{phase_lbl}{_esc(who)} · движение {format_age_ru(last_act, now_ts)}"
-    elif act == "waiting_operator_pickup":
-        prio = 3
-        icon = "🟡"
-        state_txt = f"ответ дан → ждём {_esc(who)} · {format_age_ru(last_act, now_ts)}"
-    elif act == "waiting_pickup":
-        prio = 3
-        icon = "🟡"
-        state_txt = f"ждём подхвата {_esc(who)} · {format_age_ru(last_act, now_ts)}"
-    elif act == "listening_idle":
-        prio = 4
-        icon = "🟡"
-        dev_n = _holder_client_name(item, "author")
-        state_txt = f"ждёт события на listen ({_esc(dev_n)})"
-    else:
-        prio = 5
-        icon = "⏸"
-        state_txt = f"на паузе · с {format_clock_ru(last_act)}"
-
-    line1 = f"{icon} {title_link} — {state_txt}"
-    if compact:
-        return prio, line1
-
-    meta_parts: list[str] = []
-    if is_project:
-        rm = item.get("roadmap_summary")
-        if isinstance(rm, Mapping) and int(rm.get("outcomes_total") or 0) > 0:
-            o_done = int(rm.get("outcomes_done") or 0)
-            o_tot = int(rm.get("outcomes_total") or 0)
-            s_done = int(rm.get("steps_done") or 0)
-            s_act = int(rm.get("steps_active") or rm.get("steps_total") or 0)
-            meta_parts.append(f"вехи {o_done}/{o_tot} · шаги {s_done}/{s_act}")
-        else:
-            d_cnt = len(item.get("done_items") or [])
-            r_cnt = len(item.get("remaining_items") or [])
-            if d_cnt or r_cnt:
-                meta_parts.append(f"этапы {d_cnt}/{d_cnt + r_cnt}")
-        if ar is not None:
-            r_num = ar.get("review_number") or item.get("review_count") or 1
-            meta_parts.append(f"ревью №{r_num}")
-    else:
-        tc = int(item.get("turn_count") or 0)
-        if tc > 0:
-            meta_parts.append(f"ход №{tc}")
-
-    meta_parts.append(f"SSE А{sse_a} Р{sse_r}")
-    sub = _trim_plain(
-        (ar.get("subtask") if ar is not None else None)
-        or item.get("subtask")
-        or item.get("current_stage")
-        or "",
-        68,
-    )
-    if sub:
-        meta_parts.append(f"<i>{_esc(sub)}</i>")
-    line2 = "   └ " + " · ".join(meta_parts)
-    return prio, f"{line1}\n{line2}"
+    if state == "paused":
+        return f"{label} · с {format_clock_ru(last_act)}"
+    if state == "waiting_operator":
+        holder = "author" if room.get("ball") == "operator_dev" else "reviewer"
+    elif state == "listening_idle":
+        holder = "author"
+    who = _esc(_holder_client_name(room, holder))
+    row = f"{label} · {who}"
+    if state == "listening_idle":
+        return row
+    if state in ("stalled", "waiting_operator"):
+        return f"{row} · {format_silence_duration_ru(last_act, now_ts)}"
+    row += f" · {format_age_ru(last_act, now_ts)}"
+    if state == "working":
+        stage = _trim_plain(room.get("subtask") or item.get("subtask") or item.get("current_stage"), 48)
+        if stage:
+            row += f"\n<i>{_esc(stage)}</i>"
+    return row
 
 
 def render_live_board_section_html(
@@ -712,165 +651,66 @@ def render_live_board_section_html(
     max_budget_chars: int,
     include_clock_footer: bool = True,
 ) -> tuple[str, str]:
-    """Render live dashboard section + semantic hash (excluding wall-clock second when idle)."""
-    active_projs = [p for p in projects if p.get("status") != "completed"]
-    standalone_rooms = [r for r in rooms if not r.get("project_id")]
-    active_rooms = [r for r in standalone_rooms if r.get("ball") != "done"]
+    """Group live tasks by state. Only visible changes other than the clock trigger an edit."""
+    standalone = [r for r in rooms if not r.get("project_id")]
+    active = [(f"/p/{p['project_id']}", p) for p in projects if p.get("status") != "completed"]
+    active.extend((f"/r/{r['room_id']}", r) for r in standalone if r.get("ball") != "done")
+    footer = f"\n<i>Обновлено в {format_clock_ru(now_ts)}</i>" if include_clock_footer else ""
+    if not active:
+        done_times = [p.get("completed_at") or p.get("updated_at") for p in projects]
+        done_times.extend(r.get("ball_updated_at") or r.get("updated_at") for r in standalone)
+        last_done = max((float(ts) for ts in done_times if ts), default=None)
+        body = "<b>Активных задач нет</b>"
+        if last_done:
+            body += f"\nПоследняя завершена {format_age_ru(last_done, now_ts)}"
+        return body + footer, hashlib.sha256(body.encode("utf-8")).hexdigest()
 
-    all_active: list[tuple[bool, dict[str, Any]]] = [(True, p) for p in active_projs] + [
-        (False, r) for r in active_rooms
-    ]
-
-    counts = {
-        "working": 0,
-        "waiting": 0,
-        "idle": 0,
-        "ask": 0,
-        "stalled": 0,
-        "paused": 0,
-    }
-    latest_move_ts: float | None = None
-    for _, obj in all_active:
-        st = str(obj.get("activity_state") or "working")
-        ts = float(obj.get("last_activity_at") or obj.get("updated_at") or 0.0)
-        if ts > 0 and (latest_move_ts is None or ts > latest_move_ts):
-            latest_move_ts = ts
-        if st == "working":
-            counts["working"] += 1
-        elif st == "waiting_operator":
-            counts["ask"] += 1
-        elif st == "stalled":
-            counts["stalled"] += 1
-        elif st == "paused":
-            counts["paused"] += 1
-        elif st == "listening_idle":
-            counts["idle"] += 1
-        else:
-            counts["waiting"] += 1
-
-    if not all_active:
-        done_ts: list[float] = [
-            float(p.get("completed_at") or p.get("updated_at") or 0.0)
-            for p in projects
-            if p.get("status") == "completed"
-        ] + [
-            float(r.get("ball_updated_at") or r.get("updated_at") or 0.0)
-            for r in standalone_rooms
-            if r.get("ball") == "done"
-        ]
-        last_done = max(done_ts) if done_ts else None
-        done_note = (
-            f" · последнее завершение {format_age_ru(last_done, now_ts)} ({format_clock_ru(last_done)})"
-            if last_done
-            else ""
-        )
-        body = f"━━━━━━━━━━━━━━\n✨ <b>Активных задач сейчас нет</b>{done_note}"
-        sem_hash = hashlib.sha256(body.encode("utf-8")).hexdigest()
-        if include_clock_footer:
-            clock_str = datetime.fromtimestamp(now_ts).strftime("%H:%M:%S")
-            body += f"\n🕒 <i>Обновлено: {clock_str}</i>"
-        return body, sem_hash
-
-    move_age = format_age_ru(latest_move_ts, now_ts)
-    move_clk = format_clock_ru(latest_move_ts)
-    clk_part = f" ({move_clk})" if move_clk else ""
-
-    if (
-        counts["working"] == 0
-        and counts["waiting"] == 0
-        and counts["idle"] == 0
-        and counts["stalled"] > 0
-        and counts["ask"] == 0
-    ):
-        silence_dur = format_silence_duration_ru(latest_move_ts, now_ts)
-        pulse_line = f"🥶 <b>Всё замерло:</b> нет движения {silence_dur}{clk_part} · замерло: {counts['stalled']}"
-    elif counts["working"] == 0 and counts["waiting"] == 0 and counts["idle"] == 0 and counts["ask"] > 0:
-        pulse_line = (
-            f"🙋 <b>Ожидание твоего решения:</b> последнее движение {move_age}{clk_part}"
-            f" · ждут ответа: {counts['ask']}"
-        )
-        if counts["stalled"] > 0:
-            pulse_line += f" · 🥶 замерло: {counts['stalled']}"
-    elif counts["working"] == 0 and counts["waiting"] == 0 and counts["idle"] == 0 and counts["paused"] > 0:
-        pulse_line = f"⏸ <b>Все активные проекты на паузе</b> ({counts['paused']}) · движение {move_age}{clk_part}"
-    else:
-        parts_p = [f"движение {move_age}{clk_part}"]
-        if counts["working"] > 0:
-            parts_p.append(f"в работе: {counts['working']}")
-        if counts["waiting"] > 0:
-            parts_p.append(f"ждут подхвата: {counts['waiting']}")
-        if counts["idle"] > 0:
-            parts_p.append(f"на ожидании: {counts['idle']}")
-        if counts["ask"] > 0:
-            parts_p.append(f"🙋 вопрос: {counts['ask']}")
-        if counts["stalled"] > 0:
-            parts_p.append(f"🥶 замерло: {counts['stalled']}")
-        if counts["paused"] > 0:
-            parts_p.append(f"⏸ пауза: {counts['paused']}")
-        pulse_line = "🟢 <b>Пульс:</b> " + " · ".join(parts_p)
-
-    decorated_full: list[tuple[int, float, bool, dict[str, Any], str]] = []
-    for is_p, obj in all_active:
-        prio, rendered_item = _describe_task_line(
-            obj,
-            is_project=is_p,
-            base_url=base_url,
-            now_ts=now_ts,
-            compact=False,
-        )
-        ts_sort = float(obj.get("last_activity_at") or obj.get("updated_at") or 0.0)
-        decorated_full.append((prio, -ts_sort, is_p, obj, rendered_item))
-    decorated_full.sort(key=lambda x: (x[0], x[1]))
-
-    footer_line = (
-        f"\n🕒 <i>Табло обновлено: {datetime.fromtimestamp(now_ts).strftime('%H:%M:%S')}</i>"
-        if include_clock_footer
-        else ""
+    active.sort(
+        key=lambda pair: float(pair[1].get("last_activity_at") or pair[1].get("updated_at") or 0),
+        reverse=True,
     )
-    prefix = f"━━━━━━━━━━━━━━\n{pulse_line}\n\n<b>Активные задачи ({len(decorated_full)}):</b>\n"
+    titles = [_short_title(str(item.get("title") or path), 22) for path, item in active]
+    counts = Counter(titles)
+    groups: dict[str, list[str]] = {state: [] for state in BOARD_GROUPS}
+    for (path, item), title in zip(active, titles):
+        if counts[title] > 1:
+            title += f" {path}"
+        label = _link_html(base_url, path, title) if (base_url or "").strip() else _esc(title)
+        state = str(item.get("activity_state") or "working")
+        if state not in groups:
+            state = "paused"
+        groups[state].append(_task_row(item, state, label, now_ts))
 
-    primary_limit = 5
-    primary_lines = [entry[4] for entry in decorated_full[:primary_limit]]
-    rest_entries = decorated_full[primary_limit:]
-
-    def _assemble(prim: list[str], sec: list[str], omitted: int) -> str:
-        body_out = prefix + "\n".join(prim)
-        if sec:
-            sec_block = "\n".join(sec)
-            if omitted > 0:
-                sec_block += f"\n…и ещё {omitted} задач в веб-панели"
-            body_out += f"\n<blockquote expandable>{sec_block}</blockquote>"
-        elif omitted > 0:
-            body_out += f"\n<i>…и ещё {omitted} задач в веб-панели</i>"
-        return body_out
-
-    sec_lines = [
-        _describe_task_line(e[3], is_project=e[2], base_url=base_url, now_ts=now_ts, compact=True)[1]
-        for e in rest_entries
-    ]
-    candidate = _assemble(primary_lines, sec_lines, 0)
-    if _telegram_visible_len(candidate + footer_line) > max_budget_chars:
-        primary_lines = [
-            _describe_task_line(e[3], is_project=e[2], base_url=base_url, now_ts=now_ts, compact=True)[1]
-            for e in decorated_full[:primary_limit]
-        ]
-        kept_sec: list[str] = []
-        for idx_s, s_line in enumerate(sec_lines):
-            rem_after = len(sec_lines) - (idx_s + 1)
-            test_out = _assemble(primary_lines, kept_sec + [s_line], rem_after)
-            if _telegram_visible_len(test_out + footer_line) <= max_budget_chars:
-                kept_sec.append(s_line)
-            else:
+    blocks: list[str] = []
+    remaining = len(active)
+    budget = max_budget_chars - _telegram_visible_len(footer)
+    for state, rows in groups.items():
+        if not rows:
+            continue
+        heading = f"<b>{BOARD_GROUPS[state]} · {len(rows)}</b>"
+        visible: list[str] = []
+        for row in rows:
+            # Reserve space for the exact number of omitted tasks, even inside a large group.
+            more = f"\n<i>Ещё в веб-панели · {remaining - 1}</i>" if remaining > 1 else ""
+            cost = _telegram_visible_len(row) + 1
+            if not visible:
+                cost += _telegram_visible_len(heading) + (2 if blocks else 0)
+            if cost + _telegram_visible_len(more) > budget:
                 break
-        omitted_sec = len(sec_lines) - len(kept_sec)
-        candidate = _assemble(primary_lines, kept_sec, omitted_sec)
-        while _telegram_visible_len(candidate + footer_line) > max_budget_chars and len(primary_lines) > 1:
-            primary_lines.pop()
-            omitted_all = len(decorated_full) - len(primary_lines)
-            candidate = _assemble(primary_lines, [], omitted_all)
+            visible.append(row)
+            remaining -= 1
+            budget -= cost
+        if visible:
+            tag = "blockquote expandable" if len(visible) > 5 else "blockquote"
+            lines = "\n".join(visible)
+            blocks.append(f"<{tag}>{heading}\n{lines}</blockquote>")
+        if len(visible) < len(rows):
+            break
 
-    sem_hash = hashlib.sha256(candidate.encode("utf-8")).hexdigest()
-    return candidate + footer_line, sem_hash
+    body = "\n\n".join(blocks)
+    if remaining:
+        body += f"\n<i>Ещё в веб-панели · {remaining}</i>"
+    return body + footer, hashlib.sha256(body.encode("utf-8")).hexdigest()
 
 
 def compose_full_telegram_html(
@@ -898,22 +738,20 @@ def compose_full_telegram_html(
 
 
 def compose_finalized_old_message_html(header_html: str) -> str:
-    """Attach moved-board footer budgeted by Telegram visible UTF-16 length without ever slicing tags or dropping the question."""
-    clean_head = (header_html or "📡 <b>Cross-Review</b>").strip()
-    footer_vis = _telegram_visible_len(FINALIZED_OLD_BOARD_FOOTER) + 2
-    if _telegram_visible_len(clean_head) + footer_vis <= MAX_TELEGRAM_HTML_CHARS:
-        return f"{clean_head}\n\n{FINALIZED_OLD_BOARD_FOOTER}"
-    # Fallback only if legacy raw header exceeded visible limit: keep outer question lines intact outside <blockquote.
+    """Remove only the live board. Replies still refer to the original question."""
+    clean_head = header_html.strip()
+    if clean_head in ("", STATUS_HEADER, "📡 <b>Cross-Review</b>"):
+        return "<i>Актуальная сводка ниже ↓</i>"
+    if _telegram_visible_len(clean_head) <= MAX_TELEGRAM_HTML_CHARS:
+        return clean_head
+    # Legacy oversized headers may include a large expandable context after the question.
     outer_part = clean_head.split("<blockquote", 1)[0].rstrip()
     kept_lines: list[str] = []
-    for ln in outer_part.splitlines():
-        cand_outer = "\n".join(kept_lines + [ln])
-        if _telegram_visible_len(cand_outer) + footer_vis <= MAX_TELEGRAM_HTML_CHARS:
-            kept_lines.append(ln)
-        else:
+    for line in outer_part.splitlines():
+        if _telegram_visible_len("\n".join(kept_lines + [line])) > MAX_TELEGRAM_HTML_CHARS:
             break
-    safe_head = "\n".join(kept_lines) if kept_lines else "📡 <b>Cross-Review</b>"
-    return f"{safe_head}\n\n{FINALIZED_OLD_BOARD_FOOTER}"
+        kept_lines.append(line)
+    return "\n".join(kept_lines) or "📡 <b>Cross-Review</b>"
 
 
 def _is_message_gone_error(stderr_text: str) -> bool:
@@ -2193,7 +2031,7 @@ class TelegramStatusWorker:
         active_header = (
             cur_target["header_html"]
             if cur_target is not None and cur_target.get("header_html")
-            else "📡 <b>Живое табло Cross-Review</b>"
+            else STATUS_HEADER
         )
         full_html, sem_hash = compose_full_telegram_html(
             header_html=active_header,
@@ -2342,29 +2180,21 @@ class TelegramStatusWorker:
                     )
             elif st == "accepted" and reply_chat:
                 self.wake()
-                role_lbl = "Автора" if outcome.get("target_role") == "author" else "Ревьюера"
-                t_seq = outcome.get("ask_turn_seq")
-                ack = (
-                    f"✅ Ответ записан для {role_lbl} (ход №{t_seq}) — модель уже получает сигнал продолжения."
-                )
+                path = f"/p/{outcome['project_id']}" if outcome.get("project_id") else f"/r/{outcome['room_id']}"
+                choice = outcome.get("selected_option_index")
+                decision = f"Выбран вариант {choice}" if choice else "Ответ записан"
+                ack = f"✅ {decision} · {path} · ход №{outcome['ask_turn_seq']}"
                 self._send_inbound_feedback(reply_chat, allowed_chat, _esc(ack))
             elif st == "stale_question" and reply_chat:
                 t_seq = outcome.get("ask_turn_seq")
-                msg = (
-                    f"ℹ️ Вопрос хода №{t_seq} уже закрыт или ушёл вперёд — ответ не записан, чтобы не задеть другой шаг."
-                )
+                msg = f"Вопрос хода №{t_seq} уже закрыт. Ответ не записан."
                 self._send_inbound_feedback(reply_chat, allowed_chat, _esc(msg))
             elif st == "invalid_option_index" and reply_chat:
                 max_opt = outcome.get("max_option")
-                msg = (
-                    f"ℹ️ В этом вопросе варианты 1–{max_opt}. Ответь реплаем на сообщение вопроса номером от 1 до {max_opt} или своим текстом."
-                )
+                msg = f"Смахни сообщение с вопросом и отправь номер от 1 до {max_opt} или свой текст."
                 self._send_inbound_feedback(reply_chat, allowed_chat, _esc(msg))
-            elif st == "not_a_question" and reply_chat:
-                msg = "ℹ️ Это сообщение не ждёт решения. Смахни (Reply) карточку открытого вопроса или отправь /status."
-                self._send_inbound_feedback(reply_chat, allowed_chat, _esc(msg))
-            elif st == "hint_need_reply" and reply_chat:
-                msg = "↩️ Чтобы ответить модели, смахни нужное сообщение с вопросом (Reply). Для свежего табло отправь /status."
+            elif st in ("not_a_question", "hint_need_reply") and reply_chat:
+                msg = "↩️ Смахни сообщение с нужным вопросом и ответь на него. Открытые задачи видны в /status."
                 self._send_inbound_feedback(reply_chat, allowed_chat, _esc(msg))
             elif st == "owner_not_bound" and reply_chat:
                 msg = "🔒 Для ответов с телефона привяжи личный аккаунт владельца командой /bind <КОД> из веб-панели или укажи TELEGRAM_OWNER_ID."

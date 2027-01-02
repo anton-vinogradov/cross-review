@@ -1430,7 +1430,108 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                 mock_api.close()
                 harness.close()
 
-    def test_telegram_worker_edits_live_board_recovers_deleted_message_and_preserves_new_board_on_old_footer_failure(
+    def test_board_groups_stalled_and_idle_projects_below_operator_questions(self) -> None:
+        board, _ = render_live_board_section_html(
+            projects=[
+                {
+                    "project_id": "maps",
+                    "title": "Карты — обновление маршрутов",
+                    "activity_state": "listening_idle",
+                    "ball_holder": "operator",
+                    "developer_client": "Antigravity",
+                },
+                {
+                    "project_id": "news",
+                    "title": "Новости · проверка ленты",
+                    "activity_state": "stalled",
+                    "developer_client": "Codex",
+                    "last_activity_at": 10_000 - 51 * 60,
+                    "subtask": "Служебное описание этапа",
+                },
+            ],
+            rooms=[
+                {
+                    "room_id": "layout",
+                    "title": "Макет",
+                    "activity_state": "waiting_operator",
+                    "ball": "operator_rev",
+                    "reviewer_client": "Codex",
+                },
+            ],
+            base_url="",
+            now_ts=10_000,
+            max_budget_chars=2000,
+        )
+        self.assertEqual(board.count("<blockquote>"), 3)
+        self.assertRegex(board, r"(?s)Нужен ответ.*Макет.*Без движения.*Новости.*Ждут события.*Карты")
+        self.assertRegex(board, r"Новости.*Codex.*51 мин")
+        self.assertRegex(board, r"Карты.*Antigravity")
+        self.assertNotRegex(board, r"проверка ленты|обновление маршрутов|Служебное|Пульс|SSE|listen|🟢|━")
+
+    def test_board_budget_counts_omitted_rows_across_groups_in_utf16(self) -> None:
+        projects = [
+            {"project_id": str(i), "title": f"Пример {i} 🌍 <тест>", "activity_state": "stalled"}
+            for i in range(10)
+        ]
+        projects.append({"project_id": "later", "title": "Позже", "activity_state": "paused"})
+        board, _ = render_live_board_section_html(
+            projects=projects, rooms=[], base_url="", now_ts=10_000, max_budget_chars=220,
+        )
+        shown = board.count("🌍 &lt;тест&gt;")
+        self.assertGreater(shown, 0)
+        self.assertNotIn("Позже", board)
+        self.assertIn(f"Ещё в веб-панели · {len(projects) - shown}", board)
+        self.assertLessEqual(_telegram_visible_len(board), 220)
+
+    def test_idle_board_clock_alone_does_not_trigger_an_edit(self) -> None:
+        project = {"project_id": "idle", "title": "Ожидание", "activity_state": "listening_idle"}
+        first, first_hash = render_live_board_section_html(
+            projects=[project], rooms=[], base_url="", now_ts=10_000, max_budget_chars=550,
+        )
+        later, later_hash = render_live_board_section_html(
+            projects=[project], rooms=[], base_url="", now_ts=10_060, max_budget_chars=550,
+        )
+        self.assertNotEqual(first, later)
+        self.assertEqual(first_hash, later_hash)
+
+    def test_short_titles_remain_distinct_without_a_public_url(self) -> None:
+        board, _ = render_live_board_section_html(
+            projects=[
+                {"project_id": "news", "title": "Лента · новости", "activity_state": "stalled"},
+                {"project_id": "posts", "title": "Лента · статьи", "activity_state": "stalled"},
+            ],
+            rooms=[],
+            base_url="",
+            now_ts=10_000,
+            max_budget_chars=2000,
+        )
+        self.assertRegex(board, r"Лента.*/p/news")
+        self.assertRegex(board, r"Лента.*/p/posts")
+
+    def test_old_status_without_an_event_points_to_the_current_board(self) -> None:
+        legacy_header = "📡 <b>Живое табло Cross-Review</b>"
+        self.assertIn("Актуальная сводка ниже", compose_finalized_old_message_html(legacy_header))
+
+    def test_completed_project_keeps_result_and_path_when_board_moves(self) -> None:
+        header, _, _ = render_alert_header_html(
+            alert_kind="project_completed",
+            project={
+                "project_id": "docs",
+                "title": "Справка — обновление раздела",
+                "completion_summary": "Опубликован раздел <FAQ>.",
+                "approved_by_reviewer": False,
+            },
+            base_url="",
+            now_ts=10_000,
+        )
+        self.assertIn("Справка", header)
+        self.assertNotIn("обновление раздела", header)
+        self.assertIn("/p/docs", header)
+        self.assertIn("закрыто автором", header.lower())
+        self.assertIn("Опубликован раздел &lt;FAQ&gt;.", header)
+        self.assertEqual(compose_finalized_old_message_html(header), header)
+
+    def test_telegram_worker_edits_live_board_recovers_deleted_message_and_preserves_new_board_on_finalization_failure(
         self,
     ) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
@@ -1646,8 +1747,8 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                     for x in mock_api.calls
                     if x["method"] == "sendMessage"
                 ][-1]
-                self.assertIn("<blockquote expandable>", sent_html)
-                self.assertIn("9100 (отдельный сокет)", sent_html)
+                self.assertIn("<blockquote>1) 9090 (стандартный)\n2) 9100 (отдельный сокет)</blockquote>", sent_html)
+                self.assertIn("ответь номером 1–2 или своим текстом", sent_html)
 
                 # Start author SSE listener waiting for Telegram answer.
                 author_woke: dict[str, Any] = {}
@@ -1754,6 +1855,11 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                 self.assertEqual(len(msgs_after_503), 1)
                 self.assertEqual(msgs_after_503[0]["target_role"], "author")
                 self.assertIn("Выбран вариант 2: 9100 (отдельный сокет)", msgs_after_503[0]["text"])
+
+                self.assertTrue(any(
+                    f"✅ Выбран вариант 2 · /p/{pid} · ход №1" in call["fields"].get("text", "")
+                    for call in mock_api.calls if call["method"] == "sendMessage"
+                ))
 
                 # Restarting inbound step picks up from 504 without re-running 503!
                 self.assertEqual(worker.run_inbound_step(poll_timeout_override=0), 1)
@@ -2446,6 +2552,22 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                 self.assertEqual(len(r3_msgs), 1)
                 self.assertIn("Выбран вариант 2: Option Beta", r3_msgs[0]["text"])
 
+                # The first question still accepts a reply after its board moved twice.
+                mock_api.push_updates([{
+                    "update_id": 802,
+                    "message": {
+                        "message_id": 802,
+                        "from": {"id": 555666, "is_bot": False},
+                        "chat": {"id": 555666, "type": "private"},
+                        "reply_to_message": {"message_id": mid1},
+                        "text": "Перенести на пятницу",
+                    },
+                }])
+                self.assertEqual(worker.run_inbound_step(poll_timeout_override=0), 1)
+                self.assertEqual(c.get_room(r1["room_id"])["operator_messages"][0]["text"], "Перенести на пятницу")
+                self.assertEqual(c.get_room(r2["room_id"])["operator_messages"], [])
+                self.assertEqual(c.get_room(r3["room_id"])["operator_messages"], r3_msgs)
+
                 # Verify HTML safety & full visibility with 8 x 280-char C++ `<vector>`/`<map>` options
                 # sharing a 271-char prefix AND with all fields filled with `&`!
                 cpp_prefix = ("C++ шаблоны <vector> и <map>. " * 10)[:271]
@@ -2481,6 +2603,7 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                     now_ts=now[0],
                 )
                 final_heavy = compose_finalized_old_message_html(heavy_hdr)
+                self.assertEqual(final_heavy, heavy_hdr)
                 for sample_html in (live_heavy, final_heavy):
                     self.assertLessEqual(_telegram_visible_len(sample_html), MAX_TELEGRAM_HTML_CHARS)
                     self.assertLessEqual(_telegram_visible_len(sample_html), 4096)
@@ -2488,7 +2611,7 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                     for k in range(1, 9):
                         self.assertIn(f"Режим №{k}", sample_html)
                     self.assertEqual(
-                        sample_html.count("<blockquote expandable>"),
+                        sample_html.count("<blockquote"),
                         sample_html.count("</blockquote>"),
                     )
                     self.assertEqual(sample_html.count("<b>"), sample_html.count("</b>"))
@@ -2952,9 +3075,10 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                 ][sends_before:]
                 self.assertTrue(any("одобрено ревьюером" in s.lower() for s in race_sends))
                 self.assertFalse(any("закрыто автором" in s.lower() for s in race_sends))
-                self.assertTrue(
-                    any("Concurrent Pickup Timeout Project" in s and "не подхвачено" in s.lower() for s in race_sends)
-                )
+                pickup_alerts = [body for body in race_sends if "не подтвердил начало работы" in body]
+                self.assertEqual(len(pickup_alerts), 1)
+                self.assertIn(f"/p/{p_tmo['project_id']}", pickup_alerts[0])
+                self.assertNotIn("progress", pickup_alerts[0])
                 self.assertIsNotNone(c.get_room(rid_tmo)["timeout_kind"])
             finally:
                 mock_api.close()
@@ -3511,9 +3635,9 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                 now_ts=10_000.0,
                 max_budget_chars=2000,
             )
-            self.assertIn("на ожидании: 1", board_idle_html)
-            self.assertIn("ждёт события на listen", board_idle_html)
-            self.assertNotIn("ждёт реакции: 1", board_idle_html)
+            self.assertIn("Ждут события", board_idle_html)
+            self.assertIn("Автор", board_idle_html)
+            self.assertNotIn("Ждут начала работы", board_idle_html)
 
             node_bin = shutil.which("node")
             if node_bin is not None:
@@ -4015,7 +4139,7 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
 
                 sent_texts = [x["fields"]["text"] for x in mock_api.calls if x["method"] == "sendMessage"]
                 self.assertEqual(len(sent_texts), 1)
-                self.assertNotIn("Нужен твой ответ", sent_texts[0])
+                self.assertNotIn("🙋 <b>Нужен ответ", sent_texts[0])
                 self.assertNotIn("SENTINEL_TURN_2_NORMAL_REVIEW_DETAILS", sent_texts[0])
                 self.assertFalse(
                     harness.store.has_telegram_question_target("777041", "-100441", rid_q, 1, "author")
@@ -4191,7 +4315,7 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
             numeric_reply_hint="↩️ <i>Ответь реплаем номером 1–8.</i>",
         )
         self.assertNotIn("номером 1–8", tiny_hdr)
-        self.assertIn("ответь реплаем своим текстом", tiny_hdr)
+        self.assertIn("ответь на это сообщение своим текстом", tiny_hdr)
 
     def test_relative_and_bare_telegram_bin_use_identical_executable_for_readiness_and_popen_and_superseded_opponent_timeout_skips(
         self,
