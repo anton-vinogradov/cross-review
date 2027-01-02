@@ -3822,6 +3822,7 @@ class ReviewStore:
                     options_json TEXT NOT NULL DEFAULT '[]',
                     recommendation TEXT NOT NULL DEFAULT '',
                     header_html TEXT NOT NULL DEFAULT '',
+                    reply_markup TEXT NOT NULL DEFAULT '',
                     is_deleted INTEGER NOT NULL DEFAULT 0,
                     needs_finalize INTEGER NOT NULL DEFAULT 0,
                     created_at REAL NOT NULL,
@@ -3956,6 +3957,8 @@ class ReviewStore:
                 conn.execute(
                     "ALTER TABLE telegram_message_targets ADD COLUMN needs_finalize INTEGER NOT NULL DEFAULT 0"
                 )
+            if "reply_markup" not in tg_target_cols:
+                conn.execute("ALTER TABLE telegram_message_targets ADD COLUMN reply_markup TEXT NOT NULL DEFAULT ''")
 
             room_cols = {
                 row["name"]
@@ -5105,6 +5108,27 @@ class ReviewStore:
             item["after_review_number"] = int(row["after_review_number"] or 0)
         return item
 
+    @staticmethod
+    def _operator_answer_for_turn(
+        conn: sqlite3.Connection,
+        room_id: str,
+        turn_seq: int,
+        target_role: str,
+    ) -> sqlite3.Row | None:
+        return conn.execute(
+            """
+            SELECT message_id, created_at, text, request_id
+            FROM operator_messages
+            WHERE room_id = ?
+              AND after_turn_seq = ?
+              AND COALESCE(message_kind, 'operator') = 'operator'
+              AND (CASE WHEN target_role = 'developer' THEN 'author' ELSE COALESCE(target_role, 'both') END) IN ('both', ?)
+            ORDER BY message_id DESC
+            LIMIT 1
+            """,
+            (room_id, turn_seq, target_role),
+        ).fetchone()
+
     def _build_room_view(
         self,
         conn: sqlite3.Connection,
@@ -5346,19 +5370,7 @@ class ReviewStore:
         operator_answer_at: float | None = None
         if room_row["ball"] in ("operator_dev", "operator_rev"):
             pause_owner_target = "author" if room_row["ball"] == "operator_dev" else "reviewer"
-            ans_row = conn.execute(
-                """
-                SELECT message_id, created_at
-                FROM operator_messages
-                WHERE room_id = ?
-                  AND after_turn_seq = ?
-                  AND COALESCE(message_kind, 'operator') = 'operator'
-                  AND (CASE WHEN target_role = 'developer' THEN 'author' ELSE COALESCE(target_role, 'both') END) IN ('both', ?)
-                ORDER BY message_id DESC
-                LIMIT 1
-                """,
-                (room_id, bound_turn_count, pause_owner_target),
-            ).fetchone()
+            ans_row = self._operator_answer_for_turn(conn, room_id, bound_turn_count, pause_owner_target)
             if ans_row is not None:
                 operator_answered = True
                 operator_answer_msg_id = int(ans_row["message_id"])
@@ -11916,6 +11928,7 @@ class ReviewStore:
                 "options": [str(x) for x in _safe_json_list(row["options_json"])],
                 "recommendation": str(row["recommendation"] or ""),
                 "header_html": str(row["header_html"] or ""),
+                "reply_markup": str(row["reply_markup"] or ""),
                 "is_deleted": bool(row["is_deleted"]) if "is_deleted" in keys else False,
                 "needs_finalize": bool(row["needs_finalize"]) if "needs_finalize" in keys else False,
                 "created_at": float(row["created_at"]),
@@ -12007,6 +12020,7 @@ class ReviewStore:
         rendered_hash: str,
         last_event_seq: int,
         header_html: str,
+        reply_markup: str = "",
         project_id: str | None = None,
         room_id: str | None = None,
         ask_turn_seq: int | None = None,
@@ -12030,8 +12044,8 @@ class ReviewStore:
                     INSERT OR REPLACE INTO telegram_message_targets (
                         bot_id, chat_id, message_id, target_kind, project_id, room_id,
                         ask_turn_seq, ask_role, options_json, recommendation, header_html,
-                        is_deleted, needs_finalize, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)
+                        reply_markup, is_deleted, needs_finalize, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)
                     """,
                     (
                         clean_bot,
@@ -12045,6 +12059,7 @@ class ReviewStore:
                         opts_json,
                         str(recommendation or ""),
                         str(header_html or ""),
+                        reply_markup,
                         now,
                     ),
                 )
@@ -12157,6 +12172,56 @@ class ReviewStore:
             finally:
                 conn.close()
 
+    def finished_telegram_questions(self, bot_id: str, chat_id: str) -> list[dict[str, Any]]:
+        """Find keyboards to retire, including answers received while the worker was offline."""
+        finished = []
+        with self._read_tx() as conn:
+            targets = conn.execute(
+                """
+                SELECT m.message_id, m.project_id, m.room_id, m.ask_turn_seq, m.ask_role,
+                       t.summary_primary, r.ball, r.turn_count, m.options_json
+                FROM telegram_message_targets m
+                JOIN rooms r ON r.room_id = m.room_id
+                JOIN turns t ON t.room_id = m.room_id AND t.seq = m.ask_turn_seq
+                WHERE m.bot_id = ? AND m.chat_id = ? AND m.target_kind = 'ask_operator'
+                  AND m.is_deleted = 0 AND m.reply_markup != '' AND m.reply_markup != '{"inline_keyboard":[]}'
+                """,
+                (bot_id, chat_id),
+            )
+            for target in targets:
+                role = target["ask_role"]
+                seq = target["ask_turn_seq"]
+                answer = self._operator_answer_for_turn(conn, target["room_id"], seq, role)
+                expected_ball = "operator_dev" if role == "author" else "operator_rev"
+                if not answer and target["turn_count"] == seq and target["ball"] == expected_ball:
+                    continue
+                choice = None
+                choice_text = ""
+                if answer and str(answer["request_id"]).startswith(f"tg-upd-{bot_id}-"):
+                    for index, option in enumerate(_safe_json_list(target["options_json"]), 1):
+                        if answer["text"].split("\n", 1)[0] == f"Выбран вариант {index}: {option}":
+                            choice, choice_text = index, option
+                            break
+                finished.append(dict(target, answered=bool(answer), choice=choice, choice_text=choice_text))
+        return finished
+
+    def retire_telegram_keyboard(self, bot_id: str, chat_id: str, message_id: int, header_html: str) -> None:
+        # A previous message needs a retryable edit. The live board picks up its header on refresh.
+        with self._cond:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    UPDATE telegram_message_targets
+                    SET reply_markup = '{"inline_keyboard":[]}', header_html = ?, needs_finalize = 1
+                    WHERE bot_id = ? AND chat_id = ? AND message_id = ? AND target_kind = 'ask_operator'
+                    """,
+                    (header_html, bot_id, chat_id, message_id),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
     def list_telegram_unfinalized_targets(
         self,
         bot_id: str,
@@ -12167,7 +12232,7 @@ class ReviewStore:
         clean_chat = str(chat_id).strip()
         with self._read_tx() as conn:
             st_row = conn.execute(
-                "SELECT pending_finalize_message_id, active_message_id FROM telegram_bot_state WHERE bot_id = ?",
+                "SELECT chat_id, pending_finalize_message_id, active_message_id FROM telegram_bot_state WHERE bot_id = ?",
                 (clean_bot,),
             ).fetchone()
             eff_excl = (
@@ -12181,7 +12246,7 @@ class ReviewStore:
             )
             rows = conn.execute(
                 """
-                SELECT message_id, header_html
+                SELECT message_id, header_html, reply_markup
                 FROM telegram_message_targets
                 WHERE bot_id = ?
                   AND chat_id = ?
@@ -12193,12 +12258,13 @@ class ReviewStore:
                 (clean_bot, clean_chat, eff_excl),
             ).fetchall()
             out = [
-                {"message_id": int(r["message_id"]), "header_html": str(r["header_html"] or "")}
+                {"message_id": int(r["message_id"]), "header_html": r["header_html"], "reply_markup": r["reply_markup"]}
                 for r in rows
             ]
             seen_ids = {item["message_id"] for item in out}
             if (
                 st_row is not None
+                and str(st_row["chat_id"]) == clean_chat
                 and st_row["pending_finalize_message_id"] is not None
                 and int(st_row["pending_finalize_message_id"]) != eff_excl
                 and int(st_row["pending_finalize_message_id"]) not in seen_ids
@@ -12206,7 +12272,7 @@ class ReviewStore:
                 legacy_mid = int(st_row["pending_finalize_message_id"])
                 l_row = conn.execute(
                     """
-                    SELECT header_html, COALESCE(is_deleted, 0) AS del_flag
+                    SELECT header_html, reply_markup, COALESCE(is_deleted, 0) AS del_flag
                     FROM telegram_message_targets
                     WHERE bot_id = ? AND chat_id = ? AND message_id = ?
                     """,
@@ -12217,6 +12283,7 @@ class ReviewStore:
                         {
                             "message_id": legacy_mid,
                             "header_html": str(l_row["header_html"] or "") if l_row is not None else "",
+                            "reply_markup": str(l_row["reply_markup"] or "") if l_row is not None else "",
                         }
                     )
             return out
@@ -12254,9 +12321,9 @@ class ReviewStore:
                             ELSE pending_finalize_message_id
                         END,
                         updated_at = ?
-                    WHERE bot_id = ?
+                    WHERE bot_id = ? AND chat_id = ?
                     """,
-                    (mid_int, now, clean_bot),
+                    (mid_int, now, clean_bot, clean_chat),
                 )
                 conn.execute("COMMIT")
             except Exception:
@@ -12453,6 +12520,19 @@ class ReviewStore:
             finally:
                 conn.close()
 
+    @staticmethod
+    def _telegram_button_exists(reply_markup: str, data: str) -> bool:
+        try:
+            markup = json.loads(reply_markup)
+        except (ValueError, TypeError):
+            return False
+        rows = markup.get("inline_keyboard") if isinstance(markup, dict) else None
+        return isinstance(rows, list) and any(
+            isinstance(button, dict) and button.get("callback_data") == data
+            for row in rows if isinstance(row, list)
+            for button in row
+        )
+
     def process_telegram_inbound_update(
         self,
         *,
@@ -12586,6 +12666,19 @@ class ReviewStore:
                         ctitle = f"{ctitle} (@{uname})".strip()
                     return cid, ctype, ctitle or cid
 
+                callback = update_obj.get("callback_query")
+                if "callback_query" in update_obj:
+                    if (
+                        not isinstance(callback, Mapping)
+                        or not isinstance(callback.get("message"), Mapping)
+                        or not callback.get("id")
+                        or any(k in update_obj for k in ("message", "channel_post", "my_chat_member"))
+                    ):
+                        _advance_offset_in_tx()
+                        conn.execute("COMMIT")
+                        return {"status": "ignored_non_message", "update_id": upd_int}
+                    msg_obj = callback["message"]
+
                 # 1. Handle my_chat_member updates (candidate recording when unbound, or owner-authenticated channel migration).
                 if not isinstance(msg_obj, Mapping):
                     mcm_obj = update_obj.get("my_chat_member")
@@ -12635,14 +12728,45 @@ class ReviewStore:
                     conn.execute("COMMIT")
                     return {"status": "ignored_non_message", "update_id": upd_int}
 
-                sender_uid, sender_label = _extract_human_sender(msg_obj)
+                sender_uid, sender_label = _extract_human_sender(callback if callback is not None else msg_obj)
                 incoming_username = (
                     str(chat_obj.get("username") or "").strip()
                     if isinstance(chat_obj, Mapping)
                     else ""
                 )
-                raw_text = msg_obj.get("text")
-                trimmed_text = raw_text.strip() if isinstance(raw_text, str) else ""
+                if callback is not None:
+                    # The sender of a callback is the person who tapped. The attached message belongs to the bot.
+                    source = msg_obj.get("from")
+                    card_id = msg_obj.get("message_id")
+                    if (
+                        not eff_allowed
+                        or not cur_owner
+                        or sender_uid != cur_owner
+                        or incoming_chat_type != "private"
+                        or incoming_chat_id != cur_owner
+                        or type(card_id) is not int
+                        or not 0 < card_id < 2**63
+                        or not isinstance(source, Mapping)
+                        or str(source.get("id")) != clean_bot
+                        or not source.get("is_bot")
+                    ):
+                        _advance_offset_in_tx()
+                        conn.execute("COMMIT")
+                        return {"status": "ignored_unauthorized", "update_id": upd_int}
+                    callback_data = callback.get("data")
+                    if (
+                        not isinstance(callback_data, str)
+                        or len(callback_data) > 64
+                        or not re.fullmatch(r"xr:[A-Za-z0-9._-]+:[1-9][0-9]*:[1-9]", callback_data)
+                    ):
+                        _advance_offset_in_tx()
+                        conn.execute("COMMIT")
+                        return {"status": "invalid_option_index", "update_id": upd_int}
+                    # Only the validated digit can enter reply parsing. Never process the card's text as a command.
+                    trimmed_text = callback_data[-1]
+                else:
+                    raw_text = msg_obj.get("text")
+                    trimmed_text = raw_text.strip() if isinstance(raw_text, str) else ""
 
                 # 2. Trusted one-time `/bind <code>` pairing from Web UI / local CLI.
                 m_bind = re.match(
@@ -12844,7 +12968,7 @@ class ReviewStore:
                     conn.execute("COMMIT")
                     return {"status": "ignored_unauthorized", "update_id": upd_int}
 
-                reply_obj = msg_obj.get("reply_to_message")
+                reply_obj = msg_obj if callback is not None else msg_obj.get("reply_to_message")
                 if not isinstance(reply_obj, Mapping) or reply_obj.get("message_id") is None:
                     _advance_offset_in_tx()
                     conn.execute("COMMIT")
@@ -12857,7 +12981,7 @@ class ReviewStore:
 
                 reply_msg_id = int(reply_obj["message_id"])
                 target_lookup_chats = [incoming_chat_id]
-                if chat_matches_publish and eff_allowed not in target_lookup_chats:
+                if callback is None and chat_matches_publish and eff_allowed not in target_lookup_chats:
                     target_lookup_chats.append(eff_allowed)
                 trow = None
                 for cand_tchat in target_lookup_chats:
@@ -12875,6 +12999,7 @@ class ReviewStore:
                     or str(trow["target_kind"]) != "ask_operator"
                     or not trow["room_id"]
                     or trow["ask_turn_seq"] is None
+                    or (callback is not None and (trow["is_deleted"] or trow["ask_role"] not in ROLE_CHOICES))
                 ):
                     _advance_offset_in_tx()
                     conn.execute("COMMIT")
@@ -12937,6 +13062,13 @@ class ReviewStore:
                 if (
                     str(r_row["ball"]) != expected_pause_ball
                     or int(r_row["turn_count"]) != ask_turn_seq
+                    or (
+                        callback is not None
+                        and (
+                            callback_data != f"xr:{bound_room_id}:{ask_turn_seq}:{trimmed_text}"
+                            or bound_proj_id != eff_proj_id
+                        )
+                    )
                 ):
                     _advance_offset_in_tx()
                     conn.execute("COMMIT")
@@ -12951,6 +13083,26 @@ class ReviewStore:
                     }
 
                 saved_options = [str(x) for x in _safe_json_list(trow["options_json"])]
+                if callback is not None:
+                    # Serialize taps with all other operator replies. A deliberate text reply can still add a note.
+                    if self._operator_answer_for_turn(conn, bound_room_id, ask_turn_seq, target_role_out) is not None:
+                        _advance_offset_in_tx()
+                        conn.execute("COMMIT")
+                        return {
+                            "status": "already_answered",
+                            "update_id": upd_int,
+                            "ask_turn_seq": ask_turn_seq,
+                            "room_id": bound_room_id,
+                            "project_id": eff_proj_id,
+                            "reply_chat_id": incoming_chat_id,
+                            "reply_to_incoming_id": reply_msg_id,
+                        }
+                    if not 2 <= len(saved_options) <= MAX_ASK_OPTIONS or not self._telegram_button_exists(
+                        trow["reply_markup"], callback_data
+                    ):
+                        _advance_offset_in_tx()
+                        conn.execute("COMMIT")
+                        return {"status": "invalid_option_index", "update_id": upd_int, "max_option": len(saved_options)}
                 resolved_text = trimmed_text
                 selected_option_idx: int | None = None
                 if saved_options:

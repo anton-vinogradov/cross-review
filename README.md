@@ -167,10 +167,12 @@ The bot uses [telegram.sh](https://github.com/anton-vinogradov/telegram.sh) to s
 
 **Reply from your phone**
 
-1. Find the “🙋 Нужен ответ” message and check the project name. Short choices are visible immediately. Expand longer lists and details before choosing.
-2. Swipe that message or select **Reply**. For a channel board, open the question in your private chat with the bot. Only the confirmed owner can reply.
-3. Send `2` to choose the second option, `2) after 18:00` to include a comment, or write your own answer. The bot attaches it to the question and notifies the model. Check the project or session path and turn number in the confirmation.
+1. Open the “🙋 Нужен ответ” message in your private chat with the bot and check the project name. If the board is in a channel, the bot sends the question to the owner privately. Only the confirmed owner can reply.
+2. Read the question and recommendation. If a button label is shortened, expand the list of options. **Tapping a button submits the decision immediately.** The bot removes the buttons and shows your choice. Tapping twice records only one answer.
+3. To write your own answer or include a comment, swipe the question or select **Reply**. Send text, an option number (`2`), or a number with a comment (`2) after 18:00`). You can add a note while the question is open.
 4. If the question has closed, the bot rejects the reply. Send `/status` to see open tasks, then find the current question in the chat.
+
+Buttons require `telegram.sh` 0.14 with support for `-K`, `-Q` and `callback_query`. For manual installs, upgrade the script before the service. The owner sees buttons in private chat for 2–8 options. If short labels coincide or callback data would exceed 64 bytes, use **Reply** with a number or text.
 
 **Read the board**
 

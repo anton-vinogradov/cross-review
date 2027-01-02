@@ -184,7 +184,11 @@ class _MockTelegramBotBackend:
                     return code_u, err_u
                 offset_raw = (fields.get("offset") or "0").strip()
                 offset = int(offset_raw) if offset_raw.lstrip("-").isdigit() else 0
-                visible = [u for u in d["updates"] if int(u["update_id"]) >= offset]
+                allowed = json.loads(fields.get("allowed_updates") or "[]")
+                visible = [
+                    u for u in d["updates"]
+                    if int(u["update_id"]) >= offset and (not allowed or any(kind in u for kind in allowed))
+                ]
                 d["updates"] = visible
                 return 200, {"ok": True, "result": list(visible)}
             if api_method == "sendMessage":
@@ -244,7 +248,7 @@ class _MockTelegramBotBackend:
                         },
                     },
                 )
-            if api_method == "setMyProfilePhoto":
+            if api_method in ("setMyProfilePhoto", "answerCallbackQuery"):
                 return 200, {"ok": True, "result": True}
             if api_method == "setChatPhoto":
                 if d.get("fail_chat_photo"):
@@ -376,6 +380,8 @@ def _write_file_ipc_telegram_cli(tmp_dir: Path, state_file: Path, lock_file: Pat
         updates_offset = ""
         updates_timeout = ""
         avatar_file = ""
+        reply_markup = ""
+        callback_id = ""
         pos = []
 
         argv = sys.argv[1:]
@@ -404,6 +410,13 @@ def _write_file_ipc_telegram_cli(tmp_dir: Path, state_file: Path, lock_file: Pat
                 updates_timeout = argv[i + 1]; i += 2
             elif a == "-A":
                 avatar_file = argv[i + 1]; i += 2
+            elif a == "-K":
+                reply_markup = argv[i + 1]; i += 2
+            elif a == "-Q":
+                callback_id = argv[i + 1]; i += 2
+            elif a == "--":
+                pos.extend(argv[i + 1:])
+                break
             else:
                 pos.append(a); i += 1
 
@@ -519,9 +532,17 @@ def _write_file_ipc_telegram_cli(tmp_dir: Path, state_file: Path, lock_file: Pat
             sys.exit(0)
 
         text = sys.stdin.read() if (not pos or pos == ["-"]) else " ".join(pos)
+        if callback_id:
+            f = {{"callback_query_id": callback_id}}
+            if text:
+                f["text"] = text
+            code, data = call_api("answerCallbackQuery", f)
+            sys.exit(0 if data.get("ok") else 1)
         if edit_target:
             cid, mid = edit_target.rsplit(":", 1)
             f = {{"chat_id": cid, "message_id": mid, "text": text}}
+            if reply_markup:
+                f["reply_markup"] = reply_markup
             if parse_mode:
                 f["parse_mode"] = parse_mode
             code, data = call_api("editMessageText", f)
@@ -542,6 +563,8 @@ def _write_file_ipc_telegram_cli(tmp_dir: Path, state_file: Path, lock_file: Pat
             sys.exit(1)
         cid = chats[0]
         f = {{"chat_id": cid, "text": text}}
+        if reply_markup:
+            f["reply_markup"] = reply_markup
         if parse_mode:
             f["parse_mode"] = parse_mode
         if disable_notif:
@@ -558,6 +581,158 @@ def _write_file_ipc_telegram_cli(tmp_dir: Path, state_file: Path, lock_file: Pat
     stub_path.write_text(stub_code, encoding="utf-8")
     stub_path.chmod(0o755)
     return stub_path
+
+
+class TelegramDecisionButtonTest(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        tmp = Path(temp.name)
+        self.api = _MockTelegramBotBackend(tmp)
+        self.addCleanup(self.api.close)
+        self.harness = SwappableServerHarness(tmp / "buttons.db")
+        self.addCleanup(self.harness.close)
+        self.client = self.harness.client()
+        conf = tmp / "telegram.conf"
+        conf.write_text(
+            'TELEGRAM_TOKEN="777050:SYNTHETIC_TOK_BUTTONS"\n'
+            'TELEGRAM_CHAT="555050"\n'
+            + self.api.extra_conf_lines(),
+            encoding="utf-8",
+        )
+        self.worker = TelegramStatusWorker(
+            self.harness.store, config_path=conf, telegram_bin=self.api.cli_bin,
+            min_edit_interval_sec=0, poll_timeout_sec=0,
+        )
+
+    def _ask(self, room_id: str) -> int:
+        self.client.create_room(
+            room_id=room_id, title="Отчёт за неделю",
+            initial_turn={
+                "action": "ask_operator",
+                "summary_primary": "Какие данные включить?",
+                "summary_next": "Подготовлю отчёт.",
+                "options": ["Итоги", "Итоги и графики"],
+            },
+        )
+        self.assertTrue(self.worker.run_outbound_step())
+        state = self.harness.store.get_or_init_telegram_bot_state("777050")
+        return int(state["active_message_id"])
+
+    @staticmethod
+    def _tap(update_id: int, mid: int, data: str, *, sender: int = 555050) -> dict[str, Any]:
+        return {
+            "update_id": update_id,
+            "callback_query": {
+                "id": str(update_id),
+                "from": {"id": sender, "is_bot": False},
+                "message": {
+                    "message_id": mid,
+                    "date": 1_700_000_000,
+                    "from": {"id": 777050, "is_bot": True},
+                    "chat": {"id": 555050, "type": "private"},
+                },
+                "data": data,
+            },
+        }
+
+    def _reply(self, update_id: int, mid: int, text: str) -> None:
+        self.api.push_updates([{
+            "update_id": update_id,
+            "message": {
+                "message_id": 200 + update_id,
+                "from": {"id": 555050, "is_bot": False},
+                "chat": {"id": 555050, "type": "private"},
+                "reply_to_message": {"message_id": mid},
+                "text": text,
+            },
+        }])
+        self.assertEqual(self.worker.run_inbound_step(), 1)
+
+    def _calls(self, method: str) -> list[dict[str, str]]:
+        return [call["fields"] for call in self.api.calls if call["method"] == method]
+
+    def test_board_refresh_preserves_the_buttons_on_an_open_question(self) -> None:
+        mid = self._ask("report")
+        keyboard = json.loads(self._calls("sendMessage")[-1]["reply_markup"])["inline_keyboard"]
+        self.assertEqual([[b["callback_data"] for b in row] for row in keyboard], [
+            ["xr:report:1:1"], ["xr:report:1:2"],
+        ])
+        self.assertIn("Итоги и графики", keyboard[1][0]["text"])
+        self.client.create_project(title="Обновление", goal="Обновить отчёт", remaining_items=["Отчёт"])
+        self.assertTrue(self.worker.run_outbound_step())
+        edit = self._calls("editMessageText")[-1]
+        self.assertEqual(int(edit["message_id"]), mid)
+        self.assertEqual(json.loads(edit["reply_markup"])["inline_keyboard"], keyboard)
+
+    def test_long_room_id_uses_reply_when_button_data_exceeds_64_bytes(self) -> None:
+        self._ask("a" * 64)
+        fields = self._calls("sendMessage")[-1]
+        self.assertNotIn("reply_markup", fields)
+        self.assertIn("номером 1–2", fields["text"])
+
+    def test_rejected_taps_are_acknowledged_without_answering_either_question(self) -> None:
+        first = self._ask("first")
+        second = self._ask("second")
+        self.api.push_updates([
+            self._tap(1, first, "xr:first:1:1", sender=555051),
+            self._tap(2, second, "xr:first:1:1"),
+            self._tap(3, first, "xr:first:2:1"),
+            self._tap(4, first, "xr:first:1:3"),
+        ])
+        self.assertEqual(self.worker.run_inbound_step(), 4)
+        self.assertEqual(self.client.get_room("first")["operator_messages"], [])
+        self.assertEqual(self.client.get_room("second")["operator_messages"], [])
+        self.assertCountEqual(
+            [call["callback_query_id"] for call in self._calls("answerCallbackQuery")],
+            ["1", "2", "3", "4"],
+        )
+
+    def test_double_tap_records_only_the_first_choice(self) -> None:
+        mid = self._ask("report")
+        self.api.push_updates([self._tap(1, mid, "xr:report:1:2"), self._tap(2, mid, "xr:report:1:1")])
+        self.assertEqual(self.worker.run_inbound_step(), 2)
+        room = self.client.get_room("report")
+        self.assertTrue(room["operator_answered"])
+        self.assertEqual([msg["text"] for msg in room["operator_messages"]], ["Выбран вариант 2: Итоги и графики"])
+        self.assertEqual([call["callback_query_id"] for call in self._calls("answerCallbackQuery")], ["1", "2"])
+
+    def test_button_choice_removes_keyboard_but_keeps_reply_open_for_comments(self) -> None:
+        mid = self._ask("report")
+        self.api.push_updates([self._tap(1, mid, "xr:report:1:2")])
+        self.assertEqual(self.worker.run_inbound_step(), 1)
+        self.worker.run_outbound_step()
+        edit = self._calls("editMessageText")[-1]
+        self.assertEqual(int(edit["message_id"]), mid)
+        self.assertEqual(json.loads(edit["reply_markup"])["inline_keyboard"], [])
+        self.assertIn("Выбран вариант 2", edit["text"])
+        self.assertIn("Итоги и графики", edit["text"])
+        self.assertNotIn("Нажми", edit["text"])
+
+        self._reply(2, mid, "За последние семь дней")
+        messages = self.client.get_room("report")["operator_messages"]
+        self.assertEqual(
+            [msg["text"] for msg in messages],
+            ["Выбран вариант 2: Итоги и графики", "За последние семь дней"],
+        )
+
+    def test_reply_to_previous_question_clears_its_buttons_and_rejects_a_late_tap(self) -> None:
+        first = self._ask("first")
+        self._ask("second")
+        before = self._calls("editMessageText")[-1]
+        self.assertEqual(int(before["message_id"]), first)
+        self.assertTrue(json.loads(before["reply_markup"])["inline_keyboard"])
+        self._reply(1, first, "1) Только за пятницу")
+        self.worker.run_outbound_step()
+        edits = [edit for edit in self._calls("editMessageText") if int(edit["message_id"]) == first]
+        self.assertEqual(json.loads(edits[-1]["reply_markup"])["inline_keyboard"], [])
+        self.assertIn("Выбран вариант 1", edits[-1]["text"])
+        self.api.push_updates([self._tap(2, first, "xr:first:1:2")])
+        self.assertEqual(self.worker.run_inbound_step(), 1)
+        messages = self.client.get_room("first")["operator_messages"]
+        self.assertEqual(len(messages), 1)
+        self.assertIn("Только за пятницу", messages[0]["text"])
+        self.assertEqual(self.client.get_room("second")["operator_messages"], [])
 
 
 class TelegramAndHonestStatusTest(unittest.TestCase):
@@ -1375,6 +1550,8 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                 ]
                 self.assertEqual(len(chan_q_sends), 1)
                 self.assertEqual(len(dm_q_sends), 1)
+                self.assertNotIn("reply_markup", chan_q_sends[0]["fields"])
+                self.assertTrue(json.loads(dm_q_sends[0]["fields"]["reply_markup"])["inline_keyboard"])
 
                 chan_active_mid = int(
                     harness.store.get_or_init_telegram_bot_state("777001")["active_message_id"]
@@ -1407,6 +1584,15 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                 q_msgs = c.get_room(q_rid)["operator_messages"]
                 self.assertEqual(len(q_msgs), 1)
                 self.assertIn("Оставить канал + ЛС", q_msgs[0]["text"])
+                worker.run_outbound_step(ignore_debounce=True)
+                dm_edits = [
+                    call["fields"] for call in mock_api.calls
+                    if call["method"] == "editMessageText"
+                    and call["fields"].get("chat_id") == "555111"
+                    and call["fields"].get("message_id") == str(dm_q_mid)
+                ]
+                self.assertEqual(json.loads(dm_edits[-1]["reply_markup"])["inline_keyboard"], [])
+                self.assertIn("Выбран вариант 1", dm_edits[-1]["text"])
 
                 # 5) Web UI POST /api/telegram/bind can switch destination chat and persists across store reopen.
                 bind_body = json.dumps({"chat_id": "-100777888", "owner_user_id": "555111"}).encode("utf-8")
@@ -1747,8 +1933,9 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                     for x in mock_api.calls
                     if x["method"] == "sendMessage"
                 ][-1]
-                self.assertIn("<blockquote>1) 9090 (стандартный)\n2) 9100 (отдельный сокет)</blockquote>", sent_html)
-                self.assertIn("ответь номером 1–2 или своим текстом", sent_html)
+                self.assertNotIn("1) 9090 (стандартный)", sent_html)
+                self.assertIn("Нажми", sent_html)
+                self.assertIn("своим текстом", sent_html)
 
                 # Start author SSE listener waiting for Telegram answer.
                 author_woke: dict[str, Any] = {}
@@ -1971,6 +2158,13 @@ class TelegramAndHonestStatusTest(unittest.TestCase):
                 grp_q_mid = int(
                     harness.store.get_or_init_telegram_bot_state("777003")["active_message_id"]
                 )
+                group_questions = [
+                    call["fields"] for call in mock_api.calls
+                    if call["method"] == "sendMessage" and call["fields"]["chat_id"] == "-100444555"
+                    and "Включить строгий режим?" in call["fields"]["text"]
+                ]
+                self.assertEqual(len(group_questions), 1)
+                self.assertNotIn("reply_markup", group_questions[0])
                 mock_api.push_updates(
                     [
                         {

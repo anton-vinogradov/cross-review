@@ -445,6 +445,47 @@ def _build_ask_header_within_budget(
     return best_o
 
 
+def _decision_keyboard(
+    room_id: str | None,
+    turn_seq: int | None,
+    turn: Mapping[str, Any] | None,
+) -> str:
+    """Return no buttons when the callback or the choice labels cannot fit unambiguously."""
+    if not room_id or not turn_seq or not turn:
+        return ""
+    options = turn.get("options") or []
+    if not 2 <= len(options) <= 8:
+        return ""
+    labels = _shorten_options_preserving_differences(options, 32)
+    if len(set(labels)) != len(options):
+        return ""
+    recommendation = str(turn.get("recommendation") or "").strip()
+    rows = []
+    for index, label in enumerate(labels, 1):
+        data = f"xr:{room_id}:{turn_seq}:{index}"
+        if len(data.encode("utf-8")) > 64:
+            return ""
+        preferred = recommendation == options[index - 1] or recommendation.lower() == f"вариант {index}"
+        text = f"{'⭐ ' if preferred else ''}{index} · {label}"
+        rows.append([{"text": text, "callback_data": data}])
+    return json.dumps({"inline_keyboard": rows}, ensure_ascii=False, separators=(",", ":"))
+
+
+def _decision_receipt(question: Mapping[str, Any], base_url: str) -> str:
+    path = f"/p/{question['project_id']}" if question.get("project_id") else f"/r/{question['room_id']}"
+    if question.get("choice"):
+        result = f"✅ Выбран вариант {question['choice']}"
+    elif question.get("answered"):
+        result = "✅ Ответ записан"
+    else:
+        result = "Вопрос закрыт"
+    summary = _esc(_trim_plain(question["summary_primary"], 240))
+    receipt = f"<b>{result}</b> · {_link_html(base_url, path)} · ход №{question['ask_turn_seq']}\n{summary}"
+    if question.get("choice_text"):
+        receipt += f"\n<blockquote>{_esc(question['choice_text'])}</blockquote>"
+    return receipt
+
+
 def render_alert_header_html(
     *,
     alert_kind: str,
@@ -455,6 +496,7 @@ def render_alert_header_html(
     turn: Mapping[str, Any] | None = None,
     reply_via_owner_dm: bool = False,
     owner_dm_unavailable: bool = False,
+    has_buttons: bool = False,
 ) -> tuple[str, list[str], str]:
     """Render permanent event header HTML (<= MAX_HEADER_HTML_CHARS, balanced tags) + full un-truncated options."""
     proj_id = (
@@ -525,15 +567,19 @@ def render_alert_header_html(
             outer_lines.append(
                 "↩️ <i>Чтобы отвечать с телефона, открой личный диалог с ботом (/start) — либо ответь в веб-панели.</i>"
             )
+        elif has_buttons:
+            numeric_hint_line = "👇 <i>Нажми кнопку внизу или ответь на это сообщение своим текстом.</i>"
         elif full_options:
             numbers = f"1–{len(full_options)}" if len(full_options) > 1 else "1"
             numeric_hint_line = f"↩️ <i>Смахни это сообщение и ответь номером {numbers} или своим текстом.</i>"
         else:
             outer_lines.append("↩️ <i>Смахни это сообщение и напиши ответ.</i>")
 
+        # A short label already appears in full on its button. Longer options need the full list too.
+        buttons_show_choices = has_buttons and all(len(o) <= 24 for o in full_options)
         header_out = _build_ask_header_within_budget(
             outer_lines=outer_lines,
-            full_options=full_options,
+            full_options=[] if buttons_show_choices else full_options,
             raw_details=raw_details,
             after_answer_hint=(next_hint if recommendation and next_hint not in (q_summary, recommendation) else ""),
             max_visible_chars=MAX_HEADER_HTML_CHARS,
@@ -650,6 +696,7 @@ def render_live_board_section_html(
     now_ts: float,
     max_budget_chars: int,
     include_clock_footer: bool = True,
+    collapse_board: bool = False,
 ) -> tuple[str, str]:
     """Group live tasks by state. Only visible changes other than the clock trigger an edit."""
     standalone = [r for r in rooms if not r.get("project_id")]
@@ -703,11 +750,14 @@ def render_live_board_section_html(
         if visible:
             tag = "blockquote expandable" if len(visible) > 5 else "blockquote"
             lines = "\n".join(visible)
-            blocks.append(f"<{tag}>{heading}\n{lines}</blockquote>")
+            section = f"{heading}\n{lines}"
+            blocks.append(section if collapse_board else f"<{tag}>{section}</blockquote>")
         if len(visible) < len(rows):
             break
 
     body = "\n\n".join(blocks)
+    if collapse_board and body:
+        body = f"<blockquote expandable>{body}</blockquote>"
     if remaining:
         body += f"\n<i>Ещё в веб-панели · {remaining}</i>"
     return body + footer, hashlib.sha256(body.encode("utf-8")).hexdigest()
@@ -720,6 +770,7 @@ def compose_full_telegram_html(
     rooms: list[dict[str, Any]],
     base_url: str,
     now_ts: float,
+    collapse_board: bool = False,
 ) -> tuple[str, str]:
     budget = max(550, MAX_TELEGRAM_HTML_CHARS - _telegram_visible_len(header_html) - 4)
     board_html, sem_board_hash = render_live_board_section_html(
@@ -729,6 +780,7 @@ def compose_full_telegram_html(
         now_ts=now_ts,
         max_budget_chars=budget,
         include_clock_footer=True,
+        collapse_board=collapse_board,
     )
     full_html = f"{header_html}\n\n{board_html}"
     combined_sem_hash = hashlib.sha256(
@@ -1109,6 +1161,7 @@ class TelegramStatusWorker:
         html_body: str,
         *,
         silent: bool = False,
+        reply_markup: str = "",
     ) -> tuple[int | None, CliCallResult]:
         cmd = [
             self._cli_executable_arg(),
@@ -1122,6 +1175,8 @@ class TelegramStatusWorker:
         ]
         if silent:
             cmd.append("-N")
+        if reply_markup:
+            cmd.extend(["-K", reply_markup])
         cmd.append("-")
         res = self._cli_runner(cmd, html_body, 25.0)
         if res.returncode != 0:
@@ -1136,6 +1191,7 @@ class TelegramStatusWorker:
         chat_id: str,
         message_id: int,
         html_body: str,
+        reply_markup: str = "",
     ) -> CliCallResult:
         cmd = [
             self._cli_executable_arg(),
@@ -1146,8 +1202,10 @@ class TelegramStatusWorker:
             "-I",
             "-H",
             "-D",
-            "-",
         ]
+        if reply_markup:
+            cmd.extend(["-K", reply_markup])
+        cmd.append("-")
         return self._cli_runner(cmd, html_body, 25.0)
 
     def _finalize_previous_boards_if_needed(
@@ -1155,6 +1213,8 @@ class TelegramStatusWorker:
         meta: TelegramConfigMeta,
         chat_id: str,
         active_message_id: int | None,
+        *,
+        owner_dm: bool = False,
     ) -> None:
         pending = self.store.list_telegram_unfinalized_targets(
             meta.bot_id,
@@ -1165,7 +1225,7 @@ class TelegramStatusWorker:
             prev_mid = int(item["message_id"])
             prev_header = str(item.get("header_html") or "") or "📡 <b>Cross-Review</b>"
             final_html = compose_finalized_old_message_html(prev_header)
-            res = self._edit_html_message(chat_id, prev_mid, final_html)
+            res = self._edit_html_message(chat_id, prev_mid, final_html, item["reply_markup"])
             if res.returncode == 0:
                 self.store.mark_telegram_target_finalized(
                     meta.bot_id,
@@ -1187,6 +1247,9 @@ class TelegramStatusWorker:
                     _format_cli_error_diag(res),
                 )
                 err_low = (res.stderr or "").lower()
+                if owner_dm:
+                    self._record_dm_failure(chat_id, res.stderr)
+                    break
                 if (
                     _extract_retry_after_sec(res.stderr) > 0
                     or "telegram error 429" in err_low
@@ -1363,6 +1426,7 @@ class TelegramStatusWorker:
             return True, False
         if self._is_dm_backed_off(owner_user_id):
             return False, False
+        markup = _decision_keyboard(q_rid, ask_turn_seq, turn_ctx)
         dm_header, q_opts, q_rec = render_alert_header_html(
             alert_kind="ask_operator",
             base_url=base_url,
@@ -1370,9 +1434,9 @@ class TelegramStatusWorker:
             project=project_ctx,
             room=room_ctx,
             turn=turn_ctx,
-            reply_via_owner_dm=False,
+            has_buttons=bool(markup),
         )
-        dm_mid, dm_res = self._send_new_html_message(owner_user_id, dm_header)
+        dm_mid, dm_res = self._send_new_html_message(owner_user_id, dm_header, reply_markup=markup)
         if dm_mid is None:
             LOGGER.warning(
                 "telegram_owner_dm_question_failed owner_id=%s %s",
@@ -1395,6 +1459,7 @@ class TelegramStatusWorker:
             rendered_hash="",
             last_event_seq=cursor_seq,
             header_html=dm_header,
+            reply_markup=markup,
             project_id=ev_pid,
             room_id=q_rid,
             ask_turn_seq=ask_turn_seq,
@@ -1443,6 +1508,15 @@ class TelegramStatusWorker:
         # Materialize due pickup/opponent timeouts before snapshotting so stall vs pickup alerts stay deterministic.
         self.store.check_expired_opponent_timeouts()
 
+        base_url = (self._base_url_provider() or "").strip()
+        if owner_uid:
+            for question in self.store.finished_telegram_questions(meta.bot_id, owner_uid):
+                self.store.retire_telegram_keyboard(
+                    meta.bot_id, owner_uid, question["message_id"], _decision_receipt(question, base_url)
+                )
+            if owner_uid != chat_id and not self._is_dm_backed_off(owner_uid):
+                self._finalize_previous_boards_if_needed(meta, owner_uid, -1, owner_dm=True)
+
         self._finalize_previous_boards_if_needed(
             meta,
             chat_id,
@@ -1459,7 +1533,6 @@ class TelegramStatusWorker:
             self.wake()
             return False
 
-        base_url = (self._base_url_provider() or "").strip()
         snap_seq, rooms, projects = self.store.list_dashboard_snapshot()
         now_ts = self.store._clock()
         proj_by_id = {str(p["project_id"]): p for p in projects}
@@ -1571,6 +1644,7 @@ class TelegramStatusWorker:
                         elif is_non_private_board and not owner_uid:
                             dm_unavailable = True
 
+                    markup = _decision_keyboard(ev_rid, ask_seq, turn_ctx) if chat_id == owner_uid else ""
                     header_html, q_opts, q_rec = render_alert_header_html(
                         alert_kind=alert_kind,
                         base_url=base_url,
@@ -1580,9 +1654,11 @@ class TelegramStatusWorker:
                         turn=turn_ctx,
                         reply_via_owner_dm=dm_ready,
                         owner_dm_unavailable=dm_unavailable,
+                        has_buttons=bool(markup),
                     )
                     full_html, sem_hash = compose_full_telegram_html(
                         header_html=header_html,
+                        collapse_board=bool(markup),
                         projects=projects,
                         rooms=rooms,
                         base_url=base_url,
@@ -1593,7 +1669,7 @@ class TelegramStatusWorker:
                             self.store.advance_telegram_event_seq(meta.bot_id, cursor_seq)
                         self.wake()
                         return did_work
-                    sent_mid, send_res = self._send_new_html_message(chat_id, full_html)
+                    sent_mid, send_res = self._send_new_html_message(chat_id, full_html, reply_markup=markup)
                     if sent_mid is None:
                         LOGGER.warning(
                             "telegram_alert_send_failed event_seq=%d kind=%s %s",
@@ -1615,6 +1691,7 @@ class TelegramStatusWorker:
                         rendered_hash=sem_hash,
                         last_event_seq=ev_seq,
                         header_html=header_html,
+                        reply_markup=markup,
                         project_id=ev_pid,
                         room_id=ev_rid,
                         ask_turn_seq=ask_seq,
@@ -1758,6 +1835,7 @@ class TelegramStatusWorker:
                     )
                 if need_board_q:
                     dm_unavail_q = bool(is_non_private_board and not dm_ready_q)
+                    markup = _decision_keyboard(q_rid, q_seq, q_turn) if chat_id == owner_uid else ""
                     header_html_q, q_opts_q, q_rec_q = render_alert_header_html(
                         alert_kind="ask_operator",
                         base_url=base_url,
@@ -1767,9 +1845,11 @@ class TelegramStatusWorker:
                         turn=q_turn,
                         reply_via_owner_dm=dm_ready_q,
                         owner_dm_unavailable=dm_unavail_q,
+                        has_buttons=bool(markup),
                     )
                     full_html_q, sem_hash_q = compose_full_telegram_html(
                         header_html=header_html_q,
+                        collapse_board=bool(markup),
                         projects=projects,
                         rooms=rooms,
                         base_url=base_url,
@@ -1778,7 +1858,7 @@ class TelegramStatusWorker:
                     if not _destination_still_current():
                         self.wake()
                         return restored_board
-                    sent_mid_q, send_res_q = self._send_new_html_message(chat_id, full_html_q)
+                    sent_mid_q, send_res_q = self._send_new_html_message(chat_id, full_html_q, reply_markup=markup)
                     if sent_mid_q is None:
                         self._record_outbound_failure(send_res_q.stderr)
                         return restored_board
@@ -1791,6 +1871,7 @@ class TelegramStatusWorker:
                         rendered_hash=sem_hash_q,
                         last_event_seq=cursor_seq,
                         header_html=header_html_q,
+                        reply_markup=markup,
                         project_id=str(obj_q["project_id"]) if is_p_q else None,
                         room_id=q_rid,
                         ask_turn_seq=q_seq,
@@ -2033,8 +2114,10 @@ class TelegramStatusWorker:
             if cur_target is not None and cur_target.get("header_html")
             else STATUS_HEADER
         )
+        markup = cur_target["reply_markup"] if cur_target and chat_id == owner_uid else ""
         full_html, sem_hash = compose_full_telegram_html(
             header_html=active_header,
+            collapse_board=bool(markup and markup != '{"inline_keyboard":[]}'),
             projects=projects,
             rooms=rooms,
             base_url=base_url,
@@ -2043,7 +2126,7 @@ class TelegramStatusWorker:
         if sem_hash == state.get("last_rendered_hash"):
             return False
 
-        edit_res = self._edit_html_message(chat_id, int(active_mid), full_html)
+        edit_res = self._edit_html_message(chat_id, int(active_mid), full_html, markup)
         if edit_res.returncode == 0:
             self._clear_outbound_failure()
             self.store.record_telegram_board_edit(
@@ -2163,6 +2246,25 @@ class TelegramStatusWorker:
             )
             processed += 1
             st = outcome.get("status")
+            callback = upd.get("callback_query")
+            if isinstance(callback, Mapping):
+                if st in ("accepted", "already_answered", "stale_question"):
+                    self.wake()
+                callback_id = callback.get("id")
+                if isinstance(callback_id, str) and callback_id and "\0" not in callback_id:
+                    notice = {
+                        "accepted": "Ответ принят",
+                        "already_answered": "Решение уже записано",
+                        "stale_question": "Вопрос уже закрыт",
+                    }.get(st, "Этот вариант недоступен")
+                    result = self._cli_runner(
+                        [self._cli_executable_arg(), "-g", str(self.config_path), "-Q", callback_id, "--", notice],
+                        None,
+                        10.0,
+                    )
+                    if result.returncode:
+                        LOGGER.warning("telegram_callback_ack_failed %s", _format_cli_error_diag(result))
+                continue
             reply_chat = str(outcome.get("reply_chat_id") or allowed_chat or "")
             if st in ("send_fresh_board", "migrated_to_channel", "bound_via_code"):
                 dest_switched = False

@@ -23,7 +23,7 @@ from urllib.request import Request, urlopen
 LOGGER = logging.getLogger("xreview.deploy")
 DEFAULT_TELEGRAM_CLI_REPO_URL = "https://github.com/anton-vinogradov/telegram.sh.git"
 DEFAULT_TELEGRAM_CLI_BRANCH = "master"
-DEFAULT_TELEGRAM_CLI_SHA = "659a29148a9800916d0de8c63a0cefa943ff8498"
+DEFAULT_TELEGRAM_CLI_SHA = "f22afa517c6481a7ca5307c427116969f0bd50e1"
 DEFAULT_TELEGRAM_CLI_BIN = Path("/usr/local/bin/telegram")
 DEFAULT_TELEGRAM_CONF_PATH = Path("/etc/cross-review/telegram.conf")
 
